@@ -17,6 +17,7 @@ Usage:
   quantforge --version
   quantforge inspect --model PATH [--worker PATH] [--json]
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
+  quantforge recover --output DIR [--json]
   quantforge quantize dynamic --model PATH --output DIR [--worker PATH] [--per-channel] [--reduce-range] [--op-type NAME] [--exclude-node NAME] [--json]
   quantforge optimize --model PATH --calibration PATH --validation PATH --preprocess PATH --metric top1-accuracy --output DIR [OPTIONS]
 
@@ -42,6 +43,16 @@ Optimize options:
         Some("baseline") => {
             let options: Vec<String> = arguments.collect();
             match baseline_command(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    ExitCode::from(code)
+                }
+            }
+        }
+        Some("recover") => {
+            let options: Vec<String> = arguments.collect();
+            match recover_command(&options) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err((code, message)) => {
                     eprintln!("{message}");
@@ -77,6 +88,67 @@ Optimize options:
             ExitCode::from(2)
         }
     }
+}
+
+fn recover_command(options: &[String]) -> Result<(), (u8, String)> {
+    let mut output_directory = None;
+    let mut json_output = false;
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--json" if !json_output => {
+                json_output = true;
+                index += 1;
+            }
+            "--json" => return Err((2, "--json was provided more than once".to_owned())),
+            "--output" => {
+                let value = options
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| (2, "--output requires a directory".to_owned()))?;
+                if output_directory.replace(PathBuf::from(value)).is_some() {
+                    return Err((2, "--output was provided more than once".to_owned()));
+                }
+                index += 2;
+            }
+            option => return Err((2, format!("unknown recover option '{option}'"))),
+        }
+    }
+    let output_directory =
+        output_directory.ok_or_else(|| (2, "recover requires --output DIR".to_owned()))?;
+    let database = output_directory.join("experiments.sqlite");
+    if !database.is_file() {
+        return Err((
+            2,
+            format!("experiment journal does not exist: {}", database.display()),
+        ));
+    }
+    let store = quantforge_core::store::ExperimentStore::open(&database)
+        .map_err(|error| (3, format!("could not open experiment journal: {error}")))?;
+    let recovered = store.recover_interrupted().map_err(|error| {
+        (
+            3,
+            format!("could not recover interrupted experiments: {error}"),
+        )
+    })?;
+    if json_output {
+        let response = serde_json::json!({
+            "recovered_count": recovered.len(),
+            "experiments": recovered,
+        });
+        println!(
+            "{}",
+            serde_json::to_string(&response).map_err(|error| {
+                (3, format!("could not serialize recovery result: {error}"))
+            })?
+        );
+    } else {
+        println!("Recovered {} interrupted experiment(s)", recovered.len());
+        for experiment in recovered {
+            println!("{}: failed", experiment.id);
+        }
+    }
+    Ok(())
 }
 
 fn quantize_command(options: &[String]) -> Result<(), (u8, String)> {

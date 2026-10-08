@@ -4,10 +4,13 @@ Executable: `quantforge` (Windows `quantforge.exe`). Commands are offline by def
 
 The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation, writes `baseline.json`, creates `experiments.sqlite`, and stores verified model/report objects under `artifacts/`. Its lifecycle is recorded as queued, running, and succeeded; evaluation errors are recorded as failed. A process interruption during evaluation leaves a queued/running journal entry for later recovery. `quantize dynamic` runs the packaged Python-based worker for supported graphs and writes `quantized.onnx` plus `quantization.json`; the Rust supervisor independently checks source identity, output containment, digest and byte size. The worker build script packages Python and dependencies so end users do not install Python. Static quantization is not implemented. `optimize` currently validates its configuration and reports that optimization execution is not implemented.
 
+`recover --output DIR` explicitly transitions every queued/running experiment in `DIR/experiments.sqlite` to failed and appends an event with reason `process_interrupted`. It does not resume experiments or infer whether a worker completed an artifact write. The command is idempotent once no incomplete rows remain; it requires an existing journal and does not create one.
+
 ```text
 quantforge --version
 quantforge inspect --model model.onnx [--worker path] [--json]
 quantforge baseline --model mnist-12.onnx --dataset optdigits.tes --preprocess docs/datasets/uci-optdigits8-to-mnist28-v1.json --output runs/base [--worker path] [--json]
+quantforge recover --output runs/base [--json]
 quantforge quantize dynamic --model model.onnx --output runs/dynamic-int8 [--worker path] [--per-channel] [--reduce-range] [--op-type MatMul] [--exclude-node node-name] [--json]
 quantforge optimize --model model.onnx --calibration calibration.json --validation validation.json --preprocess preprocess.json --metric top1-accuracy --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --max-candidates 40 --time-budget 30m --seed 42 --output runs/exp1
 quantforge report --run runs/exp1 --format html

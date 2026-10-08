@@ -262,6 +262,26 @@ impl ExperimentStore {
             .map_err(StoreError::Sqlite)
     }
 
+    /// Marks journal entries left queued/running by a process interruption as failed.
+    /// This records an explicit recovery event; it does not claim that work was resumed.
+    pub fn recover_interrupted(&self) -> Result<Vec<ExperimentRecord>, StoreError> {
+        let incomplete = self.list_incomplete()?;
+        incomplete
+            .iter()
+            .map(|record| {
+                self.transition(
+                    &record.id,
+                    ExperimentStatus::Failed,
+                    &serde_json::json!({
+                        "reason": "process_interrupted",
+                        "recovery": "explicit_cli_recovery",
+                        "previous_status": record.status,
+                    }),
+                )
+            })
+            .collect()
+    }
+
     /// Returns append-only lifecycle events in sequence order.
     pub fn events(&self, id: &str) -> Result<Vec<ExperimentEvent>, StoreError> {
         let connection = self.lock()?;
@@ -582,6 +602,7 @@ fn is_valid_transition(from: ExperimentStatus, to: ExperimentStatus) -> bool {
     matches!(
         (from, to),
         (ExperimentStatus::Queued, ExperimentStatus::Running)
+            | (ExperimentStatus::Queued, ExperimentStatus::Failed)
             | (ExperimentStatus::Queued, ExperimentStatus::Cancelled)
             | (ExperimentStatus::Running, ExperimentStatus::Succeeded)
             | (ExperimentStatus::Running, ExperimentStatus::Infeasible)
@@ -761,6 +782,54 @@ mod tests {
         assert_eq!(incomplete[0].id, "run-a");
         assert_eq!(incomplete[1].id, "run-b");
         drop(reopened);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn explicit_recovery_marks_only_incomplete_runs_failed_with_reason() {
+        let path = temp_db();
+        let store = ExperimentStore::open(&path).expect("open store");
+        store.create(&spec("queued-run")).expect("create queued");
+        store.create(&spec("running-run")).expect("create running");
+        store
+            .transition("running-run", ExperimentStatus::Running, &json!({}))
+            .expect("start run");
+        store
+            .create(&spec("complete-run"))
+            .expect("create completed fixture");
+        store
+            .transition("complete-run", ExperimentStatus::Running, &json!({}))
+            .expect("start completed fixture");
+        store
+            .transition("complete-run", ExperimentStatus::Succeeded, &json!({}))
+            .expect("complete fixture");
+
+        let recovered = store.recover_interrupted().expect("recover incomplete");
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered
+            .iter()
+            .all(|record| record.status == ExperimentStatus::Failed));
+        assert!(store.list_incomplete().expect("incomplete").is_empty());
+        for id in ["queued-run", "running-run"] {
+            let events = store.events(id).expect("events");
+            assert_eq!(
+                events.last().expect("recovery event").status,
+                ExperimentStatus::Failed
+            );
+            assert_eq!(
+                events.last().expect("recovery event").details["reason"],
+                "process_interrupted"
+            );
+        }
+        assert_eq!(
+            store
+                .get("complete-run")
+                .expect("record")
+                .expect("present")
+                .status,
+            ExperimentStatus::Succeeded
+        );
+        drop(store);
         let _ = std::fs::remove_file(path);
     }
 

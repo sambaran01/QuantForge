@@ -18,6 +18,26 @@ fn version_flag_prints_product_and_version() {
 }
 
 #[test]
+fn recover_requires_an_existing_experiment_journal() {
+    let output_directory = std::env::temp_dir().join(format!(
+        "quantforge-recovery-missing-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock follows Unix epoch")
+            .as_nanos()
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["recover", "--output"])
+        .arg(output_directory)
+        .output()
+        .expect("CLI binary should launch");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("experiment journal does not exist"));
+}
+
+#[test]
 fn optimize_validates_config_without_claiming_to_run_optimization() {
     let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
         .args([
