@@ -4,6 +4,8 @@ Executable: `quantforge` (Windows `quantforge.exe`). Commands are offline by def
 
 The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation, writes `baseline.json`, creates `experiments.sqlite`, and stores verified model/report objects under `artifacts/`. Its lifecycle is recorded as queued, running, and succeeded; evaluation errors are recorded as failed. A process interruption during evaluation leaves a queued/running journal entry for later recovery. `quantize dynamic` runs the packaged Python-based worker for supported graphs and writes `quantized.onnx` plus `quantization.json`; the Rust supervisor independently checks source identity, output containment, digest and byte size. The worker build script packages Python and dependencies so end users do not install Python. Static quantization is not implemented. `optimize` currently validates its configuration and reports that optimization execution is not implemented.
 
+`evaluate candidate` runs a candidate through the same UCI held-out test rows and preprocessing pinned by `--baseline-model`. It writes `candidate-evaluation.json` with accuracy, candidate/model and dataset hashes, and CPU benchmark details. It does not compare against baseline accuracy, check a size constraint, or declare the candidate feasible.
+
 `recover --output DIR` explicitly transitions every queued/running experiment in `DIR/experiments.sqlite` to failed and appends an event with reason `process_interrupted`. It does not resume experiments or infer whether a worker completed an artifact write. The command is idempotent once no incomplete rows remain; it requires an existing journal and does not create one.
 
 `gc --output DIR` removes indexed artifacts with no experiment references and digest-named filesystem objects absent from SQLite. Unindexed objects must be at least 24 hours old by default (`--minimum-age-hours 0..8760`) to avoid racing recent ingestion; an immediate SQLite write transaction protects the live index while the filesystem sweep runs. Malformed names, symlinks, directories, and temporary incoming files are preserved.
@@ -12,6 +14,7 @@ The version and help commands work. `inspect` reports ONNX metadata through the 
 quantforge --version
 quantforge inspect --model model.onnx [--worker path] [--json]
 quantforge baseline --model mnist-12.onnx --dataset optdigits.tes --preprocess docs/datasets/uci-optdigits8-to-mnist28-v1.json --output runs/base [--worker path] [--json]
+quantforge evaluate candidate --model candidate.onnx --baseline-model mnist-12.onnx --dataset optdigits.tes --preprocess docs/datasets/uci-optdigits8-to-mnist28-v1.json --output runs/candidate [--worker path] [--json]
 quantforge recover --output runs/base [--json]
 quantforge gc --output runs/base [--minimum-age-hours 24] [--json]
 quantforge quantize dynamic --model model.onnx --output runs/dynamic-int8 [--worker path] [--per-channel] [--reduce-range] [--op-type MatMul] [--exclude-node node-name] [--json]

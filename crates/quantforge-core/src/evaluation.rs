@@ -72,6 +72,46 @@ pub fn evaluate_uci_optdigits_top1(
     worker: &Path,
     working_directory: &Path,
 ) -> Result<Top1Report, EvaluationError> {
+    evaluate_uci_optdigits_top1_internal(
+        model,
+        dataset,
+        preprocessing,
+        worker,
+        working_directory,
+        None,
+    )
+}
+
+/// Evaluates a candidate with the exact adapter and held-out dataset pinned to its baseline.
+/// This reports candidate measurements only; callers still need to compare accuracy and size.
+pub fn evaluate_uci_optdigits_candidate_top1(
+    candidate_model: &Path,
+    baseline_model: &Path,
+    dataset: &Path,
+    preprocessing: &Path,
+    worker: &Path,
+    working_directory: &Path,
+) -> Result<Top1Report, EvaluationError> {
+    let baseline_model = baseline_model.canonicalize().map_err(EvaluationError::Io)?;
+    let baseline_sha256 = hash_file(&baseline_model)?;
+    evaluate_uci_optdigits_top1_internal(
+        candidate_model,
+        dataset,
+        preprocessing,
+        worker,
+        working_directory,
+        Some(&baseline_sha256),
+    )
+}
+
+fn evaluate_uci_optdigits_top1_internal(
+    model: &Path,
+    dataset: &Path,
+    preprocessing: &Path,
+    worker: &Path,
+    working_directory: &Path,
+    baseline_model_sha256: Option<&str>,
+) -> Result<Top1Report, EvaluationError> {
     let preprocessing_bytes = read_limited(preprocessing, 64 * 1024)?;
     let spec: PreprocessingSpec = serde_json::from_slice(&preprocessing_bytes)
         .map_err(EvaluationError::InvalidPreprocessing)?;
@@ -102,7 +142,12 @@ pub fn evaluate_uci_optdigits_top1(
     }
     let preprocessing_sha256 = sha256(&preprocessing_bytes);
     let model_sha256 = hash_file(&model)?;
-    if !is_sha256(&spec.model_sha256) || model_sha256 != spec.model_sha256 {
+    let expected_baseline_sha256 = baseline_model_sha256.unwrap_or(&spec.model_sha256);
+    if !is_sha256(&spec.model_sha256)
+        || !is_sha256(expected_baseline_sha256)
+        || spec.model_sha256 != expected_baseline_sha256
+        || (baseline_model_sha256.is_none() && model_sha256 != spec.model_sha256)
+    {
         return Err(EvaluationError::UnsupportedModelHash);
     }
     let dataset_sha256 = sha256(&dataset_bytes);

@@ -17,6 +17,7 @@ Usage:
   quantforge --version
   quantforge inspect --model PATH [--worker PATH] [--json]
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
+  quantforge evaluate candidate --model PATH --baseline-model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
   quantforge recover --output DIR [--json]
   quantforge gc --output DIR [--minimum-age-hours HOURS] [--json]
   quantforge quantize dynamic --model PATH --output DIR [--worker PATH] [--per-channel] [--reduce-range] [--op-type NAME] [--exclude-node NAME] [--json]
@@ -44,6 +45,16 @@ Optimize options:
         Some("baseline") => {
             let options: Vec<String> = arguments.collect();
             match baseline_command(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    ExitCode::from(code)
+                }
+            }
+        }
+        Some("evaluate") => {
+            let options: Vec<String> = arguments.collect();
+            match evaluate_command(&options) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err((code, message)) => {
                     eprintln!("{message}");
@@ -158,6 +169,101 @@ fn recover_command(options: &[String]) -> Result<(), (u8, String)> {
         for experiment in recovered {
             println!("{}: failed", experiment.id);
         }
+    }
+    Ok(())
+}
+
+fn evaluate_command(options: &[String]) -> Result<(), (u8, String)> {
+    if options.first().map(String::as_str) != Some("candidate") {
+        return Err((
+            2,
+            "evaluate requires the supported target 'candidate'".to_owned(),
+        ));
+    }
+    let mut model_path = None;
+    let mut baseline_model_path = None;
+    let mut dataset_path = None;
+    let mut preprocessing_path = None;
+    let mut output_directory = None;
+    let mut worker_path = None;
+    let mut json_output = false;
+    let mut index = 1;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--json" if !json_output => {
+                json_output = true;
+                index += 1;
+            }
+            "--json" => return Err((2, "--json was provided more than once".to_owned())),
+            option @ ("--model" | "--baseline-model" | "--dataset" | "--preprocess"
+            | "--output" | "--worker") => {
+                let value = options
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| (2, format!("{option} requires a path")))?;
+                let destination = match option {
+                    "--model" => &mut model_path,
+                    "--baseline-model" => &mut baseline_model_path,
+                    "--dataset" => &mut dataset_path,
+                    "--preprocess" => &mut preprocessing_path,
+                    "--output" => &mut output_directory,
+                    _ => &mut worker_path,
+                };
+                if destination.replace(PathBuf::from(value)).is_some() {
+                    return Err((2, format!("{option} was provided more than once")));
+                }
+                index += 2;
+            }
+            option => return Err((2, format!("unknown evaluate option '{option}'"))),
+        }
+    }
+    let model_path = model_path.ok_or_else(|| (2, "evaluate requires --model PATH".to_owned()))?;
+    let baseline_model_path = baseline_model_path
+        .ok_or_else(|| (2, "evaluate requires --baseline-model PATH".to_owned()))?;
+    let dataset_path =
+        dataset_path.ok_or_else(|| (2, "evaluate requires --dataset PATH".to_owned()))?;
+    let preprocessing_path =
+        preprocessing_path.ok_or_else(|| (2, "evaluate requires --preprocess PATH".to_owned()))?;
+    let output_directory =
+        output_directory.ok_or_else(|| (2, "evaluate requires --output DIR".to_owned()))?;
+    let worker_path = locate_worker(worker_path)?;
+    let working_directory = env::current_dir()
+        .map_err(|error| (3, format!("could not determine current directory: {error}")))?;
+    std::fs::create_dir_all(&output_directory).map_err(|error| {
+        (
+            3,
+            format!("could not create evaluation output directory: {error}"),
+        )
+    })?;
+    let report = quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
+        &model_path,
+        &baseline_model_path,
+        &dataset_path,
+        &preprocessing_path,
+        &worker_path,
+        &working_directory,
+    )
+    .map_err(|error| (3, format!("candidate evaluation failed: {error}")))?;
+    let report_path = output_directory.join("candidate-evaluation.json");
+    let report_bytes = serde_json::to_vec_pretty(&report)
+        .map_err(|error| (3, format!("could not serialize candidate report: {error}")))?;
+    std::fs::write(&report_path, report_bytes)
+        .map_err(|error| (3, format!("could not write candidate report: {error}")))?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&report).map_err(|error| {
+                (3, format!("could not serialize candidate result: {error}"))
+            })?
+        );
+    } else {
+        println!("QuantForge candidate evaluation completed (not a feasibility decision)");
+        println!(
+            "Accuracy: {:.6} ({}/{})",
+            report.top1_accuracy, report.correct_count, report.sample_count
+        );
+        println!("Candidate SHA-256: {}", report.model_sha256);
+        println!("Report: {}", report_path.display());
     }
     Ok(())
 }

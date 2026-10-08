@@ -3,7 +3,7 @@
 **Last reviewed:** 2026-10-09
 **Phase:** 2 — quantization
 **Overall status:** M0 Windows foundation acceptance is locally verified. M1 baseline inference, evaluation, benchmarking, persistence and artifact indexing work for the explicitly supported pinned model/dataset adapter. A dynamic INT8 worker and Rust supervisor are implemented and exercised with a deterministic ONNX MatMul fixture; the CLI exposes `quantize dynamic`. A reproducible SHA-256-locked Windows standalone worker package embeds Python and ONNX dependencies. Explicit CLI recovery for interrupted journal entries is implemented. Static quantization, calibration integration, candidate evaluation/search, filesystem orphan sweeping, desktop, and distributable application packages remain incomplete.
-**Latest verified implementation commit:** `a5ac364` — `feat(core): sweep orphaned artifact objects`; end-to-end CLI verification is passing and its test is pending commit.
+**Latest verified implementation commit:** `6e970ea` — `test(cli): verify artifact garbage collection`; candidate evaluation is implemented and locally exercised, pending commit.
 
 ## Verified implementation and checks
 
@@ -63,6 +63,7 @@
 - [x] M0 Windows acceptance verified: CLI launches, format/Clippy/tests/release build pass offline after dependency fetch; Linux support is deferred.
 - [x] Explicit `quantforge recover --output DIR` action marks queued/running runs failed with a structured `process_interrupted` event; completed runs are not changed and recovery never claims to resume work.
 - [x] `quantforge gc` prunes unreferenced indexed artifacts and sweeps aged unindexed digest objects while holding an SQLite immediate write transaction; malformed names and non-regular objects are preserved.
+- [x] `quantforge evaluate candidate` evaluates a candidate with the exact held-out UCI samples and preprocessing contract pinned by the baseline model, returning accuracy/hash/runtime/benchmark evidence without claiming feasibility.
 
 ## Not yet implemented
 
@@ -121,6 +122,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-09 | Dynamic INT8 worker committed | Commit `44b6a04`; reran Rust format/Clippy/tests (60), optimized offline release build and six Python tests successfully; prebuilt standalone package smoke and CLI-to-native-worker integration verified earlier in this session |
 | 2026-10-09 | Explicit interrupted-run recovery added | Commit `6a6ff73`; Windows format/Clippy, all 62 Rust workspace tests, optimized offline release build and diff check passed; recovery test covers queued/running failures, terminal event reasons, and preservation of succeeded runs; CLI rejects nonexistent journal |
 | 2026-10-09 | Filesystem artifact orphan sweep implementation | Commit `a5ac364`; Windows format/Clippy, all 64 Rust workspace tests, optimized offline release build and diff check passed; focused core and CLI tests confirm an unindexed digest file is removed while a referenced artifact remains; malformed and temporary names remain |
+| 2026-10-09 | Candidate evaluation path | Rust format/Clippy, 64 workspace tests and release build passed; real CLI evaluation of the pinned model on the same held-out Optdigits split returned 1,095/1,797 and recorded 500 serial latency samples; this checks the adapter path, not candidate feasibility or quantization correctness; dynamic quantization safely rejected this model because it emitted no supported integer operators |
 
 ## Updating this file
 
