@@ -12,7 +12,7 @@
 
 ## Storage
 
-SQLite for relational metadata and indexes; content-addressed directories for immutable model artifacts and raw results. Use temporary directories for in-progress workers; only commit successful artifacts after checksum validation. Maintain schema migrations and retention/cleanup rules. Do not store full private datasets unless the user explicitly requests import/copy.
+The Rust core now has a versioned SQLite experiment journal with transactional experiment creation/status changes, append-only lifecycle events, JSON configuration, model/dataset fingerprints, and a query for queued/running work after restart. Schema version 1 uses foreign keys, WAL mode, busy timeout and JSON validity checks. SQLite files remain local and offline. Content-addressed artifact directories are not implemented yet. Do not store full private datasets unless the user explicitly requests import/copy.
 
 ## Artifact size accounting
 

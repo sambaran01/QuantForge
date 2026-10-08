@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 pub mod dataset;
 pub mod evaluation;
 pub mod protocol;
+pub mod store;
 pub mod worker;
 
 /// Product version from the Cargo package metadata.

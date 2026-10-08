@@ -1,0 +1,566 @@
+//! Transactional SQLite persistence for experiment metadata and lifecycle history.
+
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const SCHEMA_VERSION: i64 = 1;
+
+/// A validated input used to create a persisted experiment.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExperimentSpec {
+    pub id: String,
+    pub configuration: Value,
+    pub source_model_sha256: String,
+    pub validation_manifest_sha256: String,
+    pub calibration_manifest_sha256: Option<String>,
+}
+
+impl ExperimentSpec {
+    pub fn validate(&self) -> Result<(), StoreError> {
+        if self.id.is_empty()
+            || self.id.len() > 128
+            || !self
+                .id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+        {
+            return Err(StoreError::InvalidExperimentId);
+        }
+        if !self.configuration.is_object() {
+            return Err(StoreError::ConfigurationMustBeObject);
+        }
+        if !is_sha256(&self.source_model_sha256)
+            || !is_sha256(&self.validation_manifest_sha256)
+            || self
+                .calibration_manifest_sha256
+                .as_ref()
+                .is_some_and(|digest| !is_sha256(digest))
+        {
+            return Err(StoreError::InvalidSha256);
+        }
+        if self
+            .calibration_manifest_sha256
+            .as_ref()
+            .is_some_and(|digest| digest == &self.validation_manifest_sha256)
+        {
+            return Err(StoreError::CalibrationValidationManifestSame);
+        }
+        Ok(())
+    }
+}
+
+/// Persistent experiment snapshot. Configuration JSON roundtrips without schema loss.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExperimentRecord {
+    pub id: String,
+    pub status: ExperimentStatus,
+    pub created_at_unix_ms: i64,
+    pub updated_at_unix_ms: i64,
+    pub configuration: Value,
+    pub source_model_sha256: String,
+    pub validation_manifest_sha256: String,
+    pub calibration_manifest_sha256: Option<String>,
+}
+
+/// Persisted run lifecycle state.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExperimentStatus {
+    Queued,
+    Running,
+    Succeeded,
+    Infeasible,
+    Failed,
+    Cancelled,
+}
+
+impl ExperimentStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Succeeded => "succeeded",
+            Self::Infeasible => "infeasible",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+impl std::str::FromStr for ExperimentStatus {
+    type Err = StoreError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "succeeded" => Ok(Self::Succeeded),
+            "infeasible" => Ok(Self::Infeasible),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            _ => Err(StoreError::CorruptDatabase),
+        }
+    }
+}
+
+/// One immutable status transition event.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct ExperimentEvent {
+    pub sequence: i64,
+    pub status: ExperimentStatus,
+    pub occurred_at_unix_ms: i64,
+    pub details: Value,
+}
+
+/// SQLite-backed experiment journal. Each store serializes access to its connection;
+/// SQLite transactions provide atomic state plus event updates.
+pub struct ExperimentStore {
+    connection: Mutex<Connection>,
+}
+
+impl ExperimentStore {
+    /// Opens or creates a database file and applies the supported schema migration.
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        if let Some(parent) = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).map_err(StoreError::Io)?;
+        }
+        let connection = Connection::open(path).map_err(StoreError::Sqlite)?;
+        connection
+            .busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(StoreError::Sqlite)?;
+        connection
+            .pragma_update(None, "foreign_keys", "ON")
+            .map_err(StoreError::Sqlite)?;
+        connection
+            .pragma_update(None, "journal_mode", "WAL")
+            .map_err(StoreError::Sqlite)?;
+        migrate(connection)
+    }
+
+    /// Inserts a queued experiment and its initial event in one transaction.
+    pub fn create(&self, spec: &ExperimentSpec) -> Result<ExperimentRecord, StoreError> {
+        spec.validate()?;
+        let timestamp = now_unix_ms()?;
+        let configuration =
+            serde_json::to_string(&spec.configuration).map_err(StoreError::Serialization)?;
+        let connection = self.lock()?;
+        let transaction = connection
+            .unchecked_transaction()
+            .map_err(StoreError::Sqlite)?;
+        transaction
+            .execute(
+                "INSERT INTO experiments (id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256) VALUES (?1, 'queued', ?2, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    spec.id,
+                    timestamp,
+                    configuration,
+                    spec.source_model_sha256,
+                    spec.validation_manifest_sha256,
+                    spec.calibration_manifest_sha256,
+                ],
+            )
+            .map_err(StoreError::Sqlite)?;
+        insert_event(
+            &transaction,
+            &spec.id,
+            ExperimentStatus::Queued,
+            timestamp,
+            &serde_json::json!({"source": "created"}),
+        )?;
+        transaction.commit().map_err(StoreError::Sqlite)?;
+        Ok(ExperimentRecord {
+            id: spec.id.clone(),
+            status: ExperimentStatus::Queued,
+            created_at_unix_ms: timestamp,
+            updated_at_unix_ms: timestamp,
+            configuration: spec.configuration.clone(),
+            source_model_sha256: spec.source_model_sha256.clone(),
+            validation_manifest_sha256: spec.validation_manifest_sha256.clone(),
+            calibration_manifest_sha256: spec.calibration_manifest_sha256.clone(),
+        })
+    }
+
+    /// Transitions an experiment and appends its event atomically.
+    pub fn transition(
+        &self,
+        id: &str,
+        next_status: ExperimentStatus,
+        details: &Value,
+    ) -> Result<ExperimentRecord, StoreError> {
+        if !details.is_object() {
+            return Err(StoreError::EventDetailsMustBeObject);
+        }
+        let timestamp = now_unix_ms()?;
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction().map_err(StoreError::Sqlite)?;
+        let mut record = get_record(&transaction, id)?.ok_or(StoreError::UnknownExperiment)?;
+        if !is_valid_transition(record.status, next_status) {
+            return Err(StoreError::InvalidTransition {
+                from: record.status,
+                to: next_status,
+            });
+        }
+        transaction
+            .execute(
+                "UPDATE experiments SET status = ?2, updated_at_unix_ms = ?3 WHERE id = ?1",
+                params![id, next_status.as_str(), timestamp],
+            )
+            .map_err(StoreError::Sqlite)?;
+        insert_event(&transaction, id, next_status, timestamp, details)?;
+        transaction.commit().map_err(StoreError::Sqlite)?;
+        record.status = next_status;
+        record.updated_at_unix_ms = timestamp;
+        Ok(record)
+    }
+
+    /// Loads one experiment or returns `None` when the ID is unknown.
+    pub fn get(&self, id: &str) -> Result<Option<ExperimentRecord>, StoreError> {
+        get_record(&*self.lock()?, id)
+    }
+
+    /// Lists queued/running experiments for startup recovery, ordered reproducibly.
+    pub fn list_incomplete(&self) -> Result<Vec<ExperimentRecord>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256 FROM experiments WHERE status IN ('queued','running') ORDER BY created_at_unix_ms, id")
+            .map_err(StoreError::Sqlite)?;
+        let rows = statement
+            .query_map([], map_record)
+            .map_err(StoreError::Sqlite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::Sqlite)
+    }
+
+    /// Returns append-only lifecycle events in sequence order.
+    pub fn events(&self, id: &str) -> Result<Vec<ExperimentEvent>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT sequence, status, occurred_at_unix_ms, details_json FROM experiment_events WHERE experiment_id = ?1 ORDER BY sequence")
+            .map_err(StoreError::Sqlite)?;
+        let rows = statement
+            .query_map([id], |row| {
+                let status_text: String = row.get(1)?;
+                let details_text: String = row.get(3)?;
+                let status = status_text.parse().map_err(|_| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        1,
+                        rusqlite::types::Type::Text,
+                        Box::new(std::io::Error::other("invalid experiment status")),
+                    )
+                })?;
+                let details = serde_json::from_str(&details_text).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
+                Ok(ExperimentEvent {
+                    sequence: row.get(0)?,
+                    status,
+                    occurred_at_unix_ms: row.get(2)?,
+                    details,
+                })
+            })
+            .map_err(StoreError::Sqlite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::Sqlite)
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
+        self.connection.lock().map_err(|_| StoreError::Poisoned)
+    }
+}
+
+fn migrate(connection: Connection) -> Result<ExperimentStore, StoreError> {
+    let version: i64 = connection
+        .pragma_query_value(None, "user_version", |row| row.get(0))
+        .map_err(StoreError::Sqlite)?;
+    if version > SCHEMA_VERSION {
+        return Err(StoreError::UnsupportedSchema(version));
+    }
+    if version == 0 {
+        connection
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE experiments (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('queued','running','succeeded','infeasible','failed','cancelled')),
+                    created_at_unix_ms INTEGER NOT NULL,
+                    updated_at_unix_ms INTEGER NOT NULL,
+                    configuration_json TEXT NOT NULL CHECK (json_valid(configuration_json)),
+                    source_model_sha256 TEXT NOT NULL CHECK (length(source_model_sha256) = 64),
+                    validation_manifest_sha256 TEXT NOT NULL CHECK (length(validation_manifest_sha256) = 64),
+                    calibration_manifest_sha256 TEXT CHECK (calibration_manifest_sha256 IS NULL OR length(calibration_manifest_sha256) = 64)
+                );
+                CREATE TABLE experiment_events (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    experiment_id TEXT NOT NULL REFERENCES experiments(id) ON DELETE CASCADE,
+                    status TEXT NOT NULL CHECK (status IN ('queued','running','succeeded','infeasible','failed','cancelled')),
+                    occurred_at_unix_ms INTEGER NOT NULL,
+                    details_json TEXT NOT NULL CHECK (json_valid(details_json))
+                );
+                CREATE INDEX experiments_status_created ON experiments(status, created_at_unix_ms, id);
+                CREATE INDEX experiment_events_by_experiment ON experiment_events(experiment_id, sequence);
+                PRAGMA user_version = 1;
+                COMMIT;",
+            )
+            .map_err(StoreError::Sqlite)?;
+    }
+    Ok(ExperimentStore {
+        connection: Mutex::new(connection),
+    })
+}
+
+fn get_record(connection: &Connection, id: &str) -> Result<Option<ExperimentRecord>, StoreError> {
+    connection
+        .query_row(
+            "SELECT id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256 FROM experiments WHERE id = ?1",
+            [id],
+            map_record,
+        )
+        .optional()
+        .map_err(StoreError::Sqlite)
+}
+
+fn map_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExperimentRecord> {
+    let status_text: String = row.get(1)?;
+    let configuration_text: String = row.get(4)?;
+    let status = status_text.parse().map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            1,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other("invalid experiment status")),
+        )
+    })?;
+    let configuration = serde_json::from_str(&configuration_text).map_err(|error| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error))
+    })?;
+    Ok(ExperimentRecord {
+        id: row.get(0)?,
+        status,
+        created_at_unix_ms: row.get(2)?,
+        updated_at_unix_ms: row.get(3)?,
+        configuration,
+        source_model_sha256: row.get(5)?,
+        validation_manifest_sha256: row.get(6)?,
+        calibration_manifest_sha256: row.get(7)?,
+    })
+}
+
+fn insert_event(
+    transaction: &Transaction<'_>,
+    id: &str,
+    status: ExperimentStatus,
+    timestamp: i64,
+    details: &Value,
+) -> Result<(), StoreError> {
+    let details = serde_json::to_string(details).map_err(StoreError::Serialization)?;
+    transaction
+        .execute(
+            "INSERT INTO experiment_events (experiment_id, status, occurred_at_unix_ms, details_json) VALUES (?1, ?2, ?3, ?4)",
+            params![id, status.as_str(), timestamp, details],
+        )
+        .map(|_| ())
+        .map_err(StoreError::Sqlite)
+}
+
+fn is_valid_transition(from: ExperimentStatus, to: ExperimentStatus) -> bool {
+    matches!(
+        (from, to),
+        (ExperimentStatus::Queued, ExperimentStatus::Running)
+            | (ExperimentStatus::Queued, ExperimentStatus::Cancelled)
+            | (ExperimentStatus::Running, ExperimentStatus::Succeeded)
+            | (ExperimentStatus::Running, ExperimentStatus::Infeasible)
+            | (ExperimentStatus::Running, ExperimentStatus::Failed)
+            | (ExperimentStatus::Running, ExperimentStatus::Cancelled)
+    )
+}
+
+fn now_unix_ms() -> Result<i64, StoreError> {
+    let duration = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| StoreError::ClockBeforeEpoch)?;
+    i64::try_from(duration.as_millis()).map_err(|_| StoreError::ClockOutOfRange)
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+#[derive(Debug)]
+pub enum StoreError {
+    Io(std::io::Error),
+    Sqlite(rusqlite::Error),
+    Serialization(serde_json::Error),
+    InvalidExperimentId,
+    ConfigurationMustBeObject,
+    InvalidSha256,
+    CalibrationValidationManifestSame,
+    EventDetailsMustBeObject,
+    UnknownExperiment,
+    InvalidTransition {
+        from: ExperimentStatus,
+        to: ExperimentStatus,
+    },
+    UnsupportedSchema(i64),
+    CorruptDatabase,
+    Poisoned,
+    ClockBeforeEpoch,
+    ClockOutOfRange,
+}
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "experiment store filesystem error: {error}"),
+            Self::Sqlite(error) => write!(f, "experiment store database error: {error}"),
+            Self::Serialization(error) => write!(f, "experiment metadata serialization failed: {error}"),
+            Self::InvalidExperimentId => f.write_str("experiment ID must contain 1..=128 ASCII letters, digits, '.', '_' or '-'"),
+            Self::ConfigurationMustBeObject => f.write_str("experiment configuration must be a JSON object"),
+            Self::InvalidSha256 => f.write_str("experiment model and dataset fingerprints must be lowercase SHA-256 hex"),
+            Self::CalibrationValidationManifestSame => f.write_str("calibration and validation manifests must have different hashes"),
+            Self::EventDetailsMustBeObject => f.write_str("experiment event details must be a JSON object"),
+            Self::UnknownExperiment => f.write_str("experiment ID does not exist"),
+            Self::InvalidTransition { from, to } => write!(f, "experiment cannot transition from {from:?} to {to:?}"),
+            Self::UnsupportedSchema(version) => write!(f, "database schema version {version} is newer than supported version {SCHEMA_VERSION}"),
+            Self::CorruptDatabase => f.write_str("experiment database contains an unknown status value"),
+            Self::Poisoned => f.write_str("experiment store lock was poisoned"),
+            Self::ClockBeforeEpoch => f.write_str("system clock is before the Unix epoch"),
+            Self::ClockOutOfRange => f.write_str("system clock timestamp is out of range"),
+        }
+    }
+}
+
+impl std::error::Error for StoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Sqlite(error) => Some(error),
+            Self::Serialization(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExperimentSpec, ExperimentStatus, ExperimentStore, StoreError};
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn temp_db() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "quantforge-store-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ))
+    }
+
+    fn spec(id: &str) -> ExperimentSpec {
+        ExperimentSpec {
+            id: id.to_owned(),
+            configuration: json!({"objective": "p50-latency", "seed": 42}),
+            source_model_sha256: "a".repeat(64),
+            validation_manifest_sha256: "b".repeat(64),
+            calibration_manifest_sha256: Some("c".repeat(64)),
+        }
+    }
+
+    #[test]
+    fn persists_lifecycle_atomically_and_filters_incomplete_runs() {
+        let path = temp_db();
+        let store = ExperimentStore::open(&path).expect("open store");
+        let created = store.create(&spec("run-1")).expect("create experiment");
+        assert_eq!(created.status, ExperimentStatus::Queued);
+        store
+            .transition(
+                "run-1",
+                ExperimentStatus::Running,
+                &json!({"worker": "started"}),
+            )
+            .expect("start run");
+        assert_eq!(store.list_incomplete().expect("incomplete").len(), 1);
+        store
+            .transition(
+                "run-1",
+                ExperimentStatus::Succeeded,
+                &json!({"result": "done"}),
+            )
+            .expect("complete run");
+        assert!(store.list_incomplete().expect("incomplete").is_empty());
+        assert_eq!(store.events("run-1").expect("events").len(), 3);
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn rejects_invalid_transitions_without_mutating_state_or_history() {
+        let path = temp_db();
+        let store = ExperimentStore::open(&path).expect("open store");
+        store.create(&spec("run-2")).expect("create");
+        assert!(matches!(
+            store.transition("run-2", ExperimentStatus::Succeeded, &json!({})),
+            Err(StoreError::InvalidTransition { .. })
+        ));
+        assert_eq!(store.events("run-2").expect("events").len(), 1);
+        assert_eq!(
+            store.get("run-2").expect("record").expect("present").status,
+            ExperimentStatus::Queued
+        );
+        drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn recovers_queued_and_running_runs_after_reopening() {
+        let path = temp_db();
+        {
+            let store = ExperimentStore::open(&path).expect("open store");
+            store.create(&spec("run-a")).expect("create queued");
+            store.create(&spec("run-b")).expect("create running");
+            store
+                .transition("run-b", ExperimentStatus::Running, &json!({}))
+                .expect("start");
+        }
+        let reopened = ExperimentStore::open(&path).expect("reopen store");
+        let incomplete = reopened.list_incomplete().expect("recoverable runs");
+        assert_eq!(incomplete.len(), 2);
+        assert_eq!(incomplete[0].id, "run-a");
+        assert_eq!(incomplete[1].id, "run-b");
+        drop(reopened);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn refuses_malformed_identity_and_same_calibration_validation_manifest() {
+        let mut invalid = spec("../escape");
+        assert!(matches!(
+            invalid.validate(),
+            Err(StoreError::InvalidExperimentId)
+        ));
+        invalid = spec("run-3");
+        invalid.calibration_manifest_sha256 = Some(invalid.validation_manifest_sha256.clone());
+        assert!(matches!(
+            invalid.validate(),
+            Err(StoreError::CalibrationValidationManifestSame)
+        ));
+    }
+}

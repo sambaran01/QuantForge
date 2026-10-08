@@ -24,6 +24,7 @@ Linux builds and packages are deferred beyond the current release target. Existi
 - [ ] Accuracy threshold, artifact-size check and serial latency benchmarking.
 - [ ] Finalist rebenchmark and failure/inconclusive report.
 - [ ] Reproducibility manifest and exported model integrity verification.
+- [ ] SQLite experiment journal, lifecycle recovery, and content-addressed artifact index (metadata journal implemented in core; artifact indexing and CLI integration remain).
 
 ### M1 Windows implementation slices
 - [x] Pin and provision the Windows x64 ONNX Runtime CPU C++ package with integrity verification.
