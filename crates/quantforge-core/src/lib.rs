@@ -3,6 +3,7 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+pub mod evaluation;
 pub mod protocol;
 pub mod worker;
 

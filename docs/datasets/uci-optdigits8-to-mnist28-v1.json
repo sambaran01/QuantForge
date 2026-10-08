@@ -1,0 +1,11 @@
+{
+  "id": "uci-optdigits8-to-mnist28-v1",
+  "dataset_id": "uci-optical-recognition-of-handwritten-digits",
+  "input_name": "Input3",
+  "source_shape": [8, 8],
+  "target_shape": [28, 28],
+  "source_min": 0,
+  "source_max": 16,
+  "normalization": "divide-by-16",
+  "resize": "half-pixel-bilinear-edge-clamp"
+}

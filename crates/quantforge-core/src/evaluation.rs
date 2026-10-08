@@ -1,0 +1,515 @@
+//! Deterministic evaluation for the explicitly versioned UCI Optdigits adapter.
+
+use crate::protocol::{JsonObject, WorkerRequest, WorkerResponse};
+use crate::worker::{run_protocol_worker, CancellationToken, WorkerSpec};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const PIXELS_PER_SAMPLE: usize = 28 * 28;
+const MAX_DATASET_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_SAMPLES: usize = 100_000;
+const PREPROCESSING_ID: &str = "uci-optdigits8-to-mnist28-v1";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Top1Report {
+    pub schema_version: String,
+    pub product: String,
+    pub task: String,
+    pub metric: String,
+    pub evaluation_scope: String,
+    pub uncertainty_method: String,
+    pub dataset_id: String,
+    pub dataset_split: String,
+    pub dataset_sha256: String,
+    pub preprocessing_id: String,
+    pub preprocessing_sha256: String,
+    pub model_sha256: String,
+    pub onnx_file_bytes: u64,
+    pub external_tensor_data_included: bool,
+    pub sample_count: usize,
+    pub correct_count: usize,
+    pub top1_accuracy: f64,
+    pub execution_provider: String,
+    pub runtime_version: String,
+    pub benchmark: BenchmarkSummary,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct BenchmarkSummary {
+    pub runtime_version: String,
+    pub execution_provider: String,
+    pub os: String,
+    pub cpu: String,
+    pub logical_processors: u32,
+    pub intra_op_threads: usize,
+    pub batch_size: usize,
+    pub workload_sample_count: usize,
+    pub warmup_runs: usize,
+    pub rounds: usize,
+    pub runs_per_round: usize,
+    pub sample_count: usize,
+    pub load_duration_ms: f64,
+    pub p50_latency_ms: f64,
+    pub p95_latency_ms: f64,
+    pub p99_latency_ms: f64,
+    pub throughput_items_per_second: f64,
+    pub round_latencies_ms: Vec<Vec<f64>>,
+}
+
+/// Evaluates UCI Optical Digits test CSV rows against a single-input float32 classifier.
+/// This is a named cross-domain adapter, not the ONNX Zoo model's MNIST validation result.
+pub fn evaluate_uci_optdigits_top1(
+    model: &Path,
+    dataset: &Path,
+    preprocessing: &Path,
+    worker: &Path,
+    working_directory: &Path,
+) -> Result<Top1Report, EvaluationError> {
+    let preprocessing_bytes = read_limited(preprocessing, 64 * 1024)?;
+    let spec: PreprocessingSpec = serde_json::from_slice(&preprocessing_bytes)
+        .map_err(EvaluationError::InvalidPreprocessing)?;
+    if spec.id != PREPROCESSING_ID
+        || spec.dataset_id != "uci-optical-recognition-of-handwritten-digits"
+        || spec.source_shape != [8, 8]
+        || spec.target_shape != [28, 28]
+        || spec.source_min != 0
+        || spec.source_max != 16
+        || spec.normalization != "divide-by-16"
+        || spec.resize != "half-pixel-bilinear-edge-clamp"
+    {
+        return Err(EvaluationError::UnsupportedPreprocessing);
+    }
+
+    let dataset_bytes = read_limited(dataset, MAX_DATASET_BYTES as usize)?;
+    let samples = parse_optdigits_test_csv(&dataset_bytes)?;
+    if samples.is_empty() {
+        return Err(EvaluationError::EmptyDataset);
+    }
+    if samples.len() > MAX_SAMPLES {
+        return Err(EvaluationError::TooManySamples(samples.len()));
+    }
+    let model = model.canonicalize().map_err(EvaluationError::Io)?;
+    let model_metadata = fs::metadata(&model).map_err(EvaluationError::Io)?;
+    if !model_metadata.is_file() {
+        return Err(EvaluationError::InvalidModelPath);
+    }
+    let preprocessing_sha256 = sha256(&preprocessing_bytes);
+    let model_sha256 = hash_file(&model)?;
+    let dataset_sha256 = sha256(&dataset_bytes);
+
+    let tensor_path = TemporaryFile(create_tensor_file(&samples)?);
+    let tensor_path_text = tensor_path
+        .0
+        .to_str()
+        .ok_or(EvaluationError::InvalidTensorPath)?;
+    let model_path_text = model.to_str().ok_or(EvaluationError::InvalidModelPath)?;
+    let inputs = JsonObject::from([
+        ("model_path".to_owned(), model_path_text.into()),
+        ("input_file_path".to_owned(), tensor_path_text.into()),
+        ("input_name".to_owned(), spec.input_name.into()),
+        ("sample_count".to_owned(), samples.len().into()),
+        ("sample_shape".to_owned(), serde_json::json!([1, 1, 28, 28])),
+    ]);
+    let request = WorkerRequest::new(
+        format!("evaluate-{}", std::process::id()),
+        "evaluate_top1",
+        inputs.clone(),
+        JsonObject::new(),
+        300,
+        "runs/baseline",
+    )
+    .map_err(EvaluationError::Protocol)?;
+    let specification =
+        WorkerSpec::new(worker, working_directory).timeout(Duration::from_secs(300));
+    let output = run_protocol_worker(&specification, &request, &CancellationToken::default())
+        .map_err(EvaluationError::Worker)?;
+    let benchmark_request = WorkerRequest::new(
+        format!("benchmark-{}", std::process::id()),
+        "benchmark_file",
+        inputs,
+        JsonObject::from([
+            ("warmup_runs".to_owned(), 50.into()),
+            ("rounds".to_owned(), 5.into()),
+            ("runs_per_round".to_owned(), 100.into()),
+            ("intra_op_threads".to_owned(), 1.into()),
+        ]),
+        300,
+        "runs/baseline",
+    )
+    .map_err(EvaluationError::Protocol)?;
+    let benchmark_output = run_protocol_worker(
+        &specification,
+        &benchmark_request,
+        &CancellationToken::default(),
+    )
+    .map_err(EvaluationError::Worker)?;
+    let benchmark_value = match benchmark_output.response {
+        WorkerResponse::Ok { result, .. } => {
+            serde_json::to_value(result).map_err(|_| EvaluationError::InvalidWorkerResponse)?
+        }
+        WorkerResponse::Error { error, .. } => {
+            return Err(EvaluationError::WorkerRejected(error.message));
+        }
+        WorkerResponse::Cancelled { .. } => return Err(EvaluationError::WorkerCancelled),
+    };
+    let benchmark: BenchmarkSummary = serde_json::from_value(benchmark_value)
+        .map_err(|_| EvaluationError::InvalidWorkerResponse)?;
+    if benchmark.sample_count != benchmark.rounds * benchmark.runs_per_round
+        || benchmark.round_latencies_ms.len() != benchmark.rounds
+        || benchmark
+            .round_latencies_ms
+            .iter()
+            .any(|round| round.len() != benchmark.runs_per_round)
+        || benchmark.batch_size != 1
+        || benchmark.workload_sample_count != samples.len()
+        || benchmark.p50_latency_ms > benchmark.p95_latency_ms
+        || benchmark.p95_latency_ms > benchmark.p99_latency_ms
+    {
+        return Err(EvaluationError::InvalidWorkerResponse);
+    }
+    let (result, runtime_version) = match output.response {
+        WorkerResponse::Ok { result, .. } => {
+            let runtime = result
+                .get("runtime_version")
+                .and_then(serde_json::Value::as_str)
+                .ok_or(EvaluationError::InvalidWorkerResponse)?
+                .to_owned();
+            (result, runtime)
+        }
+        WorkerResponse::Error { error, .. } => {
+            return Err(EvaluationError::WorkerRejected(error.message));
+        }
+        WorkerResponse::Cancelled { .. } => return Err(EvaluationError::WorkerCancelled),
+    };
+    if benchmark.runtime_version != runtime_version
+        || benchmark.execution_provider != "CPUExecutionProvider"
+        || benchmark.os != "Windows"
+        || benchmark.cpu.is_empty()
+        || !benchmark.load_duration_ms.is_finite()
+        || !benchmark.p50_latency_ms.is_finite()
+        || !benchmark.p95_latency_ms.is_finite()
+        || !benchmark.p99_latency_ms.is_finite()
+        || !benchmark.throughput_items_per_second.is_finite()
+    {
+        return Err(EvaluationError::InvalidWorkerResponse);
+    }
+    let predictions = result
+        .get("predictions")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(EvaluationError::InvalidWorkerResponse)?;
+    if predictions.len() != samples.len() {
+        return Err(EvaluationError::PredictionCountMismatch {
+            expected: samples.len(),
+            actual: predictions.len(),
+        });
+    }
+    let mut correct_count = 0;
+    for (prediction, sample) in predictions.iter().zip(&samples) {
+        let prediction = prediction
+            .as_u64()
+            .filter(|value| *value <= 9)
+            .ok_or(EvaluationError::InvalidWorkerResponse)? as u8;
+        if prediction == sample.label {
+            correct_count += 1;
+        }
+    }
+    Ok(Top1Report {
+        schema_version: "1.0".to_owned(),
+        product: "QuantForge".to_owned(),
+        task: "single-label handwritten digit classification".to_owned(),
+        metric: "top1-accuracy".to_owned(),
+        evaluation_scope: "cross-domain UCI Optdigits-to-MNIST input adaptation; not the model's original MNIST score".to_owned(),
+        uncertainty_method: "not estimated; reported accuracy is an empirical point estimate".to_owned(),
+        dataset_id: spec.dataset_id,
+        dataset_split: "test".to_owned(),
+        dataset_sha256,
+        preprocessing_id: spec.id,
+        preprocessing_sha256,
+        model_sha256,
+        onnx_file_bytes: model_metadata.len(),
+        external_tensor_data_included: false,
+        sample_count: samples.len(),
+        correct_count,
+        top1_accuracy: correct_count as f64 / samples.len() as f64,
+        execution_provider: "CPUExecutionProvider".to_owned(),
+        runtime_version,
+        benchmark,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreprocessingSpec {
+    id: String,
+    dataset_id: String,
+    input_name: String,
+    source_shape: [usize; 2],
+    target_shape: [usize; 2],
+    source_min: u8,
+    source_max: u8,
+    normalization: String,
+    resize: String,
+}
+
+struct Sample {
+    label: u8,
+    pixels: [u8; 64],
+}
+
+fn parse_optdigits_test_csv(bytes: &[u8]) -> Result<Vec<Sample>, EvaluationError> {
+    let text = std::str::from_utf8(bytes).map_err(|_| EvaluationError::InvalidDatasetEncoding)?;
+    let mut samples = Vec::new();
+    for (line_index, line) in text.lines().enumerate() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            return Err(EvaluationError::InvalidDatasetRow(line_index + 1));
+        }
+        let mut values = line.split(',');
+        let mut pixels = [0_u8; 64];
+        for pixel in &mut pixels {
+            *pixel = parse_digit(values.next(), line_index + 1)?;
+            if *pixel > 16 {
+                return Err(EvaluationError::PixelOutOfRange(line_index + 1));
+            }
+        }
+        let label = parse_digit(values.next(), line_index + 1)?;
+        if label > 9 || values.next().is_some() {
+            return Err(EvaluationError::InvalidDatasetRow(line_index + 1));
+        }
+        samples.push(Sample { label, pixels });
+    }
+    Ok(samples)
+}
+
+fn parse_digit(value: Option<&str>, row: usize) -> Result<u8, EvaluationError> {
+    value
+        .ok_or(EvaluationError::InvalidDatasetRow(row))?
+        .parse::<u8>()
+        .map_err(|_| EvaluationError::InvalidDatasetRow(row))
+}
+
+fn create_tensor_file(samples: &[Sample]) -> Result<PathBuf, EvaluationError> {
+    let mut path = std::env::temp_dir();
+    path.push(format!(
+        "quantforge-eval-{}-{}.f32",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?;
+        let mut tensor = Vec::with_capacity(PIXELS_PER_SAMPLE * 4);
+        for sample in samples {
+            let resized = resize_8_to_28(&sample.pixels);
+            tensor.clear();
+            for value in resized {
+                tensor.extend_from_slice(&value.to_le_bytes());
+            }
+            file.write_all(&tensor)?;
+        }
+        file.flush()?;
+        Ok::<(), io::Error>(())
+    })();
+    if let Err(error) = result {
+        let _ = fs::remove_file(&path);
+        return Err(EvaluationError::Io(error));
+    }
+    Ok(path)
+}
+
+fn resize_8_to_28(source: &[u8; 64]) -> [f32; PIXELS_PER_SAMPLE] {
+    let mut target = [0.0_f32; PIXELS_PER_SAMPLE];
+    for y in 0..28 {
+        let sy = (((y as f32 + 0.5) * (8.0 / 28.0)) - 0.5).clamp(0.0, 7.0);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(7);
+        let fy = sy - y0 as f32;
+        for x in 0..28 {
+            let sx = (((x as f32 + 0.5) * (8.0 / 28.0)) - 0.5).clamp(0.0, 7.0);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(7);
+            let fx = sx - x0 as f32;
+            let a = source[y0 * 8 + x0] as f32;
+            let b = source[y0 * 8 + x1] as f32;
+            let c = source[y1 * 8 + x0] as f32;
+            let d = source[y1 * 8 + x1] as f32;
+            let top = a + (b - a) * fx;
+            let bottom = c + (d - c) * fx;
+            target[y * 28 + x] = (top + (bottom - top) * fy) / 16.0;
+        }
+    }
+    target
+}
+
+fn read_limited(path: &Path, maximum: usize) -> Result<Vec<u8>, EvaluationError> {
+    let metadata = fs::metadata(path).map_err(EvaluationError::Io)?;
+    if !metadata.is_file() || metadata.len() > maximum as u64 {
+        return Err(EvaluationError::FileTooLarge(maximum));
+    }
+    fs::read(path).map_err(EvaluationError::Io)
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn hash_file(path: &Path) -> Result<String, EvaluationError> {
+    let mut file = fs::File::open(path).map_err(EvaluationError::Io)?;
+    let mut hasher = Sha256::new();
+    io::copy(&mut file, &mut hasher).map_err(EvaluationError::Io)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn unique_suffix() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+}
+
+struct TemporaryFile(PathBuf);
+
+impl Drop for TemporaryFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+#[derive(Debug)]
+pub enum EvaluationError {
+    Io(io::Error),
+    InvalidPreprocessing(serde_json::Error),
+    UnsupportedPreprocessing,
+    InvalidDatasetEncoding,
+    InvalidDatasetRow(usize),
+    PixelOutOfRange(usize),
+    EmptyDataset,
+    TooManySamples(usize),
+    FileTooLarge(usize),
+    InvalidModelPath,
+    InvalidTensorPath,
+    Protocol(crate::protocol::ProtocolViolation),
+    Worker(crate::worker::ProtocolWorkerError),
+    WorkerRejected(String),
+    WorkerCancelled,
+    InvalidWorkerResponse,
+    PredictionCountMismatch { expected: usize, actual: usize },
+}
+
+impl std::fmt::Display for EvaluationError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "evaluation file error: {error}"),
+            Self::InvalidPreprocessing(error) => {
+                write!(formatter, "invalid preprocessing specification: {error}")
+            }
+            Self::UnsupportedPreprocessing => formatter.write_str(
+                "preprocessing specification is not the supported UCI Optdigits v1 adapter",
+            ),
+            Self::InvalidDatasetEncoding => formatter.write_str("dataset is not valid UTF-8 CSV"),
+            Self::InvalidDatasetRow(row) => write!(
+                formatter,
+                "invalid Optdigits CSV row {row}; expected 64 pixel integers followed by one label"
+            ),
+            Self::PixelOutOfRange(row) => write!(
+                formatter,
+                "pixel value on Optdigits CSV row {row} is outside 0..=16"
+            ),
+            Self::EmptyDataset => formatter.write_str("evaluation dataset has no samples"),
+            Self::TooManySamples(count) => write!(
+                formatter,
+                "evaluation dataset has {count} samples; limit is {MAX_SAMPLES}"
+            ),
+            Self::FileTooLarge(limit) => {
+                write!(formatter, "evaluation file exceeds the {limit}-byte limit")
+            }
+            Self::InvalidModelPath => {
+                formatter.write_str("model path must identify a regular Unicode path")
+            }
+            Self::InvalidTensorPath => {
+                formatter.write_str("temporary tensor path must be valid Unicode")
+            }
+            Self::Protocol(error) => write!(
+                formatter,
+                "could not construct evaluation worker request: {error}"
+            ),
+            Self::Worker(error) => write!(formatter, "evaluation worker failed: {error}"),
+            Self::WorkerRejected(message) => write!(
+                formatter,
+                "evaluation worker rejected the model or inputs: {message}"
+            ),
+            Self::WorkerCancelled => formatter.write_str("evaluation worker was cancelled"),
+            Self::InvalidWorkerResponse => {
+                formatter.write_str("evaluation worker response was incomplete or invalid")
+            }
+            Self::PredictionCountMismatch { expected, actual } => write!(
+                formatter,
+                "worker returned {actual} predictions for {expected} evaluation samples"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for EvaluationError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::InvalidPreprocessing(error) => Some(error),
+            Self::Protocol(error) => Some(error),
+            Self::Worker(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_optdigits_test_csv, resize_8_to_28};
+
+    fn valid_row() -> String {
+        let mut columns = vec!["0"; 64];
+        columns.push("9");
+        format!("{}\n", columns.join(","))
+    }
+
+    #[test]
+    fn parses_well_formed_optdigits_row() {
+        let row = valid_row();
+        let samples = parse_optdigits_test_csv(row.as_bytes()).expect("valid row");
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].label, 9);
+    }
+
+    #[test]
+    fn rejects_bad_column_counts_and_pixel_ranges() {
+        assert!(parse_optdigits_test_csv(b"1,2,3\n").is_err());
+        let row = format!("{}9\n", vec!["17,"; 64].concat());
+        assert!(parse_optdigits_test_csv(row.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn resize_preserves_uniform_intensity_and_finite_range() {
+        let resized = resize_8_to_28(&[16; 64]);
+        assert!(resized.iter().all(|value| *value == 1.0));
+        let zeros = resize_8_to_28(&[0; 64]);
+        assert!(zeros.iter().all(|value| *value == 0.0));
+    }
+
+    #[test]
+    fn resize_places_source_values_in_a_bounded_normalized_range() {
+        let mut pixels = [0; 64];
+        pixels[0] = 16;
+        let resized = resize_8_to_28(&pixels);
+        assert!(resized.iter().all(|value| (0.0..=1.0).contains(value)));
+        assert!(resized[0] > 0.0);
+        assert!(resized[27 * 28 + 27] == 0.0);
+    }
+}

@@ -1,18 +1,18 @@
 # CLI configuration (partial implementation)
 
-Executable: `quantforge` (Windows `quantforge.exe`). All commands are offline by default.
+Executable: `quantforge` (Windows `quantforge.exe`). Commands are offline by default.
 
-The `--version` and help commands work. The Windows `inspect` command launches the native C++ worker, loads an ONNX model with the CPU provider and reports its input/output metadata. It accepts `--worker PATH` for development and emits JSON with `--json`. The `optimize` command currently parses and validates its required configuration, then exits with an explicit message because the optimization engine is not connected.
+The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation and writes `baseline.json`. `optimize` currently validates its configuration and reports that optimization execution is not implemented.
 
 ```text
 quantforge --version
 quantforge inspect --model model.onnx [--worker path] [--json]
-quantforge baseline --model model.onnx --dataset validation.json --preprocess preprocess.json --metric top1-accuracy --output runs/base
+quantforge baseline --model mnist-12.onnx --dataset optdigits.tes --preprocess docs/datasets/uci-optdigits8-to-mnist28-v1.json --output runs/base [--worker path] [--json]
 quantforge optimize --model model.onnx --calibration calibration.json --validation validation.json --preprocess preprocess.json --metric top1-accuracy --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --max-candidates 40 --time-budget 30m --seed 42 --output runs/exp1
 quantforge report --run runs/exp1 --format html
 ```
 
-On Windows, `inspect` runs the adjacent `quantforge-benchmark-worker.exe` or a path supplied with `--worker` (also configurable through `QUANTFORGE_BENCHMARK_WORKER`). It loads the ONNX model with ONNX Runtime CPU and reports names, tensor types, shapes and runtime version. `--json` prints the complete versioned worker response; otherwise the CLI prints a short readable summary. The current CLI does not yet expose inference or benchmark options.
+On Windows, `inspect` and `baseline` run adjacent `quantforge-benchmark-worker.exe`, `--worker PATH`, or `QUANTFORGE_BENCHMARK_WORKER`. The baseline adapter accepts UCI `optdigits.tes`: exactly 64 comma-separated pixel integers in [0,16], followed by a label in [0,9] per row. It divides pixels by 16 and resizes row-major 8x8 data to 28x28 with half-pixel bilinear interpolation and edge clamping. The worker requires one float32 `[1,1,28,28]` input and one float32 `[1,10]` output. Reports contain dataset, preprocessing, and model SHA-256 values, correctness counts, runtime version, ONNX file bytes, CPU metadata, and a repeated latency benchmark (50 warm-ups, five rounds of 100 inferences, one intra-op thread). `external_tensor_data_included` is false; external model data is not accounted for. This is cross-domain evaluation data and is not the ONNX Zoo model's MNIST score. `--json` prints the report; otherwise a short summary is shown.
 
 ## Semantics
 
@@ -20,12 +20,12 @@ On Windows, `inspect` runs the adjacent `quantforge-benchmark-worker.exe` or a p
 - `1pp` = absolute accuracy fraction 0.01, not relative 1%. Accuracy loss accepts percentage-point values such as `1pp` and `0.5pp`.
 - `--objective p50-latency` measures CPU steady-state inference under a recorded workload.
 - Calibration and validation manifests must refer to non-overlapping samples.
-- `--json` output must use a versioned machine-readable schema.
+- Baseline output is a JSON result, not an Autopilot feasibility decision; no candidate search occurs.
 
 ## Exit codes (current subset)
 
-`0` help/version/inspect success; `1` a valid optimize configuration where execution is not yet implemented; `2` invalid arguments/configuration; `3` native worker or model inspection failure. Other planned result codes remain undefined until the corresponding behavior exists and is tested.
+`0` help/version/inspect/baseline success; `1` a valid optimize configuration where execution is not implemented; `2` invalid arguments/configuration; `3` native worker or baseline evaluation failure. Other planned result codes remain undefined until corresponding behavior exists and is tested.
 
 ## Output contract
 
-`manifest.json`, `results.json`, `report.html`, `artifacts/optimized.onnx` when feasible, and optional raw benchmark CSV/JSON. External tensor files must be exported alongside the model when required.
+Baseline command: `baseline.json`. Planned experiment output: `manifest.json`, `results.json`, `report.html`, `artifacts/optimized.onnx` when feasible, and optional raw benchmark JSON. External tensor files must be exported alongside the model when required.

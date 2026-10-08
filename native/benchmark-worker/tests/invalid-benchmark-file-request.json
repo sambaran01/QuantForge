@@ -1,0 +1,1 @@
+{"protocol_version":1,"request_id":"ctest-benchmark-file","operation":"benchmark_file","inputs":{"model_path":"placeholder","input_file_path":"placeholder","input_name":"Input3","sample_count":1,"sample_shape":[1,1,28,28]},"settings":{},"limits":{"timeout_seconds":30},"output_dir":"runs/test"}

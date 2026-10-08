@@ -16,8 +16,8 @@ Linux builds and packages are deferred beyond the current release target. Existi
 ## Backlog by priority
 
 ### P0 — necessary for credible MVP
-- [ ] Define and validate ONNX input/output contract, task metric and preprocessing pipeline.
-- [ ] Capture baseline, operator compatibility, CPU feature flags and runtime versions.
+- [ ] Define and validate ONNX input/output contract, task metric and preprocessing pipeline (UCI Optdigits v1 adapter implemented; general manifest and preprocessing adapters remain).
+- [ ] Capture baseline, operator compatibility, CPU feature flags and runtime versions (top-1 baseline currently captures model/dataset/preprocessing hashes and runtime; CPU metadata and operator profiling remain).
 - [x] Run subprocess workers with cancellation, timeout, exit-code and stderr capture (Rust runner implemented; Windows descendant termination falls back to direct-child kill if System32 `taskkill.exe` fails).
 - [x] Candidate fingerprinting and duplicate suppression (SHA-256 component hashing and streaming artifact hashing implemented; canonical structured input serialization remains caller-owned).
 - [ ] Deterministic calibration sampling; separate full validation set.
@@ -30,8 +30,9 @@ Linux builds and packages are deferred beyond the current release target. Existi
 - [x] Build a C++20 worker that validates protocol v1, inspects ONNX input/output metadata, runs bounded float32 inference, and reports serial latency percentiles.
 - [x] Verify the worker against a tiny generated ONNX graph and malformed input cases.
 - [x] Connect the Rust engine to the compiled native worker in a Windows CLI integration test and expose model inspection through the CLI.
-- [ ] Select a redistributable classification model and licensed held-out dataset; implement matching preprocessing and top-1 accuracy evaluation.
-- [ ] Produce an end-to-end baseline report that includes model plus external-data size and reproducibility metadata.
+- [x] Select a licensed held-out dataset and implement matching preprocessing and top-1 accuracy evaluation for the ONNX Zoo MNIST model with UCI Optdigits test split (explicitly cross-domain; not its original MNIST score).
+- [ ] Produce an end-to-end baseline report that includes model plus external-data size and reproducibility metadata (report now records hashes, empirical accuracy, CPU/runtime settings, raw latency samples, and explicitly marks external tensor bytes unaccounted; full artifact accounting and environment fields remain).
+- [x] Connect representative-input CPU benchmark results and hardware/thread provenance to the baseline report (serial 1-thread workload, 50 warm-ups, five rounds of 100, raw samples retained; measurement is local and no speedup claim is made).
 
 ### P1 — differentiators
 - [ ] Operator-level profiling and quantization sensitivity analysis.

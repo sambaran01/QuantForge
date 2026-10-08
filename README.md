@@ -4,7 +4,7 @@
 
 QuantForge helps ML students and engineers optimize supported ONNX models for a specific CPU, while tracking model size, predictive accuracy, and inference latency. It is a native desktop application with a scriptable CLI, not a cloud service.
 
-> **Status:** Early Windows x64 implementation. Rust candidate foundations and a standalone C++ ONNX Runtime 1.30.0 worker now support protocol-v1 model inspection, bounded float32 inference, and serial CPU latency sampling. The CLI does not invoke these native operations yet. A held-out dataset evaluator, end-to-end classification baseline, quantization, Autopilot execution, desktop app, and distributable packages remain unimplemented. Test fixtures verify function behavior; no performance claims are made.
+> **Status:** Early Windows x64 implementation. Rust candidate foundations and a C++ ONNX Runtime 1.30.0 worker support model inspection, bounded float32 inference, serial CPU latency sampling, and a named UCI Optdigits top-1 evaluation path. `quantforge baseline` evaluates the held-out UCI test split against a single-input 28x28 float32 digit classifier and writes a hash-bearing JSON report. This is a cross-domain input adaptation and must not be presented as the model's MNIST validation score. Quantization, Autopilot execution, desktop app, and distributable packages remain unimplemented. No performance claims are made.
 
 ## Core promise
 

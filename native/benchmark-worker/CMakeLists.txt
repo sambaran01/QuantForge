@@ -95,4 +95,20 @@ if(BUILD_TESTING)
             "-DREQUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark-model-request.json"
             "-DMODEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/identity.onnx"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_rejects_incorrect_evaluation_file_size
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/invalid-evaluation-file-request.json"
+            "-DMODEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/identity.onnx"
+            "-DTENSOR_PATH=${CMAKE_CURRENT_BINARY_DIR}/one-byte-tensor.bin"
+            "-DEXPECTED_CODE=INVALID_INPUT"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_rejects_incorrect_benchmark_file_size
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/invalid-benchmark-file-request.json"
+            "-DMODEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/identity.onnx"
+            "-DTENSOR_PATH=${CMAKE_CURRENT_BINARY_DIR}/one-byte-benchmark-tensor.bin"
+            "-DEXPECTED_CODE=INVALID_INPUT"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
 endif()
