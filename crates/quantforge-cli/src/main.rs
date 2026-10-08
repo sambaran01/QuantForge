@@ -117,21 +117,121 @@ fn baseline_command(options: &[String]) -> Result<(), (u8, String)> {
     let worker_path = locate_worker(worker_path)?;
     let working_directory = env::current_dir()
         .map_err(|error| (3, format!("could not determine current directory: {error}")))?;
-    let report = quantforge_core::evaluation::evaluate_uci_optdigits_top1(
+    std::fs::create_dir_all(&output_directory)
+        .map_err(|error| (3, format!("could not create report directory: {error}")))?;
+    let artifact_store =
+        quantforge_core::artifacts::ArtifactStore::open(&output_directory.join("artifacts"))
+            .map_err(|error| (3, format!("could not open artifact store: {error}")))?;
+    let model_artifact = artifact_store
+        .ingest(&model_path)
+        .map_err(|error| (3, format!("could not register source model: {error}")))?;
+    let store =
+        quantforge_core::store::ExperimentStore::open(&output_directory.join("experiments.sqlite"))
+            .map_err(|error| (3, format!("could not open experiment journal: {error}")))?;
+    let experiment_id = format!(
+        "baseline-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let (dataset_sha256, _) =
+        quantforge_core::artifacts::fingerprint_file(&dataset_path).map_err(|error| {
+            (
+                3,
+                format!("could not fingerprint validation dataset: {error}"),
+            )
+        })?;
+    let created = store
+        .create(&quantforge_core::store::ExperimentSpec {
+            id: experiment_id.clone(),
+            configuration: serde_json::json!({
+                "workflow": "baseline",
+                "dataset_id": "uci-optical-recognition-of-handwritten-digits",
+                "dataset_split": "test",
+                "preprocessing_id": "uci-optdigits8-to-mnist28-v1",
+                "source": "cli-baseline",
+            }),
+            source_model_sha256: model_artifact.sha256.clone(),
+            validation_manifest_sha256: dataset_sha256.clone(),
+            calibration_manifest_sha256: None,
+        })
+        .map_err(|error| (3, format!("could not create baseline experiment: {error}")))?;
+    store
+        .transition(
+            &created.id,
+            quantforge_core::store::ExperimentStatus::Running,
+            &serde_json::json!({"source": "cli-baseline"}),
+        )
+        .map_err(|error| (3, format!("could not start baseline experiment: {error}")))?;
+    let report = match quantforge_core::evaluation::evaluate_uci_optdigits_top1(
         &model_path,
         &dataset_path,
         &preprocessing_path,
         &worker_path,
         &working_directory,
-    )
-    .map_err(|error| (3, format!("baseline evaluation failed: {error}")))?;
-    std::fs::create_dir_all(&output_directory)
-        .map_err(|error| (3, format!("could not create report directory: {error}")))?;
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            let journal = store.transition(
+                &created.id,
+                quantforge_core::store::ExperimentStatus::Failed,
+                &serde_json::json!({"error": error.to_string()}),
+            );
+            return match journal {
+                Ok(_) => Err((3, format!("baseline evaluation failed: {error}"))),
+                Err(journal_error) => Err((3, format!("baseline evaluation failed: {error}; could not record failure: {journal_error}"))),
+            };
+        }
+    };
+    if report.model_sha256 != model_artifact.sha256 || report.dataset_sha256 != dataset_sha256 {
+        let _ = store.transition(
+            &created.id,
+            quantforge_core::store::ExperimentStatus::Failed,
+            &serde_json::json!({"error": "input changed during baseline evaluation"}),
+        );
+        return Err((
+            3,
+            "model or validation dataset changed during baseline evaluation".to_owned(),
+        ));
+    }
     let report_path = output_directory.join("baseline.json");
     let report_bytes = serde_json::to_vec_pretty(&report)
         .map_err(|error| (3, format!("could not serialize baseline report: {error}")))?;
     std::fs::write(&report_path, report_bytes)
         .map_err(|error| (3, format!("could not write baseline report: {error}")))?;
+    let report_artifact = artifact_store
+        .ingest(&report_path)
+        .map_err(|error| (3, format!("could not register baseline report: {error}")))?;
+    store
+        .attach_artifact(
+            &artifact_store,
+            &created.id,
+            "source-model",
+            &model_artifact,
+        )
+        .and_then(|_| {
+            store.attach_artifact(
+                &artifact_store,
+                &created.id,
+                "baseline-report",
+                &report_artifact,
+            )
+        })
+        .map_err(|error| (3, format!("could not index baseline artifacts: {error}")))?;
+    store
+        .transition(
+            &created.id,
+            quantforge_core::store::ExperimentStatus::Succeeded,
+            &serde_json::json!({
+                "correct_count": report.correct_count,
+                "sample_count": report.sample_count,
+                "top1_accuracy": report.top1_accuracy,
+                "report_sha256": report_artifact.sha256,
+            }),
+        )
+        .map_err(|error| (3, format!("could not finish baseline experiment: {error}")))?;
     if json_output {
         println!(
             "{}",

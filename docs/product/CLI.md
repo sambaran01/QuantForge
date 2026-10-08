@@ -2,7 +2,7 @@
 
 Executable: `quantforge` (Windows `quantforge.exe`). Commands are offline by default.
 
-The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation and writes `baseline.json`. `optimize` currently validates its configuration and reports that optimization execution is not implemented.
+The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation, writes `baseline.json`, creates `experiments.sqlite`, and stores verified model/report objects under `artifacts/`. Its lifecycle is recorded as queued, running, and succeeded; evaluation errors are recorded as failed. A process interruption during evaluation leaves a queued/running journal entry for later recovery. `optimize` currently validates its configuration and reports that optimization execution is not implemented.
 
 ```text
 quantforge --version
@@ -28,4 +28,4 @@ On Windows, `inspect` and `baseline` run adjacent `quantforge-benchmark-worker.e
 
 ## Output contract
 
-Baseline command: `baseline.json`. Planned experiment output: `manifest.json`, `results.json`, `report.html`, `artifacts/optimized.onnx` when feasible, and optional raw benchmark JSON. External tensor files must be exported alongside the model when required.
+Baseline output: `baseline.json`, `experiments.sqlite`, and `artifacts/<first-two-digest-hex>/<sha256>` for the source model and report. Dataset content is fingerprinted but not copied into the artifact store. Planned optimization output: `manifest.json`, `results.json`, `report.html`, `artifacts/optimized.onnx` when feasible, and optional raw benchmark JSON. External tensor files must be exported alongside the model when required.

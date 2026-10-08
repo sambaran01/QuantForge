@@ -157,6 +157,24 @@ impl ArtifactStore {
     }
 }
 
+/// Fingerprints a regular file without copying it into the artifact store.
+/// The same per-file limit as artifact ingestion applies to bound work on untrusted paths.
+pub fn fingerprint_file(path: &Path) -> Result<(String, u64), ArtifactError> {
+    let mut input = File::open(path).map_err(ArtifactError::Io)?;
+    let metadata = input.metadata().map_err(ArtifactError::Io)?;
+    if !metadata.is_file() {
+        return Err(ArtifactError::InvalidSource);
+    }
+    if metadata.len() > MAX_ARTIFACT_BYTES {
+        return Err(ArtifactError::TooLarge(metadata.len()));
+    }
+    let (digest, size) = copy_and_hash(&mut input, &mut io::sink()).map_err(ArtifactError::Io)?;
+    if size != metadata.len() {
+        return Err(ArtifactError::SourceChanged);
+    }
+    Ok((digest, size))
+}
+
 fn object_path(digest: &str) -> PathBuf {
     PathBuf::from(&digest[..2]).join(digest)
 }
@@ -287,7 +305,8 @@ impl std::error::Error for ArtifactError {
 
 #[cfg(test)]
 mod tests {
-    use super::{ArtifactError, ArtifactStore};
+    use super::{fingerprint_file, ArtifactError, ArtifactStore};
+    use sha2::{Digest, Sha256};
     use std::fs;
     use std::path::PathBuf;
 
@@ -319,6 +338,19 @@ mod tests {
         );
         fs::remove_dir_all(root).expect("remove store");
         fs::remove_file(source).expect("remove source");
+    }
+
+    #[test]
+    fn fingerprints_without_importing_content() {
+        let root = temp_root("fingerprint-only");
+        fs::create_dir_all(&root).expect("create test root");
+        let source = root.join("validation.csv");
+        fs::write(&source, b"held-out inputs").expect("write source");
+        let (digest, size) = fingerprint_file(&source).expect("fingerprint source");
+        assert_eq!(digest, format!("{:x}", Sha256::digest(b"held-out inputs")));
+        assert_eq!(size, 15);
+        assert_eq!(fs::read(&source).expect("read source"), b"held-out inputs");
+        fs::remove_dir_all(root).expect("remove test root");
     }
 
     #[test]

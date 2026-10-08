@@ -2,8 +2,8 @@
 
 **Last reviewed:** 2026-10-09
 **Phase:** 1 — native inference
-**Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: a named UCI Optdigits top-1 baseline and file-backed serial CPU benchmark run through the Rust CLI and native worker. Its preprocessing adapter pins one single-file model hash, so that model's complete artifact size is measurable. Strict reusable dataset manifests, split-overlap checking, deterministic calibration selection, a transactional SQLite experiment journal, and a verified content-addressed artifact index are implemented; CLI workflow integration, quantization, and candidate optimization remain incomplete.
-**Latest verified implementation commit:** `d4b844c` — `feat(core): add content-addressed artifact index`.
+**Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: a named UCI Optdigits top-1 baseline and file-backed serial CPU benchmark run through the Rust CLI and native worker. Its preprocessing adapter pins one single-file model hash, so that model's complete artifact size is measurable. Strict reusable dataset manifests, split-overlap checking, deterministic calibration selection, a transactional SQLite experiment journal, and a verified content-addressed artifact index are implemented; CLI baseline persistence is integrated. Quantization, candidate optimization, desktop, and distributable packages remain incomplete.
+**Latest verified implementation commit:** `d4b844c` — `feat(core): add content-addressed artifact index` (CLI persistence work is being verified).
 
 ## Verified implementation and checks
 
@@ -48,6 +48,10 @@
 - [x] Content-addressed artifact storage streams bounded files while hashing, verifies digest-derived paths and contents, deduplicates identical artifacts, and rejects forged paths.
 - [x] SQLite schema v2 indexes artifacts and stable experiment roles; migration from v1 and idempotent attachment are tested.
 - [x] Full workspace format, warning-free Clippy, all 55 tests, and optimized release build passed offline after artifact indexing.
+- [x] CLI baseline creates a recoverable queued/running journal entry before evaluation; records failed worker evaluations; on success attaches verified source-model/report artifacts and completes the run.
+- [x] Validation dataset content is fingerprinted for the journal without copying the dataset into the artifact store.
+- [x] Full workspace format, warning-free Clippy, 56 tests, and optimized release build passed offline after baseline persistence integration.
+- [x] Actual offline CLI baseline rerun succeeded with the pinned ONNX model/UCI split (1,095/1,797); SQLite inspection confirmed queued/running/succeeded events and model/report artifact links. A deliberate stale-worker failure produced queued/running/failed with no success artifacts.
 - [x] M0 Windows acceptance verified: CLI launches, format/Clippy/tests/release build pass offline after dependency fetch; Linux support is deferred.
 
 ## Not yet implemented
@@ -55,7 +59,7 @@
 - [ ] Tauri desktop app.
 - [ ] Connect general dataset manifests/adapters to evaluation and quantization (UCI baseline adapter still reads only the official test CSV file).
 - [ ] Quantization worker, calibration, dataset adapters.
-- [ ] CLI baseline experiment-store integration and orphan artifact cleanup (verified artifact index and journal are available in core).
+- [ ] Orphan artifact cleanup and recovery policy for interrupted or partially persisted CLI runs.
 - [ ] Baseline evaluator support for generic tasks and model formats, generic external model data accounting, accuracy uncertainty reporting and candidate comparison/search.
 - [ ] Desktop UI and reports, installers and clean-machine release smoke tests.
 
@@ -65,7 +69,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 
 ## Immediate next task
 
-**Next:** Connect successful CLI baseline runs to persisted lifecycle history and register the source model and report in the artifact store. Then wire manifests and selected calibration samples into a quantization worker. Extend artifact size accounting beyond the currently hash-pinned single-file baseline model before accepting other models into size-constrained runs.
+**Next:** Implement safe orphan-artifact cleanup/recovery policy, then start a quantization worker boundary and test it against the existing dataset manifests and deterministic calibration selector. Extend artifact size accounting beyond the currently hash-pinned single-file baseline model before accepting other models into size-constrained runs.
 
 ## Blockers / decisions pending
 
@@ -101,6 +105,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-09 | Dataset manifest and deterministic calibration utilities added | Commit `b4b325a`; Rust format/Clippy passed, 48 workspace tests passed offline, release build passed; tests cover path traversal, duplicate IDs, content/ID overlap, seed replay, bounded selection, canonical hash replay, and changed input bytes |
 | 2026-10-09 | SQLite experiment lifecycle journal added | Commit `1169b0e`; exact `rusqlite` 0.32.1 dependency resolved and locked; Rust format/Clippy passed; all 52 workspace tests and offline release build passed; persistent queued/running recovery verified after database reopen; CLI and artifact-index integration remain |
 | 2026-10-09 | Content-addressed artifact store and SQLite v2 artifact roles added | Commit `d4b844c`; Windows format and warning-free Clippy passed; all 55 workspace tests and optimized release build passed offline; v1 migration, integrity verification, deduplication, forged-path rejection, and role-binding behavior tested |
+| 2026-10-09 | CLI baseline lifecycle and artifact persistence integrated | Workspace format/Clippy/tests (56)/release build passed offline; fresh real run returned 1,095/1,797 and produced a succeeded journal plus verified source/report artifacts; stale worker failure was recorded as failed; dataset was fingerprinted without copying it |
 
 ## Updating this file
 
