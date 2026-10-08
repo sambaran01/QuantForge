@@ -129,6 +129,17 @@ pub struct ArtifactAttachment {
     pub artifact: ArtifactRecord,
 }
 
+/// Result of pruning indexed artifacts that have no experiment role references.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ArtifactGcReport {
+    /// Artifact index rows removed from SQLite.
+    pub index_rows_removed: usize,
+    /// Object files removed after the database transaction committed.
+    pub files_removed: usize,
+    /// Object files already absent when their unreferenced rows were pruned.
+    pub files_already_missing: usize,
+}
+
 /// SQLite-backed experiment journal. Each store serializes access to its connection;
 /// SQLite transactions provide atomic state plus event updates.
 pub struct ExperimentStore {
@@ -312,11 +323,13 @@ impl ExperimentStore {
         }
         let byte_size =
             i64::try_from(artifact.byte_size).map_err(|_| StoreError::InvalidArtifactRecord)?;
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(StoreError::Sqlite)?;
         artifact_store
             .verify_record(artifact)
             .map_err(StoreError::ArtifactVerification)?;
-        let mut connection = self.lock()?;
-        let transaction = connection.transaction().map_err(StoreError::Sqlite)?;
         transaction
             .execute(
                 "INSERT INTO artifacts (sha256, byte_size, relative_path) VALUES (?1, ?2, ?3) ON CONFLICT(sha256) DO NOTHING",
@@ -385,6 +398,64 @@ impl ExperimentStore {
             .map_err(StoreError::Sqlite)?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(StoreError::Sqlite)
+    }
+
+    /// Prunes indexed artifact rows with no experiment references, then removes their objects.
+    /// Holding an immediate SQLite transaction prevents a concurrent attachment from racing the
+    /// selection. The transaction commits before files are removed, so a crash leaves only an
+    /// unindexed object that a later dedicated filesystem sweep can safely identify.
+    pub fn collect_unreferenced_artifacts(
+        &self,
+        artifact_store: &ArtifactStore,
+    ) -> Result<ArtifactGcReport, StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(StoreError::Sqlite)?;
+        let records = {
+            let mut statement = transaction
+                .prepare("SELECT a.sha256, a.byte_size, a.relative_path FROM artifacts a WHERE NOT EXISTS (SELECT 1 FROM experiment_artifacts ea WHERE ea.artifact_sha256 = a.sha256) ORDER BY a.sha256")
+                .map_err(StoreError::Sqlite)?;
+            let rows = statement
+                .query_map([], |row| {
+                    let byte_size: i64 = row.get(1)?;
+                    let byte_size = u64::try_from(byte_size).map_err(|_| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Integer,
+                            Box::new(std::io::Error::other("negative artifact size")),
+                        )
+                    })?;
+                    Ok(ArtifactRecord {
+                        sha256: row.get(0)?,
+                        byte_size,
+                        relative_path: row.get(2)?,
+                    })
+                })
+                .map_err(StoreError::Sqlite)?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::Sqlite)?
+        };
+        let index_rows_removed = transaction
+            .execute("DELETE FROM artifacts WHERE NOT EXISTS (SELECT 1 FROM experiment_artifacts ea WHERE ea.artifact_sha256 = artifacts.sha256)", [])
+            .map_err(StoreError::Sqlite)?;
+        transaction.commit().map_err(StoreError::Sqlite)?;
+
+        let mut report = ArtifactGcReport {
+            index_rows_removed,
+            ..ArtifactGcReport::default()
+        };
+        for record in records {
+            if artifact_store
+                .remove_record(&record)
+                .map_err(StoreError::ArtifactVerification)?
+            {
+                report.files_removed += 1;
+            } else {
+                report.files_already_missing += 1;
+            }
+        }
+        Ok(report)
     }
 
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
@@ -761,6 +832,56 @@ mod tests {
             1
         );
         drop(artifacts);
+        drop(store);
+        std::fs::remove_dir_all(root).expect("remove test root");
+    }
+
+    #[test]
+    fn garbage_collection_removes_only_unreferenced_indexed_objects() {
+        let root = std::env::temp_dir().join(format!(
+            "quantforge-artifact-gc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create test root");
+        let db_path = root.join("experiments.sqlite");
+        let store = ExperimentStore::open(&db_path).expect("open journal");
+        store.create(&spec("gc-run")).expect("create experiment");
+        let source = root.join("model.onnx");
+        let orphan_source = root.join("orphan.onnx");
+        std::fs::write(&source, b"referenced").expect("write source");
+        std::fs::write(&orphan_source, b"unreferenced").expect("write orphan");
+        let artifact_store = ArtifactStore::open(&root.join("artifacts")).expect("open objects");
+        let referenced = artifact_store.ingest(&source).expect("ingest referenced");
+        let orphan = artifact_store
+            .ingest(&orphan_source)
+            .expect("ingest orphan");
+        store
+            .attach_artifact(&artifact_store, "gc-run", "model", &referenced)
+            .expect("attach referenced object");
+        {
+            let connection = store.lock().expect("lock journal");
+            connection
+                .execute(
+                    "INSERT INTO artifacts (sha256, byte_size, relative_path) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![orphan.sha256, orphan.byte_size as i64, orphan.relative_path],
+                )
+                .expect("index orphan object");
+        }
+        let report = store
+            .collect_unreferenced_artifacts(&artifact_store)
+            .expect("collect orphans");
+        assert_eq!(report.index_rows_removed, 1);
+        assert_eq!(report.files_removed, 1);
+        assert!(artifact_store.verify_record(&referenced).is_ok());
+        assert!(matches!(
+            artifact_store.verify_record(&orphan),
+            Err(crate::artifacts::ArtifactError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound
+        ));
         drop(store);
         std::fs::remove_dir_all(root).expect("remove test root");
     }

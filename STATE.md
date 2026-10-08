@@ -3,7 +3,7 @@
 **Last reviewed:** 2026-10-09
 **Phase:** 1 — native inference
 **Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: a named UCI Optdigits top-1 baseline and file-backed serial CPU benchmark run through the Rust CLI and native worker. Its preprocessing adapter pins one single-file model hash, so that model's complete artifact size is measurable. Strict reusable dataset manifests, split-overlap checking, deterministic calibration selection, a transactional SQLite experiment journal, and a verified content-addressed artifact index are implemented; CLI baseline persistence is integrated. Quantization, candidate optimization, desktop, and distributable packages remain incomplete.
-**Latest verified implementation commit:** `b690e6a` — `feat(cli): persist baseline runs and artifacts`.
+**Latest verified implementation commit:** `b690e6a` — `feat(cli): persist baseline runs and artifacts` (artifact pruning changes are verified and pending commit).
 
 ## Verified implementation and checks
 
@@ -52,6 +52,8 @@
 - [x] Validation dataset content is fingerprinted for the journal without copying the dataset into the artifact store.
 - [x] Full workspace format, warning-free Clippy, 56 tests, and optimized release build passed offline after baseline persistence integration.
 - [x] Actual offline CLI baseline rerun succeeded with the pinned ONNX model/UCI split (1,095/1,797); SQLite inspection confirmed queued/running/succeeded events and model/report artifact links. A deliberate stale-worker failure produced queued/running/failed with no success artifacts.
+- [x] SQLite artifact pruning removes indexed objects with no experiment references; immediate write transaction serializes pruning against attachment, and file removal happens only after metadata commit.
+- [x] Full workspace format, warning-free Clippy, 57 tests, and optimized release build passed offline after artifact-pruning changes.
 - [x] M0 Windows acceptance verified: CLI launches, format/Clippy/tests/release build pass offline after dependency fetch; Linux support is deferred.
 
 ## Not yet implemented
@@ -59,7 +61,7 @@
 - [ ] Tauri desktop app.
 - [ ] Connect general dataset manifests/adapters to evaluation and quantization (UCI baseline adapter still reads only the official test CSV file).
 - [ ] Quantization worker, calibration, dataset adapters.
-- [ ] Orphan artifact cleanup and recovery policy for interrupted or partially persisted CLI runs.
+- [ ] Filesystem sweep for unindexed objects/stale incoming files and an explicit startup recovery action for interrupted or partially persisted CLI runs.
 - [ ] Baseline evaluator support for generic tasks and model formats, generic external model data accounting, accuracy uncertainty reporting and candidate comparison/search.
 - [ ] Desktop UI and reports, installers and clean-machine release smoke tests.
 
@@ -69,7 +71,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 
 ## Immediate next task
 
-**Next:** Implement safe orphan-artifact cleanup/recovery policy, then start a quantization worker boundary and test it against the existing dataset manifests and deterministic calibration selector. Extend artifact size accounting beyond the currently hash-pinned single-file baseline model before accepting other models into size-constrained runs.
+**Next:** Define the quantization worker request/response boundary and connect it to the existing dataset manifests and deterministic calibration selector. In parallel, add explicit CLI recovery for interrupted runs and safe sweeping of unindexed artifact files. Extend artifact size accounting beyond the currently hash-pinned single-file baseline model before accepting other models into size-constrained runs.
 
 ## Blockers / decisions pending
 
@@ -106,6 +108,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-09 | SQLite experiment lifecycle journal added | Commit `1169b0e`; exact `rusqlite` 0.32.1 dependency resolved and locked; Rust format/Clippy passed; all 52 workspace tests and offline release build passed; persistent queued/running recovery verified after database reopen; CLI and artifact-index integration remain |
 | 2026-10-09 | Content-addressed artifact store and SQLite v2 artifact roles added | Commit `d4b844c`; Windows format and warning-free Clippy passed; all 55 workspace tests and optimized release build passed offline; v1 migration, integrity verification, deduplication, forged-path rejection, and role-binding behavior tested |
 | 2026-10-09 | CLI baseline lifecycle and artifact persistence integrated | Workspace format/Clippy/tests (56)/release build passed offline; fresh real run returned 1,095/1,797 and produced a succeeded journal plus verified source/report artifacts; stale worker failure was recorded as failed; dataset was fingerprinted without copying it |
+| 2026-10-09 | Indexed unreferenced artifact pruning added | Core test proves only unreferenced indexed object is removed and referenced model remains verifiable; immediate SQLite write transaction serializes with attach; full format/Clippy, 57 workspace tests and release build passed offline |
 
 ## Updating this file
 

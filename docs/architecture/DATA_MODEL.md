@@ -14,7 +14,9 @@
 
 The Rust core now has a versioned SQLite experiment journal with transactional experiment creation/status changes, append-only lifecycle events, JSON configuration, model/dataset fingerprints, and a query for queued/running work after restart. Schema version 2 uses foreign keys, WAL mode, busy timeout, JSON validity checks, a digest-indexed artifact table, and named experiment-to-artifact roles. SQLite files remain local and offline. Do not store full private datasets unless the user explicitly requests import/copy.
 
-`ArtifactStore` streams source files into a temporary object while calculating SHA-256, caps individual files at 16 GiB, and atomically places completed objects under `<first-two-digest-hex>/<full-sha256>`. It deduplicates repeated content and verifies size, digest-derived path and file hash before returning objects or indexing them. Database paths remain relative to the store root. If metadata persistence fails after import, the immutable content-addressed file may remain unreferenced; automatic garbage collection is future work.
+`ArtifactStore` streams source files into a temporary object while calculating SHA-256, caps individual files at 16 GiB, and atomically places completed objects under `<first-two-digest-hex>/<full-sha256>`. It deduplicates repeated content and verifies size, digest-derived path and file hash before returning objects or indexing them. Database paths remain relative to the store root. If metadata persistence fails after import, the immutable content-addressed file may remain unreferenced.
+
+`ExperimentStore::collect_unreferenced_artifacts` removes indexed objects with no experiment-role references. It serializes against attachment using an immediate SQLite transaction, commits metadata removal before deleting files, and reports missing files. A crash after commit can leave an unindexed object; automatic filesystem sweeps of unindexed objects and stale `.incoming-*` files are not implemented.
 
 ## Artifact size accounting
 

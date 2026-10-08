@@ -151,6 +151,37 @@ impl ArtifactStore {
         self.verify(&record.sha256, record.byte_size)
     }
 
+    /// Removes one unreferenced object at its digest-derived path.
+    pub(crate) fn remove_record(&self, record: &ArtifactRecord) -> Result<bool, ArtifactError> {
+        if !is_sha256(&record.sha256)
+            || record.relative_path
+                != object_path(&record.sha256)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+        {
+            return Err(ArtifactError::InvalidRecordPath);
+        }
+        let path = self.root.join(object_path(&record.sha256));
+        let parent = path.parent().ok_or(ArtifactError::InvalidRecordPath)?;
+        let canonical_parent = match parent.canonicalize() {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(ArtifactError::Io(error)),
+        };
+        if !canonical_parent.starts_with(&self.root) {
+            return Err(ArtifactError::StorePathEscaped);
+        }
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => {
+                fs::remove_file(path).map_err(ArtifactError::Io)?;
+                Ok(true)
+            }
+            Ok(_) => Err(ArtifactError::InvalidObject),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(ArtifactError::Io(error)),
+        }
+    }
+
     /// Returns the canonical root path for database configuration and diagnostics.
     pub fn root(&self) -> &Path {
         &self.root
