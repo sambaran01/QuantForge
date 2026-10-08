@@ -14,8 +14,9 @@
 - [x] Default 256 MiB and 1 percentage-point constraints implemented with boundary unit tests.
 - [x] Worker protocol v1 JSON Schema added and referenced from protocol documentation.
 - [x] Windows/Linux CI workflow added for format, Clippy, tests, and release builds.
-- [x] Windows local checks passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (6 tests), and `cargo build --workspace --release --locked`.
+- [x] Windows local checks passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (8 tests), and `cargo build --workspace --release --locked`.
 - [x] Worker protocol schema JSON and workspace TOML parsed successfully; `git diff --check` passed.
+- [x] Core existing-path resolver rejects traversal and absolute paths and checks canonical containment; focused tests added.
 
 ## Not yet implemented
 
@@ -32,7 +33,7 @@ Windows local verification passed with Cargo 1.99.0 found at `C:\Users\Lenovo\.c
 
 ## Immediate next task
 
-**M0.1:** Confirm the Linux CI job passes. Then continue M0 with worker protocol conformance and process-supervision foundations. Do not begin quantization before baseline correctness is demonstrated.
+**Next:** Confirm the Linux CI job passes. Then continue M0 with worker protocol conformance and process-supervision foundations. Do not begin quantization before baseline correctness is demonstrated.
 
 ## Blockers / decisions pending
 
@@ -47,6 +48,7 @@ Windows local verification passed with Cargo 1.99.0 found at `C:\Users\Lenovo\.c
 |---|---|---|
 | 2026-10-09 | Documentation plan created | Markdown files in this repository; no builds/tests asserted |
 | 2026-10-09 | M0.1 implementation scaffold added | Windows format, Clippy, 6 tests and locked release build passed; schema JSON/TOML parse and `git diff --check` passed; Linux CI pending |
+| 2026-10-09 | Core path containment helper added | Windows format, Clippy, 8 workspace tests and locked release build passed; traversal, absolute path and existing child path cases covered |
 
 ## Updating this file
 
