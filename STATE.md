@@ -2,8 +2,8 @@
 
 **Last reviewed:** 2026-10-09
 **Phase:** 1 — native inference
-**Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: a named UCI Optdigits top-1 baseline and file-backed serial CPU benchmark run through the Rust CLI and native worker. Its preprocessing adapter pins one single-file model hash, so that model's complete artifact size is measurable. Strict reusable dataset manifests, split-overlap checking, deterministic calibration selection, and a transactional SQLite experiment journal are implemented; artifact indexing, CLI workflow integration, quantization, and candidate optimization remain incomplete.
-**Latest verified implementation commit:** `1169b0e` — `feat(core): persist experiment lifecycle in sqlite`.
+**Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: a named UCI Optdigits top-1 baseline and file-backed serial CPU benchmark run through the Rust CLI and native worker. Its preprocessing adapter pins one single-file model hash, so that model's complete artifact size is measurable. Strict reusable dataset manifests, split-overlap checking, deterministic calibration selection, a transactional SQLite experiment journal, and a verified content-addressed artifact index are implemented; CLI workflow integration, quantization, and candidate optimization remain incomplete.
+**Latest verified implementation commit:** `d4b844c` — `feat(core): add content-addressed artifact index`.
 
 ## Verified implementation and checks
 
@@ -45,6 +45,9 @@
 - [x] Experiment creation and valid status transitions persist metadata and append-only events transactionally; queued/running entries are queryable after reopening for crash recovery.
 - [x] Store tests cover roundtrip persistence, status/event atomicity, invalid transitions, split-fingerprint rejection, and queued/running recovery after reopen.
 - [x] Full workspace format/Clippy passed, 52 tests passed offline, and optimized release build passed after SQLite integration.
+- [x] Content-addressed artifact storage streams bounded files while hashing, verifies digest-derived paths and contents, deduplicates identical artifacts, and rejects forged paths.
+- [x] SQLite schema v2 indexes artifacts and stable experiment roles; migration from v1 and idempotent attachment are tested.
+- [x] Full workspace format, warning-free Clippy, all 55 tests, and optimized release build passed offline after artifact indexing.
 - [x] M0 Windows acceptance verified: CLI launches, format/Clippy/tests/release build pass offline after dependency fetch; Linux support is deferred.
 
 ## Not yet implemented
@@ -52,7 +55,7 @@
 - [ ] Tauri desktop app.
 - [ ] Connect general dataset manifests/adapters to evaluation and quantization (UCI baseline adapter still reads only the official test CSV file).
 - [ ] Quantization worker, calibration, dataset adapters.
-- [ ] Content-addressed artifact index and CLI experiment-store integration (SQLite journal primitives are available in core).
+- [ ] CLI baseline experiment-store integration and orphan artifact cleanup (verified artifact index and journal are available in core).
 - [ ] Baseline evaluator support for generic tasks and model formats, generic external model data accounting, accuracy uncertainty reporting and candidate comparison/search.
 - [ ] Desktop UI and reports, installers and clean-machine release smoke tests.
 
@@ -62,7 +65,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 
 ## Immediate next task
 
-**Next:** Add content-addressed artifact registration with integrity verification, then connect persisted experiment lifecycle/status history to the CLI baseline workflow. After that, wire manifests and selected calibration samples into the quantization worker. Extend artifact size accounting beyond the currently hash-pinned, single-file baseline model before accepting other models into size-constrained runs.
+**Next:** Connect successful CLI baseline runs to persisted lifecycle history and register the source model and report in the artifact store. Then wire manifests and selected calibration samples into a quantization worker. Extend artifact size accounting beyond the currently hash-pinned single-file baseline model before accepting other models into size-constrained runs.
 
 ## Blockers / decisions pending
 
@@ -97,6 +100,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-09 | Supported baseline model size boundary pinned | Commit `a47ae4b`; exact model hash mismatch rejected; Rust format/Clippy/tests and release build passed; full offline baseline rerun confirmed 26,143 ONNX bytes, zero external tensor bytes and `artifact_size_complete: true` for this model only |
 | 2026-10-09 | Dataset manifest and deterministic calibration utilities added | Commit `b4b325a`; Rust format/Clippy passed, 48 workspace tests passed offline, release build passed; tests cover path traversal, duplicate IDs, content/ID overlap, seed replay, bounded selection, canonical hash replay, and changed input bytes |
 | 2026-10-09 | SQLite experiment lifecycle journal added | Commit `1169b0e`; exact `rusqlite` 0.32.1 dependency resolved and locked; Rust format/Clippy passed; all 52 workspace tests and offline release build passed; persistent queued/running recovery verified after database reopen; CLI and artifact-index integration remain |
+| 2026-10-09 | Content-addressed artifact store and SQLite v2 artifact roles added | Commit `d4b844c`; Windows format and warning-free Clippy passed; all 55 workspace tests and optimized release build passed offline; v1 migration, integrity verification, deduplication, forged-path rejection, and role-binding behavior tested |
 
 ## Updating this file
 
