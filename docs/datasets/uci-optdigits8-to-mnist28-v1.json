@@ -1,6 +1,7 @@
 {
   "id": "uci-optdigits8-to-mnist28-v1",
   "dataset_id": "uci-optical-recognition-of-handwritten-digits",
+  "model_sha256": "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd",
   "input_name": "Input3",
   "source_shape": [8, 8],
   "target_shape": [28, 28],

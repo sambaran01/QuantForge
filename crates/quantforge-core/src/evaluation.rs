@@ -30,7 +30,8 @@ pub struct Top1Report {
     pub preprocessing_sha256: String,
     pub model_sha256: String,
     pub onnx_file_bytes: u64,
-    pub external_tensor_data_included: bool,
+    pub external_tensor_data_bytes: u64,
+    pub artifact_size_complete: bool,
     pub sample_count: usize,
     pub correct_count: usize,
     pub top1_accuracy: f64,
@@ -101,6 +102,9 @@ pub fn evaluate_uci_optdigits_top1(
     }
     let preprocessing_sha256 = sha256(&preprocessing_bytes);
     let model_sha256 = hash_file(&model)?;
+    if !is_sha256(&spec.model_sha256) || model_sha256 != spec.model_sha256 {
+        return Err(EvaluationError::UnsupportedModelHash);
+    }
     let dataset_sha256 = sha256(&dataset_bytes);
 
     let tensor_path = TemporaryFile(create_tensor_file(&samples)?);
@@ -233,7 +237,8 @@ pub fn evaluate_uci_optdigits_top1(
         preprocessing_sha256,
         model_sha256,
         onnx_file_bytes: model_metadata.len(),
-        external_tensor_data_included: false,
+        external_tensor_data_bytes: 0,
+        artifact_size_complete: true,
         sample_count: samples.len(),
         correct_count,
         top1_accuracy: correct_count as f64 / samples.len() as f64,
@@ -248,6 +253,7 @@ pub fn evaluate_uci_optdigits_top1(
 struct PreprocessingSpec {
     id: String,
     dataset_id: String,
+    model_sha256: String,
     input_name: String,
     source_shape: [usize; 2],
     target_shape: [usize; 2],
@@ -361,6 +367,13 @@ fn sha256(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
 fn hash_file(path: &Path) -> Result<String, EvaluationError> {
     let mut file = fs::File::open(path).map_err(EvaluationError::Io)?;
     let mut hasher = Sha256::new();
@@ -395,6 +408,7 @@ pub enum EvaluationError {
     TooManySamples(usize),
     FileTooLarge(usize),
     InvalidModelPath,
+    UnsupportedModelHash,
     InvalidTensorPath,
     Protocol(crate::protocol::ProtocolViolation),
     Worker(crate::worker::ProtocolWorkerError),
@@ -434,6 +448,9 @@ impl std::fmt::Display for EvaluationError {
             Self::InvalidModelPath => {
                 formatter.write_str("model path must identify a regular Unicode path")
             }
+            Self::UnsupportedModelHash => formatter.write_str(
+                "model SHA-256 does not match the single-file model pinned by this preprocessing adapter",
+            ),
             Self::InvalidTensorPath => {
                 formatter.write_str("temporary tensor path must be valid Unicode")
             }
@@ -472,7 +489,7 @@ impl std::error::Error for EvaluationError {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_optdigits_test_csv, resize_8_to_28};
+    use super::{is_sha256, parse_optdigits_test_csv, resize_8_to_28};
 
     fn valid_row() -> String {
         let mut columns = vec!["0"; 64];
@@ -511,5 +528,16 @@ mod tests {
         assert!(resized.iter().all(|value| (0.0..=1.0).contains(value)));
         assert!(resized[0] > 0.0);
         assert!(resized[27 * 28 + 27] == 0.0);
+    }
+
+    #[test]
+    fn accepts_only_lowercase_sha256_fingerprints() {
+        assert!(is_sha256(
+            "5c688690f8bacf667d4c2074af5ad0646ca328d7ab03eccf944a65b320171bdd"
+        ));
+        assert!(!is_sha256("ABC"));
+        assert!(!is_sha256(
+            "5C688690F8BACF667D4C2074AF5AD0646CA328D7AB03ECCF944A65B320171BDD"
+        ));
     }
 }
