@@ -20,7 +20,7 @@ Linux builds and packages are deferred beyond the current release target. Existi
 - [ ] Capture baseline, operator compatibility, CPU feature flags and runtime versions (top-1 baseline currently captures model/dataset/preprocessing hashes and runtime; CPU metadata and operator profiling remain).
 - [x] Run subprocess workers with cancellation, timeout, exit-code and stderr capture (Rust runner implemented; Windows descendant termination falls back to direct-child kill if System32 `taskkill.exe` fails).
 - [x] Candidate fingerprinting and duplicate suppression (SHA-256 component hashing and streaming artifact hashing implemented; canonical structured input serialization remains caller-owned).
-- [ ] Deterministic calibration sampling; separate full validation set.
+- [x] Deterministic calibration sample selection and calibration/validation non-overlap checks by stable sample ID and content hash (manifest utilities implemented; quantization worker integration remains).
 - [ ] Accuracy threshold, artifact-size check and serial latency benchmarking.
 - [ ] Finalist rebenchmark and failure/inconclusive report.
 - [ ] Reproducibility manifest and exported model integrity verification.
