@@ -3,6 +3,7 @@
 **Last reviewed:** 2026-10-09
 **Phase:** 0 — foundation implementation
 **Overall status:** M0.1 implementation is locally verified on Windows. Linux CI result is pending; later milestones remain unimplemented.
+**Latest verified implementation commit:** `967b2bb` — `feat(core): validate paths within authorized roots`.
 
 ## Verified implementation and checks
 
@@ -37,6 +38,8 @@ Windows local verification passed with Cargo 1.99.0 found at `C:\Users\Lenovo\.c
 
 ## Blockers / decisions pending
 
+- Linux CI has not run. Triggering repository CI requires pushing commits; push is not authorized in this task.
+- Worker protocol conformance tests need a JSON implementation/schema validator dependency, but no crates are cached locally and network access is restricted. Do not claim schema conformance until that dependency can be resolved and tests run.
 - Select license and dependency distribution strategy.
 - Pin exact ONNX Runtime version and verify redistributable runtime packaging.
 - Select first supported public classification ONNX model and properly licensed validation dataset.
