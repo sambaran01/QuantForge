@@ -3,7 +3,7 @@
 **Last reviewed:** 2026-10-09
 **Phase:** 1 — native inference
 **Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: a named UCI Optdigits top-1 baseline and file-backed serial CPU benchmark run through the Rust CLI and native worker. Its preprocessing adapter pins one single-file model hash, so that model's complete artifact size is measurable. Strict reusable dataset manifests, split-overlap checking, deterministic calibration selection, a transactional SQLite experiment journal, and a verified content-addressed artifact index are implemented; CLI baseline persistence is integrated. Quantization, candidate optimization, desktop, and distributable packages remain incomplete.
-**Latest verified implementation commit:** `d4b844c` — `feat(core): add content-addressed artifact index` (CLI persistence work is being verified).
+**Latest verified implementation commit:** `b690e6a` — `feat(cli): persist baseline runs and artifacts`.
 
 ## Verified implementation and checks
 
