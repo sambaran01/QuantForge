@@ -2,8 +2,8 @@
 
 **Last reviewed:** 2026-10-09
 **Phase:** 2 — quantization
-**Overall status:** M0 Windows foundation acceptance is locally verified. M1 baseline inference, evaluation, benchmarking, persistence and artifact indexing work for the explicitly supported pinned model/dataset adapter. A dynamic INT8 worker and Rust supervisor are implemented and exercised with a deterministic ONNX MatMul fixture; the CLI exposes `quantize dynamic`. A reproducible SHA-256-locked Windows standalone worker package embeds Python and ONNX dependencies. Explicit CLI recovery for interrupted journal entries is implemented. Static quantization, calibration integration, candidate evaluation/search, filesystem orphan sweeping, desktop, and distributable application packages remain incomplete.
-**Latest verified implementation commit:** `7db4003` — `feat(autopilot): report constraint decision reasons`; candidate artifact-size completeness correction is verified and pending commit.
+**Overall status:** M0 Windows foundation acceptance is locally verified. M1 baseline inference, benchmarking, persistence, artifact indexing/recovery, and pinned-adapter baseline/candidate evaluation work for the explicitly supported model/dataset contract. A dynamic INT8 worker and Rust supervisor are implemented and exercised with a deterministic ONNX MatMul fixture; the CLI exposes `quantize dynamic`. A reproducible SHA-256-locked Windows standalone worker package embeds Python and ONNX dependencies. Reasoned constraint decisions reject or mark incomplete measurements inconclusive. Static quantization, calibration integration, automated candidate comparison/search, generic external-data accounting, desktop, and distributable application packages remain incomplete.
+**Latest verified implementation commit:** `a4b8640` — `fix(evaluation): flag incomplete candidate artifact size`.
 
 ## Verified implementation and checks
 
@@ -72,7 +72,7 @@
 - [ ] Tauri desktop app.
 - [ ] Connect general dataset manifests/adapters to evaluation and quantization (UCI baseline adapter still reads only the official test CSV file).
 - [ ] Static quantization, calibration data reader, and generalized dataset adapters; dynamic signed INT8 remains limited to graph operators that produce a validated integer operator.
-- [ ] Filesystem sweep for unindexed objects/stale incoming files and an explicit startup recovery action for interrupted or partially persisted CLI runs.
+- [x] Explicit CLI recovery action marks interrupted journal entries; age-gated digest-object sweep removes unindexed objects under a SQLite write transaction. Stale incoming files are intentionally preserved.
 - [ ] Baseline evaluator support for generic tasks and model formats, generic external model data accounting, accuracy uncertainty reporting and candidate comparison/search (pinned-adapter candidate evaluation now exists; comparison and feasibility gating remain).
 - [ ] Desktop UI and reports, installers and clean-machine release smoke tests.
 
@@ -82,7 +82,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 
 ## Immediate next task
 
-**Next:** Add static INT8 quantization with calibration samples selected from non-overlapping dataset manifests, then evaluate candidates with the same held-out pipeline. Attach the packaged worker to Windows application packaging. Add explicit CLI recovery for interrupted runs and safe sweeping of unindexed artifacts; generalize model external-data accounting before accepting other models in size-constrained runs.
+**Next:** Define a supported calibration tensor/preprocessing contract that connects disjoint dataset manifests to the packaged static INT8 worker; then evaluate and compare candidates with the same held-out pipeline. Generalize ONNX external-data accounting before any non-pinned candidate can satisfy size constraints. After that, integrate the quantizer with Autopilot and Windows app packaging.
 
 ## Blockers / decisions pending
 
