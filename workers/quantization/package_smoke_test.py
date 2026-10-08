@@ -1,0 +1,88 @@
+"""Build-time offline smoke test for the standalone Windows worker bundle."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import onnx
+from onnx import TensorProto, helper
+
+
+def main() -> int:
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: package_smoke_test.py WORKER_EXE")
+    worker = Path(sys.argv[1]).resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="quantforge-packaged-worker-") as temporary:
+        root = Path(temporary)
+        model_path = root / "input.onnx"
+        output_directory = root / "output"
+        output_directory.mkdir()
+        input_info = helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 3])
+        output_info = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 2])
+        weights = helper.make_tensor("weights", TensorProto.FLOAT, [3, 2], [1, -2, 3, 4, -5, 6])
+        graph = helper.make_graph(
+            [helper.make_node("MatMul", ["input", "weights"], ["output"], name="projection")],
+            "packaged-worker-smoke",
+            [input_info],
+            [output_info],
+            [weights],
+        )
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+        onnx.checker.check_model(model)
+        onnx.save(model, model_path)
+        request = {
+            "protocol_version": 1,
+            "request_id": "packaged-worker-smoke",
+            "operation": "quantize_dynamic",
+            "inputs": {
+                "model_path": str(model_path),
+                "model_sha256": hashlib.sha256(model_path.read_bytes()).hexdigest(),
+            },
+            "settings": {
+                "per_channel": False,
+                "reduce_range": False,
+                "op_types_to_quantize": ["MatMul"],
+                "nodes_to_exclude": [],
+            },
+            "limits": {"timeout_seconds": 300},
+            "output_dir": str(output_directory),
+        }
+        environment = os.environ.copy()
+        for name in ("PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE"):
+            environment.pop(name, None)
+        process = subprocess.run(
+            [str(worker)],
+            input=(json.dumps(request, separators=(",", ":")) + "\n").encode(),
+            capture_output=True,
+            check=False,
+            env=environment,
+            timeout=300,
+            cwd=root,
+        )
+        if process.returncode != 0:
+            raise RuntimeError(f"packaged worker exited with code {process.returncode}")
+        lines = process.stdout.splitlines()
+        if len(lines) != 1:
+            raise RuntimeError("packaged worker did not return exactly one protocol line")
+        response = json.loads(lines[0])
+        if response.get("status") != "ok" or response.get("request_id") != request["request_id"]:
+            raise RuntimeError(f"packaged worker rejected the smoke request: {response!r}")
+        result = response["result"]
+        if result.get("runtime_version") != "1.30.0" or result.get("quantized_operator_count", 0) < 1:
+            raise RuntimeError("packaged worker did not create an ONNX Runtime 1.30.0 INT8 operator")
+        quantized_path = Path(result["model_path"])
+        onnx.checker.check_model(str(quantized_path), full_check=True)
+        if hashlib.sha256(quantized_path.read_bytes()).hexdigest() != result["model_sha256"]:
+            raise RuntimeError("packaged worker returned an incorrect output digest")
+    print("Standalone ONNX Runtime 1.30.0 quantization smoke test passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,9 +1,9 @@
 # STATE.md — QuantForge current project state
 
 **Last reviewed:** 2026-10-09
-**Phase:** 1 — native inference
-**Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: a named UCI Optdigits top-1 baseline and file-backed serial CPU benchmark run through the Rust CLI and native worker. Its preprocessing adapter pins one single-file model hash, so that model's complete artifact size is measurable. Strict reusable dataset manifests, split-overlap checking, deterministic calibration selection, a transactional SQLite experiment journal, and a verified content-addressed artifact index are implemented; CLI baseline persistence is integrated. Quantization, candidate optimization, desktop, and distributable packages remain incomplete.
-**Latest verified implementation commit:** `b690e6a` — `feat(cli): persist baseline runs and artifacts` (artifact pruning changes are verified and pending commit).
+**Phase:** 2 — quantization
+**Overall status:** M0 Windows foundation acceptance is locally verified. M1 baseline inference, evaluation, benchmarking, persistence and artifact indexing work for the explicitly supported pinned model/dataset adapter. A dynamic INT8 worker and Rust supervisor are implemented and exercised with a deterministic ONNX MatMul fixture; the CLI exposes `quantize dynamic`. A reproducible SHA-256-locked Windows standalone worker package embeds Python and ONNX dependencies. Static quantization, calibration integration, candidate evaluation/search, desktop, and distributable application packages remain incomplete.
+**Latest verified implementation commit:** `17a66bc` — `feat(core): prune unreferenced artifact objects`; the dynamic quantization feature is verified and pending commit.
 
 ## Verified implementation and checks
 
@@ -54,13 +54,19 @@
 - [x] Actual offline CLI baseline rerun succeeded with the pinned ONNX model/UCI split (1,095/1,797); SQLite inspection confirmed queued/running/succeeded events and model/report artifact links. A deliberate stale-worker failure produced queued/running/failed with no success artifacts.
 - [x] SQLite artifact pruning removes indexed objects with no experiment references; immediate write transaction serializes pruning against attachment, and file removal happens only after metadata commit.
 - [x] Full workspace format, warning-free Clippy, 57 tests, and optimized release build passed offline after artifact-pruning changes.
+- [x] Dynamic INT8 worker validates request bounds and source hash, rejects external tensor data and no-op quantization, validates output ONNX, atomically writes the artifact, and returns its digest/size and real integer node types.
+- [x] Rust quantization supervisor enforces settings, request correlation, source identity, output location, reported fields, and independently recalculated candidate digest and size.
+- [x] Windows worker package build script uses isolated 64-bit Python 3.12 and SHA-256-locked ONNX Runtime/ONNX/PyInstaller dependencies. Its packaged smoke test performs a real dynamic INT8 conversion with Python environment variables cleared.
+- [x] Windows worker build uses SHA-256-locked wheel requirements with a forced hash-checked install; its packaged smoke test completes a real dynamic INT8 conversion with Python environment variables cleared.
+- [x] Python quantization tests passed (6 tests); Rust format/Clippy/workspace tests (60 total) and optimized release build passed offline.
+- [x] Public CLI invoked Rust supervision, verified candidate bytes, wrote `quantization.json`, and produced a model loadable by the native C++ ONNX Runtime worker.
 - [x] M0 Windows acceptance verified: CLI launches, format/Clippy/tests/release build pass offline after dependency fetch; Linux support is deferred.
 
 ## Not yet implemented
 
 - [ ] Tauri desktop app.
 - [ ] Connect general dataset manifests/adapters to evaluation and quantization (UCI baseline adapter still reads only the official test CSV file).
-- [ ] Quantization worker, calibration, dataset adapters.
+- [ ] Static quantization, calibration data reader, and generalized dataset adapters; dynamic signed INT8 remains limited to graph operators that produce a validated integer operator.
 - [ ] Filesystem sweep for unindexed objects/stale incoming files and an explicit startup recovery action for interrupted or partially persisted CLI runs.
 - [ ] Baseline evaluator support for generic tasks and model formats, generic external model data accounting, accuracy uncertainty reporting and candidate comparison/search.
 - [ ] Desktop UI and reports, installers and clean-machine release smoke tests.
@@ -71,7 +77,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 
 ## Immediate next task
 
-**Next:** Define the quantization worker request/response boundary and connect it to the existing dataset manifests and deterministic calibration selector. In parallel, add explicit CLI recovery for interrupted runs and safe sweeping of unindexed artifact files. Extend artifact size accounting beyond the currently hash-pinned single-file baseline model before accepting other models into size-constrained runs.
+**Next:** Add static INT8 quantization with calibration samples selected from non-overlapping dataset manifests, then evaluate candidates with the same held-out pipeline. Attach the packaged worker to Windows application packaging. Add explicit CLI recovery for interrupted runs and safe sweeping of unindexed artifacts; generalize model external-data accounting before accepting other models in size-constrained runs.
 
 ## Blockers / decisions pending
 
@@ -109,6 +115,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-09 | Content-addressed artifact store and SQLite v2 artifact roles added | Commit `d4b844c`; Windows format and warning-free Clippy passed; all 55 workspace tests and optimized release build passed offline; v1 migration, integrity verification, deduplication, forged-path rejection, and role-binding behavior tested |
 | 2026-10-09 | CLI baseline lifecycle and artifact persistence integrated | Workspace format/Clippy/tests (56)/release build passed offline; fresh real run returned 1,095/1,797 and produced a succeeded journal plus verified source/report artifacts; stale worker failure was recorded as failed; dataset was fingerprinted without copying it |
 | 2026-10-09 | Indexed unreferenced artifact pruning added | Core test proves only unreferenced indexed object is removed and referenced model remains verifiable; immediate SQLite write transaction serializes with attach; full format/Clippy, 57 workspace tests and release build passed offline |
+| 2026-10-09 | Dynamic signed INT8 worker, Rust supervisor, CLI and standalone Windows package added | Rust format/Clippy, 60 workspace tests and release build passed; Python worker tests 6/6; hash-enforced Windows package smoke converted a real MatMul model offline with `PYTHONPATH` cleared; CLI independently verified candidate digest/size and native C++ worker loaded the result; static calibration and accuracy-constrained candidate validation remain incomplete |
 
 ## Updating this file
 

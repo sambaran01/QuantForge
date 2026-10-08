@@ -72,6 +72,47 @@ fn optimize_reports_ambiguous_size_units_as_invalid_config() {
     );
 }
 
+#[test]
+fn quantize_rejects_methods_that_are_not_implemented() {
+    let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args([
+            "quantize",
+            "static",
+            "--model",
+            "model.onnx",
+            "--output",
+            "run",
+        ])
+        .output()
+        .expect("CLI binary should launch");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("requires the supported method 'dynamic'")
+    );
+}
+
+#[test]
+fn quantize_rejects_duplicate_operator_options_before_creating_output() {
+    let output_directory = std::env::temp_dir().join(format!(
+        "quantforge-invalid-quantize-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock follows Unix epoch")
+            .as_nanos()
+    ));
+    let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["quantize", "dynamic", "--model", "model.onnx", "--output"])
+        .arg(&output_directory)
+        .args(["--op-type", "MatMul", "--op-type", "MatMul"])
+        .output()
+        .expect("CLI binary should launch");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!output_directory.exists());
+}
+
 #[cfg(windows)]
 #[test]
 fn inspect_command_runs_the_native_onnx_worker() {

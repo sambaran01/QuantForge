@@ -25,6 +25,7 @@ Linux builds and packages are deferred beyond the current release target. Existi
 - [ ] Finalist rebenchmark and failure/inconclusive report.
 - [ ] Reproducibility manifest and exported model integrity verification.
 - [ ] SQLite experiment journal, lifecycle recovery, and content-addressed artifact index (baseline CLI lifecycle, verified model/report indexing, and indexed unreferenced-object pruning implemented; recovery actions and unindexed filesystem orphan sweep remain).
+- [ ] Dynamic and static INT8 quantization workers (dynamic signed INT8 worker, Rust supervisor, public CLI command and standalone Windows packaging tested for supported initializer-weight operators; static calibration and attachment to the Windows app installer remain).
 
 ### M1 Windows implementation slices
 - [x] Pin and provision the Windows x64 ONNX Runtime CPU C++ package with integrity verification.

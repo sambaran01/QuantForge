@@ -7,6 +7,7 @@ pub mod artifacts;
 pub mod dataset;
 pub mod evaluation;
 pub mod protocol;
+pub mod quantization;
 pub mod store;
 pub mod worker;
 

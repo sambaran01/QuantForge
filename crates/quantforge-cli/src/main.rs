@@ -17,6 +17,7 @@ Usage:
   quantforge --version
   quantforge inspect --model PATH [--worker PATH] [--json]
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
+  quantforge quantize dynamic --model PATH --output DIR [--worker PATH] [--per-channel] [--reduce-range] [--op-type NAME] [--exclude-node NAME] [--json]
   quantforge optimize --model PATH --calibration PATH --validation PATH --preprocess PATH --metric top1-accuracy --output DIR [OPTIONS]
 
 Optimize options:
@@ -48,6 +49,16 @@ Optimize options:
                 }
             }
         }
+        Some("quantize") => {
+            let options: Vec<String> = arguments.collect();
+            match quantize_command(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    ExitCode::from(code)
+                }
+            }
+        }
         Some("optimize") => {
             let options: Vec<String> = arguments.collect();
             match quantforge_autopilot::config::OptimizationConfig::parse_args(&options) {
@@ -66,6 +77,167 @@ Optimize options:
             ExitCode::from(2)
         }
     }
+}
+
+fn quantize_command(options: &[String]) -> Result<(), (u8, String)> {
+    if options.first().map(String::as_str) != Some("dynamic") {
+        return Err((
+            2,
+            "quantize requires the supported method 'dynamic'".to_owned(),
+        ));
+    }
+    let mut model_path = None;
+    let mut output_directory = None;
+    let mut worker_path = None;
+    let mut settings = quantforge_core::quantization::DynamicQuantizationSettings::default();
+    let mut per_channel_seen = false;
+    let mut reduce_range_seen = false;
+    let mut op_type_seen = false;
+    let mut json_output = false;
+    let mut index = 1;
+    while index < options.len() {
+        let option = options[index].as_str();
+        match option {
+            "--per-channel" => {
+                if per_channel_seen {
+                    return Err((2, "--per-channel was provided more than once".to_owned()));
+                }
+                per_channel_seen = true;
+                settings.per_channel = true;
+                index += 1;
+            }
+            "--reduce-range" => {
+                if reduce_range_seen {
+                    return Err((2, "--reduce-range was provided more than once".to_owned()));
+                }
+                reduce_range_seen = true;
+                settings.reduce_range = true;
+                index += 1;
+            }
+            "--json" => {
+                if json_output {
+                    return Err((2, "--json was provided more than once".to_owned()));
+                }
+                json_output = true;
+                index += 1;
+            }
+            option @ ("--model" | "--output" | "--worker" | "--op-type" | "--exclude-node") => {
+                let value = options
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| (2, format!("{option} requires a value")))?;
+                let value_path = PathBuf::from(value);
+                match option {
+                    "--model" => {
+                        if model_path.replace(value_path).is_some() {
+                            return Err((2, "--model was provided more than once".to_owned()));
+                        }
+                    }
+                    "--output" => {
+                        if output_directory.replace(value_path).is_some() {
+                            return Err((2, "--output was provided more than once".to_owned()));
+                        }
+                    }
+                    "--worker" => {
+                        if worker_path.replace(value_path).is_some() {
+                            return Err((2, "--worker was provided more than once".to_owned()));
+                        }
+                    }
+                    "--op-type" => {
+                        if !op_type_seen {
+                            settings.op_types_to_quantize.clear();
+                            op_type_seen = true;
+                        }
+                        settings.op_types_to_quantize.push(value.clone());
+                    }
+                    _ => settings.nodes_to_exclude.push(value.clone()),
+                }
+                index += 2;
+            }
+            _ => return Err((2, format!("unknown quantize option '{option}'"))),
+        }
+    }
+    let model_path = model_path.ok_or_else(|| (2, "quantize requires --model PATH".to_owned()))?;
+    let output_directory =
+        output_directory.ok_or_else(|| (2, "quantize requires --output DIR".to_owned()))?;
+    settings
+        .validate()
+        .map_err(|error| (2, format!("invalid dynamic quantization settings: {error}")))?;
+    std::fs::create_dir_all(&output_directory).map_err(|error| {
+        (
+            3,
+            format!("could not create quantization output directory: {error}"),
+        )
+    })?;
+    let output_directory = output_directory.canonicalize().map_err(|error| {
+        (
+            3,
+            format!("could not resolve quantization output directory: {error}"),
+        )
+    })?;
+    let worker_path = locate_quantization_worker(worker_path)?;
+    let working_directory = env::current_dir()
+        .map_err(|error| (3, format!("could not determine current directory: {error}")))?;
+    let worker = quantforge_core::worker::WorkerSpec::new(worker_path, working_directory);
+    let cancellation = quantforge_core::worker::CancellationToken::default();
+    let result = quantforge_core::quantization::run_dynamic_quantization(
+        &worker,
+        &cancellation,
+        &model_path,
+        &output_directory,
+        &settings,
+    )
+    .map_err(|error| (3, format!("dynamic INT8 quantization failed: {error}")))?;
+    let report_path = output_directory.join("quantization.json");
+    let report_bytes = serde_json::to_vec_pretty(&result).map_err(|error| {
+        (
+            3,
+            format!("could not serialize quantization result: {error}"),
+        )
+    })?;
+    std::fs::write(&report_path, report_bytes)
+        .map_err(|error| (3, format!("could not write quantization report: {error}")))?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&result).map_err(|error| (
+                3,
+                format!("could not serialize quantization result: {error}")
+            ))?
+        );
+    } else {
+        println!("QuantForge dynamic INT8 quantization completed");
+        println!("Artifact: {}", result.model_path.display());
+        println!("SHA-256: {}", result.model_sha256);
+        println!("Size: {} bytes", result.model_bytes);
+        println!(
+            "Quantized integer operators: {}",
+            result.quantized_operator_count
+        );
+        println!("Report: {}", report_path.display());
+    }
+    Ok(())
+}
+
+fn locate_quantization_worker(worker_path: Option<PathBuf>) -> Result<PathBuf, (u8, String)> {
+    worker_path
+        .or_else(|| env::var_os("QUANTFORGE_QUANTIZATION_WORKER").map(PathBuf::from))
+        .or_else(|| {
+            env::current_exe()
+                .ok()
+                .and_then(|executable| executable.parent().map(PathBuf::from))
+                .map(|directory| {
+                    directory
+                        .join("quantization-worker")
+                        .join("quantforge-quantization-worker.exe")
+                })
+        })
+        .ok_or_else(|| {
+            (
+                3,
+                "could not locate quantforge-quantization-worker.exe".to_owned(),
+            )
+        })
 }
 
 fn baseline_command(options: &[String]) -> Result<(), (u8, String)> {

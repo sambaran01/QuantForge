@@ -2,12 +2,13 @@
 
 Executable: `quantforge` (Windows `quantforge.exe`). Commands are offline by default.
 
-The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation, writes `baseline.json`, creates `experiments.sqlite`, and stores verified model/report objects under `artifacts/`. Its lifecycle is recorded as queued, running, and succeeded; evaluation errors are recorded as failed. A process interruption during evaluation leaves a queued/running journal entry for later recovery. `optimize` currently validates its configuration and reports that optimization execution is not implemented.
+The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation, writes `baseline.json`, creates `experiments.sqlite`, and stores verified model/report objects under `artifacts/`. Its lifecycle is recorded as queued, running, and succeeded; evaluation errors are recorded as failed. A process interruption during evaluation leaves a queued/running journal entry for later recovery. `quantize dynamic` runs the packaged Python-based worker for supported graphs and writes `quantized.onnx` plus `quantization.json`; the Rust supervisor independently checks source identity, output containment, digest and byte size. The worker build script packages Python and dependencies so end users do not install Python. Static quantization is not implemented. `optimize` currently validates its configuration and reports that optimization execution is not implemented.
 
 ```text
 quantforge --version
 quantforge inspect --model model.onnx [--worker path] [--json]
 quantforge baseline --model mnist-12.onnx --dataset optdigits.tes --preprocess docs/datasets/uci-optdigits8-to-mnist28-v1.json --output runs/base [--worker path] [--json]
+quantforge quantize dynamic --model model.onnx --output runs/dynamic-int8 [--worker path] [--per-channel] [--reduce-range] [--op-type MatMul] [--exclude-node node-name] [--json]
 quantforge optimize --model model.onnx --calibration calibration.json --validation validation.json --preprocess preprocess.json --metric top1-accuracy --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --max-candidates 40 --time-budget 30m --seed 42 --output runs/exp1
 quantforge report --run runs/exp1 --format html
 ```
@@ -24,8 +25,8 @@ On Windows, `inspect` and `baseline` run adjacent `quantforge-benchmark-worker.e
 
 ## Exit codes (current subset)
 
-`0` help/version/inspect/baseline success; `1` a valid optimize configuration where execution is not implemented; `2` invalid arguments/configuration; `3` native worker or baseline evaluation failure. Other planned result codes remain undefined until corresponding behavior exists and is tested.
+`0` help/version/inspect/baseline/quantize success; `1` a valid optimize configuration where execution is not implemented; `2` invalid arguments/configuration; `3` worker or baseline evaluation failure. Other planned result codes remain undefined until corresponding behavior exists and is tested.
 
 ## Output contract
 
-Baseline output: `baseline.json`, `experiments.sqlite`, and `artifacts/<first-two-digest-hex>/<sha256>` for the source model and report. Dataset content is fingerprinted but not copied into the artifact store. Planned optimization output: `manifest.json`, `results.json`, `report.html`, `artifacts/optimized.onnx` when feasible, and optional raw benchmark JSON. External tensor files must be exported alongside the model when required.
+Baseline output: `baseline.json`, `experiments.sqlite`, and `artifacts/<first-two-digest-hex>/<sha256>` for the source model and report. Dataset content is fingerprinted but not copied into the artifact store. Dynamic quantization output: `quantized.onnx` and `quantization.json` in a fresh per-run output directory. The Windows worker can be built with `workers/quantization/build_worker.ps1`; to use automatic discovery, the app package places the generated `quantforge-quantization-worker` directory at `<app-dir>/quantization-worker/` alongside the CLI, or configures `QUANTFORGE_QUANTIZATION_WORKER`. Planned optimization output: `manifest.json`, `results.json`, `report.html`, `artifacts/optimized.onnx` when feasible, and optional raw benchmark JSON. External tensor files must be exported alongside the model when required.

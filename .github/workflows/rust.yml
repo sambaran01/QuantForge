@@ -19,6 +19,15 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Test quantization worker protocol
+        run: python -m unittest discover -s workers/quantization/tests -v
+      - name: Build standalone Windows quantization worker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./workers/quantization/build_worker.ps1
       - name: Provision native dependencies
         if: runner.os == 'Windows'
         shell: pwsh
