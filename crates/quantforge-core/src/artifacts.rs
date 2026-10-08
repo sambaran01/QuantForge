@@ -1,0 +1,350 @@
+//! Bounded, content-addressed storage for immutable model and result artifacts.
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_ARTIFACT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const BUFFER_BYTES: usize = 64 * 1024;
+static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Immutable object metadata. `relative_path` is derived from the content digest.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactRecord {
+    pub sha256: String,
+    pub byte_size: u64,
+    pub relative_path: String,
+}
+
+/// Content-addressed object store rooted at a user-selected local directory.
+pub struct ArtifactStore {
+    root: PathBuf,
+}
+
+impl ArtifactStore {
+    /// Creates or opens a store directory and retains its canonical root path.
+    pub fn open(root: &Path) -> Result<Self, ArtifactError> {
+        fs::create_dir_all(root).map_err(ArtifactError::Io)?;
+        let root = root.canonicalize().map_err(ArtifactError::Io)?;
+        if !root.is_dir() {
+            return Err(ArtifactError::InvalidStoreRoot);
+        }
+        Ok(Self { root })
+    }
+
+    /// Streams a regular file into an atomic temporary object, then moves it under its digest.
+    pub fn ingest(&self, source: &Path) -> Result<ArtifactRecord, ArtifactError> {
+        let mut input = File::open(source).map_err(ArtifactError::Io)?;
+        let metadata_before = input.metadata().map_err(ArtifactError::Io)?;
+        if !metadata_before.is_file() {
+            return Err(ArtifactError::InvalidSource);
+        }
+        if metadata_before.len() > MAX_ARTIFACT_BYTES {
+            return Err(ArtifactError::TooLarge(metadata_before.len()));
+        }
+        let temporary_path = self.root.join(format!(
+            ".incoming-{}-{}-{}.tmp",
+            std::process::id(),
+            timestamp()?,
+            TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut temporary = TemporaryObject::create(temporary_path.clone())?;
+        let output = temporary
+            .file
+            .as_mut()
+            .ok_or(ArtifactError::TemporaryFileClosed)?;
+        let (sha256, byte_size) = copy_and_hash(&mut input, output).map_err(ArtifactError::Io)?;
+        if byte_size > MAX_ARTIFACT_BYTES {
+            return Err(ArtifactError::TooLarge(byte_size));
+        }
+        let metadata_after = input.metadata().map_err(ArtifactError::Io)?;
+        if metadata_before.len() != metadata_after.len()
+            || metadata_before.modified().ok() != metadata_after.modified().ok()
+        {
+            return Err(ArtifactError::SourceChanged);
+        }
+        let output = temporary
+            .file
+            .as_mut()
+            .ok_or(ArtifactError::TemporaryFileClosed)?;
+        output.flush().map_err(ArtifactError::Io)?;
+        output.sync_all().map_err(ArtifactError::Io)?;
+        drop(temporary.file.take());
+
+        let relative_path = object_path(&sha256);
+        let destination = self.root.join(&relative_path);
+        let parent = destination.parent().ok_or(ArtifactError::InvalidDigest)?;
+        fs::create_dir_all(parent).map_err(ArtifactError::Io)?;
+        let canonical_parent = parent.canonicalize().map_err(ArtifactError::Io)?;
+        if !canonical_parent.starts_with(&self.root) {
+            return Err(ArtifactError::StorePathEscaped);
+        }
+        match fs::rename(&temporary_path, &destination) {
+            Ok(()) => temporary.disarm(),
+            Err(error) if destination.exists() => {
+                self.verify(&sha256, byte_size)?;
+                if !error.kind().eq(&io::ErrorKind::AlreadyExists)
+                    && !error.kind().eq(&io::ErrorKind::PermissionDenied)
+                {
+                    return Err(ArtifactError::Io(error));
+                }
+            }
+            Err(error) => return Err(ArtifactError::Io(error)),
+        }
+        Ok(ArtifactRecord {
+            sha256,
+            byte_size,
+            relative_path: relative_path.to_string_lossy().replace('\\', "/"),
+        })
+    }
+
+    /// Verifies object type, containment, byte count, and SHA-256 before use.
+    pub fn verify(&self, sha256: &str, expected_size: u64) -> Result<PathBuf, ArtifactError> {
+        if !is_sha256(sha256) {
+            return Err(ArtifactError::InvalidDigest);
+        }
+        if expected_size > MAX_ARTIFACT_BYTES {
+            return Err(ArtifactError::TooLarge(expected_size));
+        }
+        let relative = object_path(sha256);
+        let path = self.root.join(relative);
+        let canonical = path.canonicalize().map_err(ArtifactError::Io)?;
+        if !canonical.starts_with(&self.root) {
+            return Err(ArtifactError::StorePathEscaped);
+        }
+        let metadata = fs::metadata(&canonical).map_err(ArtifactError::Io)?;
+        if !metadata.is_file() {
+            return Err(ArtifactError::InvalidObject);
+        }
+        if metadata.len() != expected_size {
+            return Err(ArtifactError::SizeMismatch {
+                expected: expected_size,
+                actual: metadata.len(),
+            });
+        }
+        let mut file = File::open(&canonical).map_err(ArtifactError::Io)?;
+        let mut hasher = Sha256::new();
+        io::copy(&mut file, &mut hasher).map_err(ArtifactError::Io)?;
+        let actual = format!("{:x}", hasher.finalize());
+        if actual != sha256 {
+            return Err(ArtifactError::DigestMismatch);
+        }
+        Ok(canonical)
+    }
+
+    /// Verifies an artifact record against this store's digest-derived key.
+    pub fn verify_record(&self, record: &ArtifactRecord) -> Result<PathBuf, ArtifactError> {
+        if !is_sha256(&record.sha256) {
+            return Err(ArtifactError::InvalidDigest);
+        }
+        let expected_path = object_path(&record.sha256)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if record.relative_path != expected_path {
+            return Err(ArtifactError::InvalidRecordPath);
+        }
+        self.verify(&record.sha256, record.byte_size)
+    }
+
+    /// Returns the canonical root path for database configuration and diagnostics.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+}
+
+fn object_path(digest: &str) -> PathBuf {
+    PathBuf::from(&digest[..2]).join(digest)
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn copy_and_hash(input: &mut impl Read, output: &mut impl Write) -> io::Result<(String, u64)> {
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; BUFFER_BYTES];
+    let mut total = 0_u64;
+    loop {
+        let count = input.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        total = total
+            .checked_add(count as u64)
+            .ok_or_else(|| io::Error::other("artifact size overflow"))?;
+        if total > MAX_ARTIFACT_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "artifact exceeds the 16 GiB limit",
+            ));
+        }
+        hasher.update(&buffer[..count]);
+        output.write_all(&buffer[..count])?;
+    }
+    Ok((format!("{:x}", hasher.finalize()), total))
+}
+
+fn timestamp() -> Result<u128, ArtifactError> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .map_err(|_| ArtifactError::ClockBeforeEpoch)
+}
+
+struct TemporaryObject {
+    path: PathBuf,
+    file: Option<File>,
+    armed: bool,
+}
+
+impl TemporaryObject {
+    fn create(path: PathBuf) -> Result<Self, ArtifactError> {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(ArtifactError::Io)?;
+        Ok(Self {
+            path,
+            file: Some(file),
+            armed: true,
+        })
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TemporaryObject {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum ArtifactError {
+    Io(io::Error),
+    InvalidStoreRoot,
+    InvalidSource,
+    TooLarge(u64),
+    SourceChanged,
+    InvalidDigest,
+    StorePathEscaped,
+    InvalidObject,
+    SizeMismatch { expected: u64, actual: u64 },
+    DigestMismatch,
+    InvalidRecordPath,
+    TemporaryFileClosed,
+    ClockBeforeEpoch,
+}
+
+impl std::fmt::Display for ArtifactError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "artifact store filesystem error: {error}"),
+            Self::InvalidStoreRoot => f.write_str("artifact store root must be a directory"),
+            Self::InvalidSource => f.write_str("artifact source must be a regular file"),
+            Self::TooLarge(size) => write!(f, "artifact size {size} exceeds the 16 GiB limit"),
+            Self::SourceChanged => {
+                f.write_str("artifact source changed while it was being imported")
+            }
+            Self::InvalidDigest => f.write_str("artifact digest must be lowercase SHA-256 hex"),
+            Self::StorePathEscaped => f.write_str("artifact object path escaped its store root"),
+            Self::InvalidObject => f.write_str("artifact object is not a regular file"),
+            Self::SizeMismatch { expected, actual } => write!(
+                f,
+                "artifact size mismatch: expected {expected} bytes, found {actual}"
+            ),
+            Self::DigestMismatch => f.write_str("artifact content does not match its SHA-256 path"),
+            Self::InvalidRecordPath => {
+                f.write_str("artifact record path does not match its SHA-256 key")
+            }
+            Self::TemporaryFileClosed => f.write_str("artifact temporary file is already closed"),
+            Self::ClockBeforeEpoch => f.write_str("system clock is before the Unix epoch"),
+        }
+    }
+}
+
+impl std::error::Error for ArtifactError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ArtifactError, ArtifactStore};
+    use std::fs;
+    use std::path::PathBuf;
+
+    fn temp_root(label: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "quantforge-artifact-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn imports_streams_deduplicates_and_verifies_content() {
+        let root = temp_root("store");
+        let source = temp_root("source");
+        fs::write(&source, b"quantforge-artifact").expect("write fixture");
+        let store = ArtifactStore::open(&root).expect("open store");
+        let first = store.ingest(&source).expect("ingest");
+        let second = store.ingest(&source).expect("deduplicate");
+        assert_eq!(first, second);
+        assert_eq!(first.byte_size, 19);
+        let verified = store.verify_record(&first).expect("verify");
+        assert_eq!(
+            fs::read(verified).expect("read verified object"),
+            b"quantforge-artifact"
+        );
+        fs::remove_dir_all(root).expect("remove store");
+        fs::remove_file(source).expect("remove source");
+    }
+
+    #[test]
+    fn detects_corrupted_objects_and_forged_relative_paths() {
+        let root = temp_root("corrupt");
+        let source = temp_root("corrupt-source");
+        fs::write(&source, b"integrity").expect("write fixture");
+        let store = ArtifactStore::open(&root).expect("open store");
+        let mut record = store.ingest(&source).expect("ingest");
+        record.relative_path = "../../outside".to_owned();
+        assert!(matches!(
+            store.verify_record(&record),
+            Err(ArtifactError::InvalidRecordPath)
+        ));
+        record.relative_path = format!("{}/{}", &record.sha256[..2], record.sha256);
+        fs::write(store.root().join(&record.relative_path), b"corrupt!!").expect("corrupt fixture");
+        assert!(matches!(
+            store.verify_record(&record),
+            Err(ArtifactError::DigestMismatch)
+        ));
+        record.sha256 = "bad".to_owned();
+        assert!(matches!(
+            store.verify_record(&record),
+            Err(ArtifactError::InvalidDigest)
+        ));
+        fs::remove_dir_all(root).expect("remove store");
+        fs::remove_file(source).expect("remove source");
+    }
+}

@@ -1,5 +1,6 @@
 //! Transactional SQLite persistence for experiment metadata and lifecycle history.
 
+use crate::artifacts::{ArtifactError, ArtifactRecord, ArtifactStore};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -8,7 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// A validated input used to create a persisted experiment.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -118,6 +119,14 @@ pub struct ExperimentEvent {
     pub status: ExperimentStatus,
     pub occurred_at_unix_ms: i64,
     pub details: Value,
+}
+
+/// Artifact metadata attached to an experiment under a named role.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ArtifactAttachment {
+    pub role: String,
+    pub artifact: ArtifactRecord,
 }
 
 /// SQLite-backed experiment journal. Each store serializes access to its connection;
@@ -278,13 +287,113 @@ impl ExperimentStore {
             .map_err(StoreError::Sqlite)
     }
 
+    /// Verifies a digest-derived object and atomically associates it with one experiment role.
+    pub fn attach_artifact(
+        &self,
+        artifact_store: &ArtifactStore,
+        experiment_id: &str,
+        role: &str,
+        artifact: &ArtifactRecord,
+    ) -> Result<(), StoreError> {
+        if role.is_empty()
+            || role.len() > 64
+            || !role.bytes().all(|byte| {
+                byte.is_ascii_lowercase()
+                    || byte.is_ascii_digit()
+                    || matches!(byte, b'-' | b'_' | b'.')
+            })
+        {
+            return Err(StoreError::InvalidArtifactRole);
+        }
+        if !is_sha256(&artifact.sha256)
+            || artifact.relative_path != format!("{}/{}", &artifact.sha256[..2], artifact.sha256)
+        {
+            return Err(StoreError::InvalidArtifactRecord);
+        }
+        let byte_size =
+            i64::try_from(artifact.byte_size).map_err(|_| StoreError::InvalidArtifactRecord)?;
+        artifact_store
+            .verify_record(artifact)
+            .map_err(StoreError::ArtifactVerification)?;
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction().map_err(StoreError::Sqlite)?;
+        transaction
+            .execute(
+                "INSERT INTO artifacts (sha256, byte_size, relative_path) VALUES (?1, ?2, ?3) ON CONFLICT(sha256) DO NOTHING",
+                params![artifact.sha256, byte_size, artifact.relative_path],
+            )
+            .map_err(StoreError::Sqlite)?;
+        let stored = transaction
+            .query_row(
+                "SELECT byte_size, relative_path FROM artifacts WHERE sha256 = ?1",
+                [&artifact.sha256],
+                |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+            )
+            .map_err(StoreError::Sqlite)?;
+        if stored.0 != byte_size || stored.1 != artifact.relative_path {
+            return Err(StoreError::ArtifactMetadataConflict);
+        }
+        let existing_role: Option<String> = transaction
+            .query_row(
+                "SELECT artifact_sha256 FROM experiment_artifacts WHERE experiment_id = ?1 AND role = ?2",
+                params![experiment_id, role],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::Sqlite)?;
+        if let Some(existing) = existing_role {
+            if existing == artifact.sha256 {
+                transaction.commit().map_err(StoreError::Sqlite)?;
+                return Ok(());
+            }
+            return Err(StoreError::ArtifactRoleAlreadyBound);
+        }
+        transaction
+            .execute(
+                "INSERT INTO experiment_artifacts (experiment_id, role, artifact_sha256) VALUES (?1, ?2, ?3)",
+                params![experiment_id, role, artifact.sha256],
+            )
+            .map_err(StoreError::Sqlite)?;
+        transaction.commit().map_err(StoreError::Sqlite)
+    }
+
+    /// Lists experiment artifacts in stable role order.
+    pub fn artifacts(&self, experiment_id: &str) -> Result<Vec<ArtifactAttachment>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT ea.role, a.sha256, a.byte_size, a.relative_path FROM experiment_artifacts ea JOIN artifacts a ON a.sha256 = ea.artifact_sha256 WHERE ea.experiment_id = ?1 ORDER BY ea.role")
+            .map_err(StoreError::Sqlite)?;
+        let rows = statement
+            .query_map([experiment_id], |row| {
+                let byte_size: i64 = row.get(2)?;
+                let byte_size = u64::try_from(byte_size).map_err(|_| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        2,
+                        rusqlite::types::Type::Integer,
+                        Box::new(std::io::Error::other("negative artifact size")),
+                    )
+                })?;
+                Ok(ArtifactAttachment {
+                    role: row.get(0)?,
+                    artifact: ArtifactRecord {
+                        sha256: row.get(1)?,
+                        byte_size,
+                        relative_path: row.get(3)?,
+                    },
+                })
+            })
+            .map_err(StoreError::Sqlite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::Sqlite)
+    }
+
     fn lock(&self) -> Result<std::sync::MutexGuard<'_, Connection>, StoreError> {
         self.connection.lock().map_err(|_| StoreError::Poisoned)
     }
 }
 
 fn migrate(connection: Connection) -> Result<ExperimentStore, StoreError> {
-    let version: i64 = connection
+    let mut version: i64 = connection
         .pragma_query_value(None, "user_version", |row| row.get(0))
         .map_err(StoreError::Sqlite)?;
     if version > SCHEMA_VERSION {
@@ -314,6 +423,28 @@ fn migrate(connection: Connection) -> Result<ExperimentStore, StoreError> {
                 CREATE INDEX experiments_status_created ON experiments(status, created_at_unix_ms, id);
                 CREATE INDEX experiment_events_by_experiment ON experiment_events(experiment_id, sequence);
                 PRAGMA user_version = 1;
+                COMMIT;",
+            )
+            .map_err(StoreError::Sqlite)?;
+        version = 1;
+    }
+    if version == 1 {
+        connection
+            .execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE artifacts (
+                    sha256 TEXT PRIMARY KEY NOT NULL CHECK (length(sha256) = 64),
+                    byte_size INTEGER NOT NULL CHECK (byte_size >= 0),
+                    relative_path TEXT NOT NULL UNIQUE
+                );
+                CREATE TABLE experiment_artifacts (
+                    experiment_id TEXT NOT NULL REFERENCES experiments(id) ON DELETE CASCADE,
+                    role TEXT NOT NULL CHECK (length(role) BETWEEN 1 AND 64),
+                    artifact_sha256 TEXT NOT NULL REFERENCES artifacts(sha256),
+                    PRIMARY KEY (experiment_id, role)
+                );
+                CREATE INDEX experiment_artifacts_by_digest ON experiment_artifacts(artifact_sha256);
+                PRAGMA user_version = 2;
                 COMMIT;",
             )
             .map_err(StoreError::Sqlite)?;
@@ -407,9 +538,14 @@ pub enum StoreError {
     Io(std::io::Error),
     Sqlite(rusqlite::Error),
     Serialization(serde_json::Error),
+    ArtifactVerification(ArtifactError),
     InvalidExperimentId,
     ConfigurationMustBeObject,
     InvalidSha256,
+    InvalidArtifactRole,
+    InvalidArtifactRecord,
+    ArtifactMetadataConflict,
+    ArtifactRoleAlreadyBound,
     CalibrationValidationManifestSame,
     EventDetailsMustBeObject,
     UnknownExperiment,
@@ -430,9 +566,14 @@ impl std::fmt::Display for StoreError {
             Self::Io(error) => write!(f, "experiment store filesystem error: {error}"),
             Self::Sqlite(error) => write!(f, "experiment store database error: {error}"),
             Self::Serialization(error) => write!(f, "experiment metadata serialization failed: {error}"),
+            Self::ArtifactVerification(error) => write!(f, "could not verify experiment artifact: {error}"),
             Self::InvalidExperimentId => f.write_str("experiment ID must contain 1..=128 ASCII letters, digits, '.', '_' or '-'"),
             Self::ConfigurationMustBeObject => f.write_str("experiment configuration must be a JSON object"),
             Self::InvalidSha256 => f.write_str("experiment model and dataset fingerprints must be lowercase SHA-256 hex"),
+            Self::InvalidArtifactRole => f.write_str("artifact role must contain 1..=64 lowercase ASCII letters, digits, '.', '_' or '-'"),
+            Self::InvalidArtifactRecord => f.write_str("artifact metadata has an invalid digest, path, or byte size"),
+            Self::ArtifactMetadataConflict => f.write_str("stored artifact metadata conflicts with an existing digest"),
+            Self::ArtifactRoleAlreadyBound => f.write_str("artifact role is already bound to another digest for this experiment"),
             Self::CalibrationValidationManifestSame => f.write_str("calibration and validation manifests must have different hashes"),
             Self::EventDetailsMustBeObject => f.write_str("experiment event details must be a JSON object"),
             Self::UnknownExperiment => f.write_str("experiment ID does not exist"),
@@ -452,6 +593,7 @@ impl std::error::Error for StoreError {
             Self::Io(error) => Some(error),
             Self::Sqlite(error) => Some(error),
             Self::Serialization(error) => Some(error),
+            Self::ArtifactVerification(error) => Some(error),
             _ => None,
         }
     }
@@ -460,6 +602,8 @@ impl std::error::Error for StoreError {
 #[cfg(test)]
 mod tests {
     use super::{ExperimentSpec, ExperimentStatus, ExperimentStore, StoreError};
+    use crate::artifacts::ArtifactStore;
+    use rusqlite::Connection;
     use serde_json::json;
     use std::path::PathBuf;
 
@@ -562,5 +706,62 @@ mod tests {
             invalid.validate(),
             Err(StoreError::CalibrationValidationManifestSame)
         ));
+    }
+
+    #[test]
+    fn migrates_v1_database_and_indexes_verified_artifact_roles() {
+        let root = std::env::temp_dir().join(format!(
+            "quantforge-artifact-index-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&root).expect("create test root");
+        let database = root.join("experiments.sqlite");
+        {
+            let legacy = Connection::open(&database).expect("open legacy database");
+            legacy
+                .execute_batch(
+                    "CREATE TABLE experiments (id TEXT PRIMARY KEY NOT NULL, status TEXT NOT NULL, created_at_unix_ms INTEGER NOT NULL, updated_at_unix_ms INTEGER NOT NULL, configuration_json TEXT NOT NULL, source_model_sha256 TEXT NOT NULL, validation_manifest_sha256 TEXT NOT NULL, calibration_manifest_sha256 TEXT);
+                    CREATE TABLE experiment_events (sequence INTEGER PRIMARY KEY AUTOINCREMENT, experiment_id TEXT NOT NULL REFERENCES experiments(id) ON DELETE CASCADE, status TEXT NOT NULL, occurred_at_unix_ms INTEGER NOT NULL, details_json TEXT NOT NULL);
+                    PRAGMA user_version = 1;",
+                )
+                .expect("create v1 schema");
+        }
+        let store = ExperimentStore::open(&database).expect("migrate to schema v2");
+        store.create(&spec("run-artifact")).expect("create run");
+        let source = root.join("model.onnx");
+        std::fs::write(&source, b"model bytes").expect("write model");
+        let artifacts = ArtifactStore::open(&root.join("artifacts")).expect("open artifacts");
+        let artifact = artifacts.ingest(&source).expect("ingest model");
+        artifacts.verify_record(&artifact).expect("verify model");
+        store
+            .attach_artifact(&artifacts, "run-artifact", "baseline-model", &artifact)
+            .expect("index artifact");
+        store
+            .attach_artifact(&artifacts, "run-artifact", "baseline-model", &artifact)
+            .expect("idempotent attach");
+        let mut forged = artifact.clone();
+        forged.relative_path = "../../model.onnx".to_owned();
+        assert!(matches!(
+            store.attach_artifact(&artifacts, "run-artifact", "forged", &forged),
+            Err(StoreError::InvalidArtifactRecord)
+        ));
+        let second_source = root.join("candidate.onnx");
+        std::fs::write(&second_source, b"different model").expect("write candidate");
+        let second = artifacts.ingest(&second_source).expect("ingest candidate");
+        assert!(matches!(
+            store.attach_artifact(&artifacts, "run-artifact", "baseline-model", &second),
+            Err(StoreError::ArtifactRoleAlreadyBound)
+        ));
+        assert_eq!(
+            store.artifacts("run-artifact").expect("attachments").len(),
+            1
+        );
+        drop(artifacts);
+        drop(store);
+        std::fs::remove_dir_all(root).expect("remove test root");
     }
 }
