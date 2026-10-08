@@ -3,6 +3,8 @@
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
+pub mod worker;
+
 /// Product version from the Cargo package metadata.
 pub const fn version() -> &'static str {
     env!("CARGO_PKG_VERSION")

@@ -1,0 +1,456 @@
+//! Bounded subprocess execution for isolated QuantForge workers.
+
+use std::ffi::OsString;
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+const DEFAULT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
+const MAX_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+const MAX_REQUEST_BYTES: usize = 4 * 1024 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+type CapturedOutput = (Vec<u8>, bool);
+type ReaderTask = JoinHandle<io::Result<CapturedOutput>>;
+
+/// A cloneable cancellation signal shared with a running worker.
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken(Arc<AtomicBool>);
+
+impl CancellationToken {
+    /// Requests cancellation. The worker runner observes this and terminates the worker.
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Release);
+    }
+
+    /// Returns true after cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// A worker executable and its resource bounds. Arguments are passed directly to
+/// the process API; they are never interpreted by a shell.
+#[derive(Clone, Debug)]
+pub struct WorkerSpec {
+    executable: PathBuf,
+    arguments: Vec<OsString>,
+    environment: Vec<(OsString, OsString)>,
+    working_directory: PathBuf,
+    timeout: Duration,
+    stdout_limit: usize,
+    stderr_limit: usize,
+}
+
+impl WorkerSpec {
+    /// Creates a worker specification with a five-minute timeout and 4 MiB output caps.
+    pub fn new(executable: impl Into<PathBuf>, working_directory: impl Into<PathBuf>) -> Self {
+        Self {
+            executable: executable.into(),
+            arguments: Vec::new(),
+            environment: Vec::new(),
+            working_directory: working_directory.into(),
+            timeout: DEFAULT_TIMEOUT,
+            stdout_limit: DEFAULT_OUTPUT_LIMIT,
+            stderr_limit: DEFAULT_OUTPUT_LIMIT,
+        }
+    }
+
+    /// Adds one argument without shell parsing.
+    pub fn arg(mut self, argument: impl Into<OsString>) -> Self {
+        self.arguments.push(argument.into());
+        self
+    }
+
+    /// Adds one child environment variable.
+    pub fn env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.environment.push((key.into(), value.into()));
+        self
+    }
+
+    /// Sets the wall-clock timeout.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// Sets per-stream capture limits. Limits are capped at 16 MiB at runtime.
+    pub fn output_limits(mut self, stdout_bytes: usize, stderr_bytes: usize) -> Self {
+        self.stdout_limit = stdout_bytes.min(MAX_OUTPUT_LIMIT);
+        self.stderr_limit = stderr_bytes.min(MAX_OUTPUT_LIMIT);
+        self
+    }
+
+    /// Returns the configured executable path.
+    pub fn executable(&self) -> &Path {
+        &self.executable
+    }
+}
+
+/// The worker's observed completion condition.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerTermination {
+    Exited,
+    TimedOut,
+    Cancelled,
+    OutputLimitExceeded(WorkerStream),
+}
+
+/// Which captured output stream exceeded its configured limit.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WorkerStream {
+    Stdout,
+    Stderr,
+}
+
+/// Captured process output and exit information.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkerOutput {
+    pub termination: WorkerTermination,
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    /// Set when the worker closed stdin before consuming the complete request.
+    pub stdin_error: Option<String>,
+}
+
+/// Starts one isolated process, writes its request bytes to stdin, and captures
+/// bounded stdout/stderr until exit, timeout, cancellation, or an output limit.
+pub fn run_worker(
+    specification: &WorkerSpec,
+    request: &[u8],
+    cancellation: &CancellationToken,
+) -> io::Result<WorkerOutput> {
+    if request.len() > MAX_REQUEST_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "worker request exceeds the 4 MiB limit",
+        ));
+    }
+
+    let mut command = Command::new(&specification.executable);
+    command
+        .args(&specification.arguments)
+        .current_dir(&specification.working_directory)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in &specification.environment {
+        command.env(key, value);
+    }
+
+    let mut child = command.spawn()?;
+    let stdout = child.stdout.take().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "worker stdout pipe was unavailable",
+        )
+    })?;
+    let stderr = child.stderr.take().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "worker stderr pipe was unavailable",
+        )
+    })?;
+
+    let stdout_exceeded = Arc::new(AtomicBool::new(false));
+    let stderr_exceeded = Arc::new(AtomicBool::new(false));
+    let stdout_reader =
+        match spawn_reader(stdout, specification.stdout_limit, stdout_exceeded.clone()) {
+            Ok(reader) => reader,
+            Err(error) => {
+                terminate_process_tree(&mut child);
+                return Err(error);
+            }
+        };
+    let stderr_reader =
+        match spawn_reader(stderr, specification.stderr_limit, stderr_exceeded.clone()) {
+            Ok(reader) => reader,
+            Err(error) => {
+                terminate_process_tree(&mut child);
+                let _ = stdout_reader.join();
+                return Err(error);
+            }
+        };
+    let stdin = child.stdin.take().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "worker stdin pipe was unavailable",
+        )
+    })?;
+    let request = request.to_vec();
+    let stdin_writer = match thread::Builder::new()
+        .name("quantforge-worker-stdin".to_owned())
+        .spawn(move || write_request(stdin, &request))
+    {
+        Ok(writer) => writer,
+        Err(error) => {
+            terminate_process_tree(&mut child);
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            return Err(error);
+        }
+    };
+
+    let started = Instant::now();
+    let (termination, status) = loop {
+        let output_limit = if stdout_exceeded.load(Ordering::Acquire) {
+            Some(WorkerStream::Stdout)
+        } else if stderr_exceeded.load(Ordering::Acquire) {
+            Some(WorkerStream::Stderr)
+        } else {
+            None
+        };
+        if let Some(stream) = output_limit {
+            terminate_process_tree(&mut child);
+            break (
+                WorkerTermination::OutputLimitExceeded(stream),
+                child.wait()?,
+            );
+        }
+        if cancellation.is_cancelled() {
+            terminate_process_tree(&mut child);
+            break (WorkerTermination::Cancelled, child.wait()?);
+        }
+        if started.elapsed() >= specification.timeout {
+            terminate_process_tree(&mut child);
+            break (WorkerTermination::TimedOut, child.wait()?);
+        }
+        if let Some(status) = child.try_wait()? {
+            break (WorkerTermination::Exited, status);
+        }
+        thread::sleep(POLL_INTERVAL);
+    };
+
+    let (stdout, stdout_was_limited) = join_reader(stdout_reader)?;
+    let (stderr, stderr_was_limited) = join_reader(stderr_reader)?;
+    let mut termination = termination;
+    if stdout_was_limited {
+        termination = WorkerTermination::OutputLimitExceeded(WorkerStream::Stdout);
+    } else if stderr_was_limited {
+        termination = WorkerTermination::OutputLimitExceeded(WorkerStream::Stderr);
+    }
+    let stdin_error = join_writer(stdin_writer)?;
+
+    Ok(WorkerOutput {
+        termination,
+        exit_code: status.code(),
+        stdout,
+        stderr,
+        stdin_error,
+    })
+}
+
+fn spawn_reader<R: Read + Send + 'static>(
+    mut reader: R,
+    limit: usize,
+    exceeded: Arc<AtomicBool>,
+) -> io::Result<ReaderTask> {
+    thread::Builder::new()
+        .name("quantforge-worker-output".to_owned())
+        .spawn(move || {
+            let mut captured = Vec::with_capacity(limit.min(64 * 1024));
+            let mut buffer = [0_u8; 8 * 1024];
+            let mut was_limited = false;
+            loop {
+                let read = reader.read(&mut buffer)?;
+                if read == 0 {
+                    return Ok((captured, was_limited));
+                }
+                let remaining = limit.saturating_sub(captured.len());
+                let retained = read.min(remaining);
+                captured.extend_from_slice(&buffer[..retained]);
+                if retained < read {
+                    was_limited = true;
+                    exceeded.store(true, Ordering::Release);
+                }
+            }
+        })
+}
+
+fn write_request(mut stdin: impl Write, request: &[u8]) -> Option<String> {
+    stdin
+        .write_all(request)
+        .err()
+        .map(|error| error.to_string())
+}
+
+fn join_reader(reader: ReaderTask) -> io::Result<CapturedOutput> {
+    reader
+        .join()
+        .map_err(|_| io::Error::other("worker output reader panicked"))?
+}
+
+fn join_writer(writer: JoinHandle<Option<String>>) -> io::Result<Option<String>> {
+    writer
+        .join()
+        .map_err(|_| io::Error::other("worker input writer panicked"))
+}
+
+fn terminate_process_tree(child: &mut Child) {
+    #[cfg(windows)]
+    {
+        let Some(system_root) = std::env::var_os("SystemRoot") else {
+            let _ = child.kill();
+            return;
+        };
+        let process_id = child.id().to_string();
+        let taskkill = PathBuf::from(system_root)
+            .join("System32")
+            .join("taskkill.exe");
+        let tree_termination = Command::new(taskkill)
+            .args(["/PID", process_id.as_str(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
+        if tree_termination {
+            return;
+        }
+    }
+    let _ = child.kill();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{run_worker, CancellationToken, WorkerSpec, WorkerStream, WorkerTermination};
+    use std::io::{Read, Write};
+    use std::process;
+    use std::thread;
+    use std::time::Duration;
+
+    const FIXTURE_ENV: &str = "QUANTFORGE_WORKER_FIXTURE";
+
+    #[test]
+    fn worker_fixture() {
+        match std::env::var(FIXTURE_ENV).as_deref() {
+            Ok("echo") => {
+                let mut request = Vec::new();
+                std::io::stdin()
+                    .read_to_end(&mut request)
+                    .expect("read fixture request");
+                std::io::stdout()
+                    .write_all(&request)
+                    .expect("write fixture response");
+                std::io::stderr()
+                    .write_all(b"diagnostic")
+                    .expect("write fixture diagnostic");
+            }
+            Ok("large") => {
+                std::io::stdout()
+                    .write_all(&vec![b'x'; 64 * 1024])
+                    .expect("write fixture output");
+            }
+            Ok("sleep") => thread::sleep(Duration::from_secs(5)),
+            Ok("failure") => process::exit(23),
+            _ => {}
+        }
+    }
+
+    fn fixture(mode: &str, timeout: Duration, output_limit: usize) -> WorkerSpec {
+        WorkerSpec::new(
+            std::env::current_exe().expect("test executable path"),
+            std::env::current_dir().expect("current directory"),
+        )
+        .arg("--exact")
+        .arg("worker::tests::worker_fixture")
+        .arg("--nocapture")
+        .env(FIXTURE_ENV, mode)
+        .timeout(timeout)
+        .output_limits(output_limit, output_limit)
+    }
+
+    #[test]
+    fn captures_request_response_and_diagnostics() -> std::io::Result<()> {
+        let token = CancellationToken::default();
+        let result = run_worker(
+            &fixture("echo", Duration::from_secs(5), 1024),
+            b"{\"request_id\":\"test\"}\n",
+            &token,
+        )?;
+
+        assert_eq!(result.termination, WorkerTermination::Exited);
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result
+            .stdout
+            .windows(b"{\"request_id\":\"test\"}\n".len())
+            .any(|window| window == b"{\"request_id\":\"test\"}\n"));
+        assert!(result
+            .stderr
+            .windows(10)
+            .any(|window| window == b"diagnostic"));
+        assert!(result.stdin_error.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_nonzero_exit_status() -> std::io::Result<()> {
+        let result = run_worker(
+            &fixture("failure", Duration::from_secs(5), 1024),
+            b"{}\n",
+            &CancellationToken::default(),
+        )?;
+
+        assert_eq!(result.termination, WorkerTermination::Exited);
+        assert_eq!(result.exit_code, Some(23));
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_timeout_and_cancellation() -> std::io::Result<()> {
+        let timed_out = run_worker(
+            &fixture("sleep", Duration::from_millis(50), 1024),
+            b"{}\n",
+            &CancellationToken::default(),
+        )?;
+        assert_eq!(timed_out.termination, WorkerTermination::TimedOut);
+
+        let token = CancellationToken::default();
+        let cancel_signal = token.clone();
+        let canceller = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            cancel_signal.cancel();
+        });
+        let cancelled = run_worker(
+            &fixture("sleep", Duration::from_secs(5), 1024),
+            b"{}\n",
+            &token,
+        )?;
+        canceller.join().expect("cancellation helper thread");
+        assert_eq!(cancelled.termination, WorkerTermination::Cancelled);
+        Ok(())
+    }
+
+    #[test]
+    fn enforces_output_capture_limits() -> std::io::Result<()> {
+        let result = run_worker(
+            &fixture("large", Duration::from_secs(5), 32),
+            b"{}\n",
+            &CancellationToken::default(),
+        )?;
+
+        assert_eq!(
+            result.termination,
+            WorkerTermination::OutputLimitExceeded(WorkerStream::Stdout)
+        );
+        assert_eq!(result.stdout.len(), 32);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_oversized_request_before_starting_worker() {
+        let error = run_worker(
+            &fixture("failure", Duration::from_secs(5), 1024),
+            &vec![b'x'; 4 * 1024 * 1024 + 1],
+            &CancellationToken::default(),
+        )
+        .expect_err("oversized request must be rejected before process launch");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+}

@@ -22,4 +22,4 @@ Stable categories: `INVALID_INPUT`, `UNSUPPORTED_MODEL`, `UNSUPPORTED_OPERATOR`,
 
 ## Cancellation and durability
 
-Rust owns cancellation tokens and terminates worker process trees on timeout/cancel. Writes go to temporary files followed by atomic rename where supported. Protocol mismatches fail clearly; never silently reinterpret fields. Add JSON schemas and conformance tests at M0.
+Rust owns cancellation tokens and terminates worker processes on timeout/cancel. On Windows it requests process-tree termination through the absolute System32 `taskkill.exe` path, then falls back to terminating the direct child if that request fails. Requests and captured output are bounded. Writes go to temporary files followed by atomic rename where supported. Protocol mismatches fail clearly; never silently reinterpret fields. JSON schema conformance remains incomplete until typed serialization/validation dependencies are available.

@@ -18,7 +18,7 @@ Linux builds and packages are deferred beyond the current release target. Existi
 ### P0 — necessary for credible MVP
 - [ ] Define and validate ONNX input/output contract, task metric and preprocessing pipeline.
 - [ ] Capture baseline, operator compatibility, CPU feature flags and runtime versions.
-- [ ] Run subprocess workers with cancellation, timeout, exit-code and stderr capture.
+- [x] Run subprocess workers with cancellation, timeout, exit-code and stderr capture (Rust runner implemented; Windows descendant termination falls back to direct-child kill if System32 `taskkill.exe` fails).
 - [ ] Candidate fingerprinting and duplicate suppression (queue deduplication by caller-supplied digest components is implemented; canonical digest generation remains pending).
 - [ ] Deterministic calibration sampling; separate full validation set.
 - [ ] Accuracy threshold, artifact-size check and serial latency benchmarking.

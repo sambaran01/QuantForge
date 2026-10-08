@@ -10,6 +10,7 @@ User-provided ONNX files, external tensor data, calibration/validation manifests
 - The core `resolve_existing_under` helper canonicalizes existing relative paths and rejects traversal, absolute paths and symlinks that resolve outside the authorized root. Call it before opening inputs or consuming worker-produced paths. It checks containment at resolution time; callers must keep the authorized directory private from concurrent untrusted modifications to avoid path replacement races.
 - Restrict artifact writes to experiment-owned directories; reject path traversal and unsafe archive extraction.
 - Launch workers with argument arrays (not interpolated shell commands), timeouts, process-tree termination, resource limits where available, and explicit working directories.
+- The Rust worker runner accepts argument vectors, caps request/stdout/stderr bytes, captures exit status and diagnostics, and supports timeout/cancellation. Windows process-tree termination invokes `SystemRoot\System32\taskkill.exe` by absolute path; if it cannot run, cleanup falls back to the direct child process and descendants may remain.
 - Keep worker dependencies pinned; scan dependency advisories and publish bundled license notices.
 - Do not upload models, datasets or telemetry. Avoid implicit model downloads.
 - Escape untrusted model/operator names in HTML reports and UI.
