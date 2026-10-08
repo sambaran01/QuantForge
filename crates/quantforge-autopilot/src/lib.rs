@@ -1,5 +1,7 @@
 //! Constraint definitions and candidate selection policy for QuantForge.
 
+pub mod lifecycle;
+
 /// Default maximum runnable artifact size: 256 MiB.
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 268_435_456;
 
