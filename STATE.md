@@ -2,8 +2,8 @@
 
 **Last reviewed:** 2026-10-09
 **Phase:** 1 — native inference
-**Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: a named UCI Optdigits top-1 baseline and file-backed serial CPU benchmark now run through the Rust CLI and native worker. External tensor accounting, generic dataset manifests, calibration, quantization, and candidate optimization remain incomplete.
-**Latest verified implementation commit:** `7079362` — `feat(evaluation): add UCI top1 baseline and CPU benchmark`.
+**Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: a named UCI Optdigits top-1 baseline and file-backed serial CPU benchmark run through the Rust CLI and native worker. Its preprocessing adapter pins one single-file model hash, so that model's complete artifact size is measurable. Strict reusable dataset manifests, split-overlap checking, and deterministic calibration selection are now implemented; quantization and candidate optimization remain incomplete.
+**Latest verified implementation commit:** `b4b325a` — `feat(core): validate dataset splits and sample calibration`.
 
 ## Verified implementation and checks
 
@@ -37,17 +37,19 @@
 - [x] `quantforge baseline` writes a JSON report with model/dataset/preprocessing SHA-256, empirical top-1 accuracy, runtime details, and benchmark environment/raw samples.
 - [x] Native file-backed benchmark performs configurable bounded warmups and repeated serial runs over deterministic samples; input file reads and tensor construction are excluded from timed regions.
 - [x] Dataset source/licensing, cross-domain caveat, preprocessing contract, CLI usage and benchmark methodology documented.
-- [x] Windows checks for this slice: Rust formatting and warning-free Clippy passed; workspace tests passed (41 total); release build passed; native MSVC `/W4 /WX` build and eight CTest cases passed.
-- [x] Real local baseline executed offline using ONNX Model Zoo MNIST 1.30-compatible model + UCI Optdigits held-out split: 1,095/1,797 correct (0.6093489 point estimate); 500 timed samples recorded. This is cross-domain adaptation, not the model's MNIST score; measurements are machine-specific and not performance claims.
+- [x] Windows checks for baseline and dataset utilities: Rust formatting and warning-free Clippy passed; workspace tests passed (48 total); release build passed; native MSVC `/W4 /WX` build and eight CTest cases passed.
+- [x] Real local baseline executed offline using the exact SHA-256-pinned single-file ONNX Model Zoo MNIST model + UCI Optdigits held-out split: 1,095/1,797 correct (0.6093489 point estimate); 500 timed samples recorded; artifact size complete for the pinned file (26,143 bytes, zero external files). This is cross-domain adaptation, not the model's MNIST score; measurements are machine-specific and not performance claims.
+- [x] Versioned dataset manifest utilities validate stable sample IDs, labels, relative input paths, per-input SHA-256 hashes, file bounds, split compatibility, and calibration/validation overlap by ID or identical input hash.
+- [x] Deterministic calibration subset selector ranks inputs by versioned SHA-256 domain key plus seed, sample ID, and input digest; same manifest and seed replay exactly.
 - [x] M0 Windows acceptance verified: CLI launches, format/Clippy/tests/release build pass offline after dependency fetch; Linux support is deferred.
 
 ## Not yet implemented
 
 - [ ] Tauri desktop app.
-- [ ] General dataset manifests/adapters and validation/calibration overlap checking (the UCI adapter currently accepts only the official test CSV file).
+- [ ] Connect general dataset manifests/adapters to evaluation and quantization (UCI baseline adapter still reads only the official test CSV file).
 - [ ] Quantization worker, calibration, dataset adapters.
 - [ ] SQLite experiment store and content-addressed artifact index (streaming SHA-256 primitives now exist).
-- [ ] Baseline evaluator support for generic tasks, external model data accounting, accuracy uncertainty reporting and candidate comparison/search.
+- [ ] Baseline evaluator support for generic tasks and model formats, generic external model data accounting, accuracy uncertainty reporting and candidate comparison/search.
 - [ ] Desktop UI and reports, installers and clean-machine release smoke tests.
 
 ## Windows foundation verification status
@@ -56,7 +58,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 
 ## Immediate next task
 
-**Next:** Account for ONNX external tensor files safely (or reject models that use them for size-constrained runs), then implement reusable dataset manifests with stable IDs and calibration/validation overlap detection. The current baseline's size field covers only the ONNX file and explicitly marks external data as not included.
+**Next:** Connect the dataset manifest and deterministic calibration selector to an actual evaluation/quantization pipeline; then add SQLite-backed experiment persistence. Extend artifact size accounting beyond the currently hash-pinned, single-file baseline model before accepting other models into size-constrained runs.
 
 ## Blockers / decisions pending
 
@@ -66,7 +68,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 - Verify ONNX Runtime redistribution notices, VC++ runtime dependencies and offline release bundling.
 - Recheck ONNX model provenance and licensing before any application packaging or redistribution; repository-wide license remains undecided.
 - Baseline adapter uses UCI Optdigits held-out test data resampled to the ONNX Zoo MNIST input format. The observed score is cross-domain and must not be represented as standard MNIST accuracy.
-- Baseline report does not account for ONNX external tensor data. `external_tensor_data_included` is false; do not use its `onnx_file_bytes` as a full artifact size gate.
+- The baseline adapter rejects any model hash other than the exact pinned ONNX Zoo model. Complete size accounting applies only to that known single-file model, not arbitrary ONNX models.
 - Accuracy uncertainty intervals are not computed; report labels the result as an empirical point estimate only.
 - Decide platform-specific bundling of Python quantizer dependencies.
 
@@ -87,7 +89,9 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-09 | Rust worker protocol supervisor added | Rust format and Clippy passed; 36 workspace tests passed offline, including response parsing, stderr preservation and request-ID mismatch rejection; release build pending |
 | 2026-10-09 | Windows CLI model inspection is integrated with the native worker | Full Rust suite: 37 tests passed, including real C++ ONNX Runtime load; six CTest cases passed; CMake install bundle includes worker, runtime DLLs, and license notices |
 | 2026-10-09 | M0 Windows acceptance completed | Windows x64 MSVC Rust toolchain confirmed; all M0 source and tests pass locally; Linux is deferred |
-| 2026-10-09 | UCI Optdigits baseline and real CPU benchmark path implemented | Commit `7079362`; Rust format/Clippy and 41 workspace tests passed offline; MSVC `/W4 /WX` build and eight CTest tests passed; release build passed; real 1,797-sample cross-domain top-1 run returned 1,095 correct; repeated 500-sample raw latency distribution persisted in ignored build output (local p50 0.0654 ms, p95 0.0834 ms, p99 0.1227 ms on the recorded CPU); no accuracy uncertainty or external tensor accounting |
+| 2026-10-09 | UCI Optdigits baseline and real CPU benchmark path implemented | Commit `7079362`; Rust format/Clippy and 41 workspace tests passed offline; MSVC `/W4 /WX` build and eight CTest tests passed; release build passed; real 1,797-sample cross-domain top-1 run returned 1,095 correct; repeated 500-sample raw latency distribution persisted in ignored build output (machine-specific; no performance claim); accuracy uncertainty was not estimated |
+| 2026-10-09 | Supported baseline model size boundary pinned | Commit `a47ae4b`; exact model hash mismatch rejected; Rust format/Clippy/tests and release build passed; full offline baseline rerun confirmed 26,143 ONNX bytes, zero external tensor bytes and `artifact_size_complete: true` for this model only |
+| 2026-10-09 | Dataset manifest and deterministic calibration utilities added | Commit `b4b325a`; Rust format/Clippy passed, 48 workspace tests passed offline, release build passed; tests cover path traversal, duplicate IDs, content/ID overlap, seed replay, bounded selection, canonical hash replay, and changed input bytes |
 
 ## Updating this file
 
