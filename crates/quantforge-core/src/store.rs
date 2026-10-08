@@ -420,6 +420,34 @@ impl ExperimentStore {
             .map_err(StoreError::Sqlite)
     }
 
+    /// Sweeps aged digest objects absent from SQLite while holding a write transaction,
+    /// preventing an artifact attachment from racing the filesystem scan.
+    pub fn sweep_unindexed_artifacts(
+        &self,
+        artifact_store: &ArtifactStore,
+        minimum_age: std::time::Duration,
+    ) -> Result<usize, StoreError> {
+        let mut connection = self.lock()?;
+        let transaction = connection
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(StoreError::Sqlite)?;
+        let indexed = {
+            let mut statement = transaction
+                .prepare("SELECT sha256 FROM artifacts ORDER BY sha256")
+                .map_err(StoreError::Sqlite)?;
+            let rows = statement
+                .query_map([], |row| row.get(0))
+                .map_err(StoreError::Sqlite)?;
+            rows.collect::<Result<std::collections::HashSet<String>, _>>()
+                .map_err(StoreError::Sqlite)?
+        };
+        let removed = artifact_store
+            .sweep_unindexed(&indexed, minimum_age)
+            .map_err(StoreError::ArtifactVerification)?;
+        transaction.commit().map_err(StoreError::Sqlite)?;
+        Ok(removed)
+    }
+
     /// Prunes indexed artifact rows with no experiment references, then removes their objects.
     /// Holding an immediate SQLite transaction prevents a concurrent attachment from racing the
     /// selection. The transaction commits before files are removed, so a crash leaves only an

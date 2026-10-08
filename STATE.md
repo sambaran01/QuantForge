@@ -3,7 +3,7 @@
 **Last reviewed:** 2026-10-09
 **Phase:** 2 — quantization
 **Overall status:** M0 Windows foundation acceptance is locally verified. M1 baseline inference, evaluation, benchmarking, persistence and artifact indexing work for the explicitly supported pinned model/dataset adapter. A dynamic INT8 worker and Rust supervisor are implemented and exercised with a deterministic ONNX MatMul fixture; the CLI exposes `quantize dynamic`. A reproducible SHA-256-locked Windows standalone worker package embeds Python and ONNX dependencies. Explicit CLI recovery for interrupted journal entries is implemented. Static quantization, calibration integration, candidate evaluation/search, filesystem orphan sweeping, desktop, and distributable application packages remain incomplete.
-**Latest verified implementation commit:** `44b6a04` — `feat(quantization): add packaged dynamic INT8 worker`; verified interrupted-run recovery is implemented and pending commit.
+**Latest verified implementation commit:** `6a6ff73` — `feat(core): recover interrupted experiment journals`; filesystem artifact sweep is verified and pending commit.
 
 ## Verified implementation and checks
 
@@ -62,6 +62,7 @@
 - [x] Public CLI invoked Rust supervision, verified candidate bytes, wrote `quantization.json`, and produced a model loadable by the native C++ ONNX Runtime worker.
 - [x] M0 Windows acceptance verified: CLI launches, format/Clippy/tests/release build pass offline after dependency fetch; Linux support is deferred.
 - [x] Explicit `quantforge recover --output DIR` action marks queued/running runs failed with a structured `process_interrupted` event; completed runs are not changed and recovery never claims to resume work.
+- [x] `quantforge gc` prunes unreferenced indexed artifacts and sweeps aged unindexed digest objects while holding an SQLite immediate write transaction; malformed names and non-regular objects are preserved.
 
 ## Not yet implemented
 
@@ -118,7 +119,8 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-09 | Indexed unreferenced artifact pruning added | Core test proves only unreferenced indexed object is removed and referenced model remains verifiable; immediate SQLite write transaction serializes with attach; full format/Clippy, 57 workspace tests and release build passed offline |
 | 2026-10-09 | Dynamic signed INT8 worker, Rust supervisor, CLI and standalone Windows package added | Rust format/Clippy, 60 workspace tests and release build passed; Python worker tests 6/6; hash-enforced Windows package smoke converted a real MatMul model offline with `PYTHONPATH` cleared; CLI independently verified candidate digest/size and native C++ worker loaded the result; static calibration and accuracy-constrained candidate validation remain incomplete |
 | 2026-10-09 | Dynamic INT8 worker committed | Commit `44b6a04`; reran Rust format/Clippy/tests (60), optimized offline release build and six Python tests successfully; prebuilt standalone package smoke and CLI-to-native-worker integration verified earlier in this session |
-| 2026-10-09 | Explicit interrupted-run recovery added | Windows format/Clippy, all 62 Rust workspace tests, optimized offline release build and diff check passed; recovery test covers queued/running failures, terminal event reasons, and preservation of succeeded runs; CLI rejects nonexistent journal; filesystem orphan sweep remains |
+| 2026-10-09 | Explicit interrupted-run recovery added | Commit `6a6ff73`; Windows format/Clippy, all 62 Rust workspace tests, optimized offline release build and diff check passed; recovery test covers queued/running failures, terminal event reasons, and preservation of succeeded runs; CLI rejects nonexistent journal |
+| 2026-10-09 | Filesystem artifact orphan sweep implementation | Windows format/Clippy, all 63 Rust workspace tests, optimized offline release build and diff check passed; focused test confirms a live digest object remains while a zero-age unindexed digest file is removed; malformed and temporary names remain |
 
 ## Updating this file
 

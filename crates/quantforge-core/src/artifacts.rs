@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -185,6 +186,64 @@ impl ArtifactStore {
     /// Returns the canonical root path for database configuration and diagnostics.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Removes digest-named object files absent from the supplied live index when they
+    /// are older than `minimum_age`. The age grace period prevents racing a recent ingest
+    /// before its database attachment has committed.
+    pub fn sweep_unindexed(
+        &self,
+        indexed_digests: &HashSet<String>,
+        minimum_age: std::time::Duration,
+    ) -> Result<usize, ArtifactError> {
+        let mut removed = 0;
+        for prefix_entry in fs::read_dir(&self.root).map_err(ArtifactError::Io)? {
+            let prefix_entry = prefix_entry.map_err(ArtifactError::Io)?;
+            let prefix_name = prefix_entry.file_name();
+            let Some(prefix) = prefix_name.to_str() else {
+                continue;
+            };
+            if prefix.len() != 2
+                || !prefix
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            {
+                continue;
+            }
+            let prefix_path = prefix_entry.path();
+            let prefix_metadata = fs::symlink_metadata(&prefix_path).map_err(ArtifactError::Io)?;
+            if !prefix_metadata.is_dir() || prefix_metadata.file_type().is_symlink() {
+                continue;
+            }
+            for object_entry in fs::read_dir(&prefix_path).map_err(ArtifactError::Io)? {
+                let object_entry = object_entry.map_err(ArtifactError::Io)?;
+                let name = object_entry.file_name();
+                let Some(digest) = name.to_str() else {
+                    continue;
+                };
+                if !is_sha256(digest)
+                    || !digest.starts_with(prefix)
+                    || indexed_digests.contains(digest)
+                {
+                    continue;
+                }
+                let path = object_entry.path();
+                let metadata = fs::symlink_metadata(&path).map_err(ArtifactError::Io)?;
+                if !metadata.file_type().is_file()
+                    || metadata
+                        .modified()
+                        .map_err(ArtifactError::Io)?
+                        .elapsed()
+                        .unwrap_or_default()
+                        < minimum_age
+                {
+                    continue;
+                }
+                fs::remove_file(path).map_err(ArtifactError::Io)?;
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 }
 
@@ -407,6 +466,38 @@ mod tests {
             store.verify_record(&record),
             Err(ArtifactError::InvalidDigest)
         ));
+        fs::remove_dir_all(root).expect("remove store");
+        fs::remove_file(source).expect("remove source");
+    }
+
+    #[test]
+    fn sweeps_only_unindexed_digest_objects() {
+        use std::collections::HashSet;
+        use std::time::Duration;
+
+        let root = temp_root("orphan-sweep");
+        let source = temp_root("orphan-sweep-source");
+        fs::write(&source, b"live object").expect("write live source");
+        let store = ArtifactStore::open(&root).expect("open store");
+        let live = store.ingest(&source).expect("ingest live object");
+        let orphan_bytes = b"interrupted after index commit";
+        let orphan_digest = format!("{:x}", Sha256::digest(orphan_bytes));
+        let orphan_path = store.root().join(&orphan_digest[..2]).join(&orphan_digest);
+        fs::create_dir_all(orphan_path.parent().expect("digest parent")).expect("create prefix");
+        fs::write(&orphan_path, orphan_bytes).expect("write orphan");
+        let malformed = store.root().join(&orphan_digest[..2]).join("not-a-digest");
+        fs::write(&malformed, b"preserve").expect("write unrelated file");
+        let incoming = store.root().join(".incoming-stale.tmp");
+        fs::write(&incoming, b"preserve").expect("write temp file");
+
+        let removed = store
+            .sweep_unindexed(&HashSet::from([live.sha256.clone()]), Duration::ZERO)
+            .expect("sweep orphans");
+        assert_eq!(removed, 1);
+        assert!(store.verify_record(&live).is_ok());
+        assert!(!orphan_path.exists());
+        assert!(malformed.exists());
+        assert!(incoming.exists());
         fs::remove_dir_all(root).expect("remove store");
         fs::remove_file(source).expect("remove source");
     }

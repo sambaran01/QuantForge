@@ -6,11 +6,14 @@ The version and help commands work. `inspect` reports ONNX metadata through the 
 
 `recover --output DIR` explicitly transitions every queued/running experiment in `DIR/experiments.sqlite` to failed and appends an event with reason `process_interrupted`. It does not resume experiments or infer whether a worker completed an artifact write. The command is idempotent once no incomplete rows remain; it requires an existing journal and does not create one.
 
+`gc --output DIR` removes indexed artifacts with no experiment references and digest-named filesystem objects absent from SQLite. Unindexed objects must be at least 24 hours old by default (`--minimum-age-hours 0..8760`) to avoid racing recent ingestion; an immediate SQLite write transaction protects the live index while the filesystem sweep runs. Malformed names, symlinks, directories, and temporary incoming files are preserved.
+
 ```text
 quantforge --version
 quantforge inspect --model model.onnx [--worker path] [--json]
 quantforge baseline --model mnist-12.onnx --dataset optdigits.tes --preprocess docs/datasets/uci-optdigits8-to-mnist28-v1.json --output runs/base [--worker path] [--json]
 quantforge recover --output runs/base [--json]
+quantforge gc --output runs/base [--minimum-age-hours 24] [--json]
 quantforge quantize dynamic --model model.onnx --output runs/dynamic-int8 [--worker path] [--per-channel] [--reduce-range] [--op-type MatMul] [--exclude-node node-name] [--json]
 quantforge optimize --model model.onnx --calibration calibration.json --validation validation.json --preprocess preprocess.json --metric top1-accuracy --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --max-candidates 40 --time-budget 30m --seed 42 --output runs/exp1
 quantforge report --run runs/exp1 --format html

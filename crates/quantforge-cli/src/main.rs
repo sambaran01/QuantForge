@@ -18,6 +18,7 @@ Usage:
   quantforge inspect --model PATH [--worker PATH] [--json]
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
   quantforge recover --output DIR [--json]
+  quantforge gc --output DIR [--minimum-age-hours HOURS] [--json]
   quantforge quantize dynamic --model PATH --output DIR [--worker PATH] [--per-channel] [--reduce-range] [--op-type NAME] [--exclude-node NAME] [--json]
   quantforge optimize --model PATH --calibration PATH --validation PATH --preprocess PATH --metric top1-accuracy --output DIR [OPTIONS]
 
@@ -53,6 +54,16 @@ Optimize options:
         Some("recover") => {
             let options: Vec<String> = arguments.collect();
             match recover_command(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    ExitCode::from(code)
+                }
+            }
+        }
+        Some("gc") => {
+            let options: Vec<String> = arguments.collect();
+            match gc_command(&options) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err((code, message)) => {
                     eprintln!("{message}");
@@ -147,6 +158,106 @@ fn recover_command(options: &[String]) -> Result<(), (u8, String)> {
         for experiment in recovered {
             println!("{}: failed", experiment.id);
         }
+    }
+    Ok(())
+}
+
+fn gc_command(options: &[String]) -> Result<(), (u8, String)> {
+    let mut output_directory = None;
+    let mut minimum_age_hours = 24_u64;
+    let mut age_seen = false;
+    let mut json_output = false;
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--json" if !json_output => {
+                json_output = true;
+                index += 1;
+            }
+            "--json" => return Err((2, "--json was provided more than once".to_owned())),
+            "--output" | "--minimum-age-hours" => {
+                let option = options[index].as_str();
+                let value = options
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| (2, format!("{option} requires a value")))?;
+                if option == "--output" {
+                    if output_directory.replace(PathBuf::from(value)).is_some() {
+                        return Err((2, "--output was provided more than once".to_owned()));
+                    }
+                } else {
+                    if age_seen {
+                        return Err((
+                            2,
+                            "--minimum-age-hours was provided more than once".to_owned(),
+                        ));
+                    }
+                    minimum_age_hours = value.parse().map_err(|_| {
+                        (
+                            2,
+                            "--minimum-age-hours must be an integer from 0 through 8760".to_owned(),
+                        )
+                    })?;
+                    if minimum_age_hours > 8_760 {
+                        return Err((
+                            2,
+                            "--minimum-age-hours must be an integer from 0 through 8760".to_owned(),
+                        ));
+                    }
+                    age_seen = true;
+                }
+                index += 2;
+            }
+            option => return Err((2, format!("unknown gc option '{option}'"))),
+        }
+    }
+    let output_directory =
+        output_directory.ok_or_else(|| (2, "gc requires --output DIR".to_owned()))?;
+    let database = output_directory.join("experiments.sqlite");
+    let artifact_root = output_directory.join("artifacts");
+    if !database.is_file() || !artifact_root.is_dir() {
+        return Err((
+            2,
+            "gc requires an existing experiment journal and artifact store".to_owned(),
+        ));
+    }
+    let journal = quantforge_core::store::ExperimentStore::open(&database)
+        .map_err(|error| (3, format!("could not open experiment journal: {error}")))?;
+    let artifacts = quantforge_core::artifacts::ArtifactStore::open(&artifact_root)
+        .map_err(|error| (3, format!("could not open artifact store: {error}")))?;
+    let indexed_report = journal
+        .collect_unreferenced_artifacts(&artifacts)
+        .map_err(|error| {
+            (
+                3,
+                format!("could not prune unreferenced artifact records: {error}"),
+            )
+        })?;
+    let orphan_files_removed = journal
+        .sweep_unindexed_artifacts(
+            &artifacts,
+            std::time::Duration::from_secs(minimum_age_hours * 60 * 60),
+        )
+        .map_err(|error| {
+            (
+                3,
+                format!("could not sweep unindexed artifact files: {error}"),
+            )
+        })?;
+    let indexed_files_removed = indexed_report.files_removed;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::json!({
+                "indexed_rows_removed": indexed_report.index_rows_removed,
+                "indexed_files_removed": indexed_files_removed,
+                "indexed_files_already_missing": indexed_report.files_already_missing,
+                "unindexed_files_removed": orphan_files_removed,
+                "unindexed_minimum_age_hours": minimum_age_hours,
+            })
+        );
+    } else {
+        println!("Removed {indexed_files_removed} unreferenced indexed artifact(s) and {orphan_files_removed} aged unindexed object(s)");
     }
     Ok(())
 }
