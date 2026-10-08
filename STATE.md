@@ -3,7 +3,7 @@
 **Last reviewed:** 2026-10-09
 **Phase:** 1 — native inference
 **Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: the Windows native worker loads ONNX models, runs bounded float32 inference, reports serial CPU measurements, and model inspection is integrated through the CLI. End-to-end dataset evaluation remains incomplete.
-**Latest verified implementation commit:** `f18a238` — `feat(protocol): add typed worker v1 messages`.
+**Latest verified implementation commit:** `c50e06f` — `feat(worker): add Windows ONNX CPU baseline operations`.
 
 ## Verified implementation and checks
 
