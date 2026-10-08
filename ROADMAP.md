@@ -19,11 +19,19 @@ Linux builds and packages are deferred beyond the current release target. Existi
 - [ ] Define and validate ONNX input/output contract, task metric and preprocessing pipeline.
 - [ ] Capture baseline, operator compatibility, CPU feature flags and runtime versions.
 - [x] Run subprocess workers with cancellation, timeout, exit-code and stderr capture (Rust runner implemented; Windows descendant termination falls back to direct-child kill if System32 `taskkill.exe` fails).
-- [ ] Candidate fingerprinting and duplicate suppression (queue deduplication by caller-supplied digest components is implemented; canonical digest generation remains pending).
+- [x] Candidate fingerprinting and duplicate suppression (SHA-256 component hashing and streaming artifact hashing implemented; canonical structured input serialization remains caller-owned).
 - [ ] Deterministic calibration sampling; separate full validation set.
 - [ ] Accuracy threshold, artifact-size check and serial latency benchmarking.
 - [ ] Finalist rebenchmark and failure/inconclusive report.
 - [ ] Reproducibility manifest and exported model integrity verification.
+
+### M1 Windows implementation slices
+- [x] Pin and provision the Windows x64 ONNX Runtime CPU C++ package with integrity verification.
+- [x] Build a C++20 worker that validates protocol v1, inspects ONNX input/output metadata, runs bounded float32 inference, and reports serial latency percentiles.
+- [x] Verify the worker against a tiny generated ONNX graph and malformed input cases.
+- [x] Connect the Rust engine to the compiled native worker in a Windows CLI integration test and expose model inspection through the CLI.
+- [ ] Select a redistributable classification model and licensed held-out dataset; implement matching preprocessing and top-1 accuracy evaluation.
+- [ ] Produce an end-to-end baseline report that includes model plus external-data size and reproducibility metadata.
 
 ### P1 — differentiators
 - [ ] Operator-level profiling and quantization sensitivity analysis.

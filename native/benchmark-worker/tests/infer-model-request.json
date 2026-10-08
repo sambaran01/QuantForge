@@ -1,0 +1,1 @@
+{"protocol_version":1,"request_id":"ctest-infer-model","operation":"infer","inputs":{"model_path":"","tensors":{"x":{"shape":[1],"data":[3.5]}}},"settings":{},"limits":{"timeout_seconds":30},"output_dir":"runs/test"}

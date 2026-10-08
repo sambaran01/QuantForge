@@ -6,6 +6,7 @@ rust-version.workspace = true
 
 [dependencies]
 quantforge-core = { path = "../quantforge-core" }
+sha2 = "=0.10.9"
 
 [lints]
 workspace = true

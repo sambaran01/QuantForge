@@ -2,8 +2,8 @@
 
 **Last reviewed:** 2026-10-09
 **Phase:** 1 — native inference
-**Overall status:** M0 Windows foundation acceptance is locally verified. M1 native inference is next; ONNX Runtime and CMake are not yet installed.
-**Latest verified implementation commit:** `967b2bb` — `feat(core): validate paths within authorized roots`.
+**Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: the Windows native worker loads ONNX models, runs bounded float32 inference, reports serial CPU measurements, and model inspection is integrated through the CLI. End-to-end dataset evaluation remains incomplete.
+**Latest verified implementation commit:** `f18a238` — `feat(protocol): add typed worker v1 messages`.
 
 ## Verified implementation and checks
 
@@ -23,31 +23,40 @@
 - [x] CLI optimize arguments parse explicit size units, absolute percentage-point accuracy loss, required data paths and bounded run settings; execution remains unavailable.
 - [x] Core worker runner provides argument-array launch, bounded request/output, stderr/exit capture, timeout, cancellation, and Windows process-tree termination request.
 - [x] Typed worker protocol v1 request/response serialization, validation, request-ID correlation, and JSON Schema conformance tests.
+- [x] Candidate fingerprint generation using independently hashed SHA-256 components and bounded-memory streaming artifact hashing.
+- [x] Windows x64 C++20 worker built against pinned ONNX Runtime 1.30.0 CPU package; the NuGet package SHA-512 is verified during provisioning.
+- [x] Native protocol-v1 request parsing with duplicate-key/top-level-field validation and request-ID responses for valid requests.
+- [x] Native model inspection reports runtime version, CPU execution provider, named input/output tensor types and shapes.
+- [x] Native float32 inference validates shape and finite inputs/outputs, returns real model outputs, and separates session load from inference timing.
+- [x] Native serial benchmark supports bounded warmups, rounds, run counts and intra-op threads; reports raw round samples, P50/P95/P99, throughput and CPU/runtime metadata.
+- [x] Typed Rust subprocess boundary parses one NDJSON response, preserves structured worker errors and rejects request-ID mismatches.
+- [x] Windows native worker suite: six CTest cases for malformed inputs, model inspection, inference output equality and benchmark report fields (tiny Identity fixture only); worker install bundle includes both runtime DLLs and license notices.
+- [x] CLI model inspection launches the native worker and has a Windows end-to-end test against the generated ONNX fixture.
 - [x] M0 Windows acceptance verified: CLI launches, format/Clippy/tests/release build pass offline after dependency fetch; Linux support is deferred.
 
 ## Not yet implemented
 
 - [ ] Tauri desktop app.
-- [ ] C++ ONNX Runtime worker and runtime protocol implementation (v1 JSON Schema exists).
+- [ ] C++ ONNX Runtime worker integrated with Rust CLI and full dataset evaluation (standalone worker partial; float32 only; no classification dataset adapter yet).
 - [ ] Quantization worker, calibration, dataset adapters.
-- [ ] SQLite experiment store and artifact hashing.
+- [ ] SQLite experiment store and content-addressed artifact index (streaming SHA-256 primitives now exist).
 - [ ] Baseline evaluator, candidate search, accuracy gates and final benchmark.
 - [ ] UI, reports, installers, automated CI, real test results.
 
 ## Windows foundation verification status
 
-Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`). All 32 workspace tests, Clippy, formatting, release build, protocol schema tests and CLI smoke passed with Cargo offline after the approved dependency fetch. Elevated access was needed because Rust tools could not canonicalize the workspace path in the default sandbox. Linux support is deferred for this release target; an earlier WSL status check returned `E_ACCESSDENIED`.
+Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), CMake 4.4.4, Visual Studio 2022/MSVC 19.44.35229, Windows SDK 10.0.26100. Rust format and warning-free Clippy passed; all 37 workspace tests passed offline, including the actual CLI-to-C++ worker inspection test; release build and CLI version smoke passed. C++ was built with `/W4 /WX`; six CTest cases passed against ONNX Runtime 1.30.0, including Identity-model load, output equality, benchmark report checks, and the installed-bundle worker smoke test. The 124-byte generated Identity fixture is not a production-model support claim. Runtime latency is checked for report validity only; no performance claim is made. Elevated access was needed because Rust tools could not canonicalize the workspace path in the default sandbox. Linux support is deferred for this release target; an earlier WSL status check returned `E_ACCESSDENIED`.
 
 ## Immediate next task
 
-**Next:** Install CMake and a pinned ONNX Runtime CPU C++ SDK through the approved Windows dependency workflow. Then implement and test the C++ model-inspection/load operation. Do not begin quantization before baseline correctness is demonstrated.
+**Next:** Commit the verified fingerprint, native worker, and CLI inspection units. Then select a licensed classification model and disjoint validation data, implement its preprocessing/manifest contract and exact top-1 accuracy baseline, and connect reproducible CPU benchmarks.
 
 ## Blockers / decisions pending
 
 - Linux support is deferred by the current Windows-only release target. WSL invocation returned `E_ACCESSDENIED`; Linux verification is outside the current milestone.
-- CMake is not installed or available on PATH; MSVC 14.44 is installed. ONNX Runtime headers/libraries are not present in the repository. Native C++ worker compilation is pending these dependencies.
+- CMake 4.4.4 and ONNX Runtime 1.30.0 SDK are installed/provisioned per-user/local build tree; CMake is not available on this shell's PATH, so invoke its per-user WinGet executable or reopen an environment with the updated PATH. The .NET SDK is absent, but this was bypassed by checksum-verifying the official NuGet package using curl.
 - Select license and dependency distribution strategy.
-- Pin exact ONNX Runtime version and verify redistributable runtime packaging.
+- Verify ONNX Runtime redistribution notices, VC++ runtime dependencies and offline release bundling.
 - Select first supported public classification ONNX model and properly licensed validation dataset.
 - Decide platform-specific bundling of Python quantizer dependencies.
 
@@ -63,6 +72,10 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`). 
 | 2026-10-09 | CLI optimize configuration parser integrated | Windows format, Clippy, 22 workspace tests, release build and `git diff --check` passed; valid options are explicitly not executed yet |
 | 2026-10-09 | Worker subprocess lifecycle implemented | Windows format, Clippy, 28 workspace tests and release build passed; process-tree fallback remains as documented |
 | 2026-10-09 | Typed worker protocol v1 integrated | Windows format/Clippy and 32 workspace tests passed offline; release build and CLI smoke passed offline; request/response JSON Schema conformance verified |
+| 2026-10-09 | Candidate fingerprints now compute SHA-256 component digests | 18 Autopilot tests and 13 core tests passed; streaming digest checked against byte hashing; full lint/format/release gates pending |
+| 2026-10-09 | Windows C++ ONNX Runtime worker supports inspection, float32 inference and benchmark sampling | CMake 4.4.4 / MSVC 19.44 / Windows SDK 10.0.26100; ONNX Runtime 1.30.0 package SHA-512 verified; C++ /W4 /WX build and six CTest cases passed; no representative classification dataset or performance claim |
+| 2026-10-09 | Rust worker protocol supervisor added | Rust format and Clippy passed; 36 workspace tests passed offline, including response parsing, stderr preservation and request-ID mismatch rejection; release build pending |
+| 2026-10-09 | Windows CLI model inspection is integrated with the native worker | Full Rust suite: 37 tests passed, including real C++ ONNX Runtime load; six CTest cases passed; CMake install bundle includes worker, runtime DLLs, and license notices |
 | 2026-10-09 | M0 Windows acceptance completed | Windows x64 MSVC Rust toolchain confirmed; all M0 source and tests pass locally; Linux is deferred |
 
 ## Updating this file

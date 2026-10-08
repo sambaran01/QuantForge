@@ -2,19 +2,23 @@
 
 Use newline-delimited JSON (NDJSON) over stdin/stdout for control and results; stderr is diagnostic only. Workers never print unstructured progress to stdout. Requests contain `protocol_version`, `request_id`, `operation`, `inputs`, `settings`, `limits` and `output_dir`. Responses contain `protocol_version`, `request_id`, `status`, `result` or structured `error`, plus duration. Treat paths as untrusted and constrain them to authorized run directories.
 
-The Rust protocol types in `quantforge-core::protocol` serialize and parse NDJSON request and response messages. They require `protocol_version: 1`, reject unknown fields, check required string values and timeout/duration ranges, and verify response request IDs against the originating request. The v1 JSON Schema is maintained at [`schemas/worker-protocol-v1.schema.json`](../../schemas/worker-protocol-v1.schema.json); tests validate serialized requests and each response status against it. Workers must still validate paths and operation-specific settings.
+The Rust protocol types in `quantforge-core::protocol` serialize and parse NDJSON request and response messages. `run_protocol_worker` supervises one worker process, requires exactly one response line and a successful process exit, parses structured errors and checks request-ID correlation. The C++ worker rejects unknown top-level request fields, duplicate JSON keys, invalid versions, invalid operations and malformed input tensors. The v1 JSON Schema is maintained at [`schemas/worker-protocol-v1.schema.json`](../../schemas/worker-protocol-v1.schema.json); Rust tests validate messages against it.
+
+The Windows x64 C++ worker supports `inspect`, `infer`, and `benchmark`. `inspect` loads the model with CPUExecutionProvider and reports input/output names, tensor types, shapes and runtime version. `infer` accepts named float32 input tensors and returns finite float32 outputs; `benchmark` accepts the same tensors and reports serial sample distributions, P50/P95/P99, throughput and model-load duration. Session initialization and tensor preparation are outside the timed inference calls. Both inference operations currently accept only float32 inputs and outputs; request JSON is capped at 4 MiB, individual tensors at 1 Mi elements, returned inference tensors at 50 Ki elements, and benchmark samples at 10,000. The worker does not yet provide dataset loading, image preprocessing, accuracy evaluation, operator profiling or process memory measurements.
 
 ## Example request
 
 ```json
-{"protocol_version":1,"request_id":"req-001","operation":"benchmark","inputs":{"model_path":"artifacts/model.onnx","input_manifest":"inputs.json"},"settings":{"execution_provider":"CPUExecutionProvider","intra_op_threads":4,"warmup_runs":50,"rounds":5},"limits":{"timeout_seconds":300},"output_dir":"runs/exp1/bench"}
+{"protocol_version":1,"request_id":"req-001","operation":"benchmark","inputs":{"model_path":"artifacts/model.onnx","tensors":{"input":{"shape":[1,3],"data":[0.1,0.2,0.3]}}},"settings":{"intra_op_threads":1,"warmup_runs":50,"rounds":5,"runs_per_round":100},"limits":{"timeout_seconds":300},"output_dir":"runs/exp1/bench"}
 ```
 
 ## Example response (illustrative shape only)
 
 ```json
-{"protocol_version":1,"request_id":"req-001","status":"ok","result":{"measurements_path":"runs/exp1/bench/measurements.json","runtime_metadata_path":"runs/exp1/bench/environment.json"}}
+{"protocol_version":1,"request_id":"req-001","status":"ok","result":{"execution_provider":"CPUExecutionProvider","runtime_version":"<pinned-runtime-version>","sample_count":500,"load_duration_ms":"<measured-value>","p50_latency_ms":"<measured-value>","p95_latency_ms":"<measured-value>","p99_latency_ms":"<measured-value>","throughput_items_per_second":"<measured-value>","round_latencies_ms":"<raw-measurements>"}}
 ```
+
+The response above documents field shape with symbolic values, not measured results. Worker output contains numeric values for all duration and throughput fields and an array for raw round samples.
 
 ## Error model
 

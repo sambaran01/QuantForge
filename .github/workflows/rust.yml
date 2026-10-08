@@ -19,6 +19,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - name: Provision native dependencies
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: ./scripts/Provision-WindowsNative.ps1
+      - name: Build native worker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          cmake -S native/benchmark-worker -B build/native/benchmark-worker -G "Visual Studio 17 2022" -A x64
+          cmake --build build/native/benchmark-worker --config Release
+          ctest --test-dir build/native/benchmark-worker -C Release --output-on-failure
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run Clippy

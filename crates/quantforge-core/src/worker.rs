@@ -9,6 +9,8 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use crate::protocol::{ProtocolCodecError, ProtocolViolation, WorkerRequest, WorkerResponse};
+
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 const DEFAULT_OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 const MAX_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
@@ -116,6 +118,105 @@ pub struct WorkerOutput {
     pub stderr: Vec<u8>,
     /// Set when the worker closed stdin before consuming the complete request.
     pub stdin_error: Option<String>,
+}
+
+/// A successfully decoded protocol response and its diagnostic stderr bytes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProtocolWorkerOutput {
+    pub response: WorkerResponse,
+    pub stderr: Vec<u8>,
+}
+
+/// Failure to execute a protocol worker or validate its response.
+#[derive(Debug)]
+pub enum ProtocolWorkerError {
+    Io(io::Error),
+    InvalidRequest(ProtocolCodecError),
+    Terminated(WorkerTermination),
+    UnsuccessfulExit(Option<i32>),
+    Stdin(String),
+    InvalidOutput,
+    InvalidResponse(ProtocolCodecError),
+    InvalidCorrelation(ProtocolViolation),
+}
+
+impl std::fmt::Display for ProtocolWorkerError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "could not run worker: {error}"),
+            Self::InvalidRequest(error) => write!(formatter, "invalid worker request: {error}"),
+            Self::Terminated(reason) => write!(formatter, "worker terminated: {reason:?}"),
+            Self::UnsuccessfulExit(code) => {
+                write!(formatter, "worker exited unsuccessfully: {code:?}")
+            }
+            Self::Stdin(message) => write!(
+                formatter,
+                "worker did not consume its complete request: {message}"
+            ),
+            Self::InvalidOutput => {
+                formatter.write_str("worker stdout must contain exactly one NDJSON response")
+            }
+            Self::InvalidResponse(error) => {
+                write!(formatter, "worker returned an invalid response: {error}")
+            }
+            Self::InvalidCorrelation(error) => write!(
+                formatter,
+                "worker response did not match its request: {error}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolWorkerError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::InvalidRequest(error) => Some(error),
+            Self::InvalidResponse(error) => Some(error),
+            Self::InvalidCorrelation(error) => Some(error),
+            Self::Terminated(_)
+            | Self::UnsuccessfulExit(_)
+            | Self::Stdin(_)
+            | Self::InvalidOutput => None,
+        }
+    }
+}
+
+/// Runs a worker using protocol v1 and validates that the sole response belongs
+/// to the request. Structured worker errors remain available in `response`.
+pub fn run_protocol_worker(
+    specification: &WorkerSpec,
+    request: &WorkerRequest,
+    cancellation: &CancellationToken,
+) -> Result<ProtocolWorkerOutput, ProtocolWorkerError> {
+    let request_bytes = request
+        .to_json_line()
+        .map_err(ProtocolWorkerError::InvalidRequest)?;
+    let output =
+        run_worker(specification, &request_bytes, cancellation).map_err(ProtocolWorkerError::Io)?;
+    if output.termination != WorkerTermination::Exited {
+        return Err(ProtocolWorkerError::Terminated(output.termination));
+    }
+    if output.exit_code != Some(0) {
+        return Err(ProtocolWorkerError::UnsuccessfulExit(output.exit_code));
+    }
+    if let Some(message) = output.stdin_error {
+        return Err(ProtocolWorkerError::Stdin(message));
+    }
+    if !output.stdout.ends_with(b"\n")
+        || output.stdout.iter().filter(|byte| **byte == b'\n').count() != 1
+    {
+        return Err(ProtocolWorkerError::InvalidOutput);
+    }
+    let response = WorkerResponse::from_json_line(&output.stdout)
+        .map_err(ProtocolWorkerError::InvalidResponse)?;
+    request
+        .validate_response(&response)
+        .map_err(ProtocolWorkerError::InvalidCorrelation)?;
+    Ok(ProtocolWorkerOutput {
+        response,
+        stderr: output.stderr,
+    })
 }
 
 /// Starts one isolated process, writes its request bytes to stdin, and captures
@@ -318,7 +419,11 @@ fn terminate_process_tree(child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
-    use super::{run_worker, CancellationToken, WorkerSpec, WorkerStream, WorkerTermination};
+    use super::{
+        run_protocol_worker, run_worker, CancellationToken, WorkerSpec, WorkerStream,
+        WorkerTermination,
+    };
+    use crate::protocol::{JsonObject, WorkerRequest};
     use std::io::{Read, Write};
     use std::process;
     use std::thread;
@@ -363,6 +468,80 @@ mod tests {
         .env(FIXTURE_ENV, mode)
         .timeout(timeout)
         .output_limits(output_limit, output_limit)
+    }
+
+    fn protocol_fixture(mode: &str) -> (WorkerSpec, std::path::PathBuf) {
+        let script_path = std::env::temp_dir().join(format!(
+            "quantforge-protocol-fixture-{}-{mode}.ps1",
+            process::id()
+        ));
+        std::fs::write(
+            &script_path,
+            include_str!("../tests/protocol-worker-fixture.ps1"),
+        )
+        .expect("write protocol fixture script");
+        let powershell =
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("Windows SystemRoot"))
+                .join("System32/WindowsPowerShell/v1.0/powershell.exe");
+        let specification = WorkerSpec::new(
+            powershell,
+            std::env::current_dir().expect("working directory"),
+        )
+        .arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-File")
+        .arg(script_path.as_os_str())
+        .env(FIXTURE_ENV, mode)
+        .timeout(Duration::from_secs(5))
+        .output_limits(1024, 1024);
+        (specification, script_path)
+    }
+
+    fn protocol_request() -> WorkerRequest {
+        WorkerRequest::new(
+            "protocol-test",
+            "inspect",
+            JsonObject::new(),
+            JsonObject::new(),
+            5,
+            "out",
+        )
+        .expect("valid request")
+    }
+
+    #[test]
+    fn protocol_worker_parses_and_correlates_response() {
+        let (specification, script_path) = protocol_fixture("protocol-response");
+        let output = run_protocol_worker(
+            &specification,
+            &protocol_request(),
+            &CancellationToken::default(),
+        )
+        .expect("well-formed worker response");
+        let _ = std::fs::remove_file(script_path);
+        assert_eq!(output.response.request_id(), "protocol-test");
+        assert!(output
+            .stderr
+            .windows(b"protocol fixture diagnostic".len())
+            .any(|part| part == b"protocol fixture diagnostic"));
+    }
+
+    #[test]
+    fn protocol_worker_rejects_response_for_another_request() {
+        let (specification, script_path) = protocol_fixture("protocol-mismatch");
+        let error = run_protocol_worker(
+            &specification,
+            &protocol_request(),
+            &CancellationToken::default(),
+        )
+        .expect_err("mismatched response ID must be rejected");
+        let _ = std::fs::remove_file(script_path);
+        assert!(matches!(
+            error,
+            super::ProtocolWorkerError::InvalidCorrelation(
+                crate::protocol::ProtocolViolation::RequestIdMismatch
+            )
+        ));
     }
 
     #[test]

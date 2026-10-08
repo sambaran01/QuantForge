@@ -1,3 +1,5 @@
+#[cfg(windows)]
+use std::path::PathBuf;
 use std::process::Command;
 
 #[test]
@@ -68,4 +70,38 @@ fn optimize_reports_ambiguous_size_units_as_invalid_config() {
     assert!(
         String::from_utf8_lossy(&output.stderr).contains("decimal MB and KB units are unsupported")
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn inspect_command_runs_the_native_onnx_worker() {
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model = repository
+        .join("native/benchmark-worker/tests/fixtures/identity.onnx")
+        .canonicalize()
+        .expect("generated ONNX fixture is available");
+    let worker = repository
+        .join("build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe")
+        .canonicalize()
+        .expect("native worker is built before Windows CLI integration tests");
+    let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["inspect", "--model"])
+        .arg(model)
+        .args(["--worker"])
+        .arg(worker)
+        .arg("--json")
+        .output()
+        .expect("CLI binary should launch");
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let response: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("CLI emits a JSON protocol response");
+    assert_eq!(response["status"], "ok");
+    assert_eq!(response["result"]["runtime_version"], "1.30.0");
+    assert_eq!(response["result"]["inputs"][0]["name"], "x");
+    assert_eq!(response["result"]["outputs"][0]["name"], "y");
 }

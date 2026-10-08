@@ -1,10 +1,12 @@
 //! Deterministic candidate-family queue with duplicate suppression.
 
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt::{self, Display, Formatter};
+use std::io::{self, Read};
 
-/// A caller-computed SHA-256 digest used as one component of candidate identity.
+/// A SHA-256 digest used as one component of candidate identity.
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct Sha256Digest([u8; 32]);
 
@@ -18,13 +20,32 @@ impl Sha256Digest {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    /// Hashes a byte string with SHA-256.
+    pub fn hash_bytes(bytes: &[u8]) -> Self {
+        Self(Sha256::digest(bytes).into())
+    }
+
+    /// Hashes a stream without loading the complete input into memory.
+    pub fn hash_reader(reader: impl Read) -> io::Result<Self> {
+        let mut hasher = Sha256::new();
+        let mut reader = reader;
+        let mut buffer = [0_u8; 64 * 1024];
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(Self(hasher.finalize().into()))
+    }
 }
 
 /// Inputs that distinguish one candidate recipe from another.
 ///
-/// Each digest must be computed from canonical, versioned source data by a trusted
-/// SHA-256 implementation. This type combines digests for equality; it does not
-/// calculate or verify cryptographic hashes.
+/// Recipe and settings byte strings must use canonical, versioned serialization.
+/// Large model artifacts can be hashed incrementally with [`Sha256Digest::hash_reader`].
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Hash)]
 pub struct CandidateFingerprint {
     pub source_model: Sha256Digest,
@@ -32,6 +53,30 @@ pub struct CandidateFingerprint {
     pub calibration_identifiers: Option<Sha256Digest>,
     pub toolchain: Sha256Digest,
     pub settings: Sha256Digest,
+}
+
+impl CandidateFingerprint {
+    /// Computes identity from the bytes of each candidate-defining component.
+    ///
+    /// Components are hashed independently so changing one cannot be confused
+    /// with a different concatenation of adjacent components. Callers must pass
+    /// canonical serialization for structured inputs. Calibration identity is
+    /// optional for candidates that do not use calibration data.
+    pub fn from_components(
+        source_model: &[u8],
+        transform_recipe: &[u8],
+        calibration_identifiers: Option<&[u8]>,
+        toolchain: &[u8],
+        settings: &[u8],
+    ) -> Self {
+        Self {
+            source_model: Sha256Digest::hash_bytes(source_model),
+            transform_recipe: Sha256Digest::hash_bytes(transform_recipe),
+            calibration_identifiers: calibration_identifiers.map(Sha256Digest::hash_bytes),
+            toolchain: Sha256Digest::hash_bytes(toolchain),
+            settings: Sha256Digest::hash_bytes(settings),
+        }
+    }
 }
 
 /// Candidate family ordering used when selecting the next queued item.
@@ -182,5 +227,42 @@ mod tests {
             .enqueue(Family::DynamicQuantization, changed)
             .expect("different calibration identity is a distinct candidate"));
         assert_eq!(queue.len(), 2);
+    }
+
+    #[test]
+    fn hashes_candidate_components_with_sha256() {
+        let fingerprint = CandidateFingerprint::from_components(
+            b"model",
+            b"recipe",
+            None,
+            b"toolchain",
+            b"settings",
+        );
+        assert_eq!(
+            fingerprint.source_model.as_bytes(),
+            &[
+                0x93, 0x72, 0xc4, 0x70, 0xee, 0xad, 0xd5, 0xec, 0xd9, 0xc3, 0xc7, 0x4c, 0x2b, 0x3c,
+                0xb6, 0x33, 0xf8, 0xe2, 0xf2, 0xfa, 0xd7, 0x99, 0x25, 0x0a, 0x0f, 0x70, 0xd6, 0x52,
+                0xb6, 0xb8, 0x25, 0xe4,
+            ]
+        );
+        assert!(fingerprint.calibration_identifiers.is_none());
+        assert_ne!(
+            fingerprint,
+            CandidateFingerprint::from_components(
+                b"model",
+                b"recipe",
+                Some(b""),
+                b"toolchain",
+                b"settings"
+            )
+        );
+    }
+
+    #[test]
+    fn streaming_hash_matches_byte_hash() {
+        let bytes = vec![0x5a; 150_000];
+        let streamed = Sha256Digest::hash_reader(bytes.as_slice()).expect("read succeeds");
+        assert_eq!(streamed, Sha256Digest::hash_bytes(&bytes));
     }
 }

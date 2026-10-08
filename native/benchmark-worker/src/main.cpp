@@ -1,0 +1,610 @@
+#include <onnxruntime_cxx_api.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <memory>
+#include <set>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+namespace {
+
+using Json = nlohmann::json;
+constexpr std::size_t kMaximumRequestBytes = 4U * 1024U * 1024U;
+constexpr std::size_t kMaximumTensorElements = 1U * 1024U * 1024U;
+constexpr std::size_t kMaximumReturnedTensorElements = 50U * 1024U;
+constexpr std::uint64_t kMaximumBenchmarkSamples = 10'000;
+constexpr std::uint32_t kProtocolVersion = 1;
+
+class RequestError final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+class DuplicateKey final : public std::runtime_error {
+public:
+    DuplicateKey() : std::runtime_error("duplicate JSON object key") {}
+};
+
+Json parse_request(std::string_view input) {
+    std::vector<std::set<std::string>> object_keys;
+    const auto callback = [&object_keys](int, Json::parse_event_t event, Json& parsed) {
+        switch (event) {
+        case Json::parse_event_t::object_start:
+            object_keys.emplace_back();
+            break;
+        case Json::parse_event_t::key:
+            if (object_keys.empty() || !object_keys.back().insert(parsed.get<std::string>()).second) {
+                throw DuplicateKey();
+            }
+            break;
+        case Json::parse_event_t::object_end:
+            if (!object_keys.empty()) {
+                object_keys.pop_back();
+            }
+            break;
+        default:
+            break;
+        }
+        return true;
+    };
+    return Json::parse(input.begin(), input.end(), callback);
+}
+
+void require_exact_keys(const Json& object,
+                        std::initializer_list<std::string_view> required,
+                        std::string_view field_name) {
+    if (!object.is_object() || object.size() != required.size()) {
+        throw RequestError(std::string(field_name) + " has missing or unknown fields");
+    }
+    for (const auto key : required) {
+        if (!object.contains(key)) {
+            throw RequestError(std::string(field_name) + " is missing field '" + std::string(key) + "'");
+        }
+    }
+}
+
+std::string required_string(const Json& object, std::string_view key) {
+    if (!object.contains(key) || !object.at(key).is_string() || object.at(key).get_ref<const std::string&>().empty()) {
+        throw RequestError("request field '" + std::string(key) + "' must be a non-empty string");
+    }
+    return object.at(key).get<std::string>();
+}
+
+std::string element_type_name(ONNXTensorElementDataType type) {
+    switch (type) {
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: return "float32";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8: return "uint8";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8: return "int8";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT16: return "uint16";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT16: return "int16";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: return "int32";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64: return "int64";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_STRING: return "string";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL: return "bool";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16: return "float16";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE: return "float64";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32: return "uint32";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT64: return "uint64";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX64: return "complex64";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_COMPLEX128: return "complex128";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_BFLOAT16: return "bfloat16";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN: return "float8e4m3fn";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FNUZ: return "float8e4m3fnuz";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2: return "float8e5m2";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E5M2FNUZ: return "float8e5m2fnuz";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4: return "uint4";
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4: return "int4";
+    default: return "undefined";
+    }
+}
+
+Json describe_value(const Ort::Session& session, bool input, std::size_t index) {
+    auto name = input ? session.GetInputNameAllocated(index, Ort::AllocatorWithDefaultOptions{})
+                      : session.GetOutputNameAllocated(index, Ort::AllocatorWithDefaultOptions{});
+    auto type_info = input ? session.GetInputTypeInfo(index) : session.GetOutputTypeInfo(index);
+    Json value{{"name", name.get()}, {"kind", "unknown"}};
+    if (type_info.GetONNXType() == ONNX_TYPE_TENSOR) {
+        const auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
+        Json shape = Json::array();
+        for (const auto dimension : tensor_info.GetShape()) {
+            shape.push_back(dimension < 0 ? Json(nullptr) : Json(dimension));
+        }
+        value["kind"] = "tensor";
+        value["element_type"] = element_type_name(tensor_info.GetElementType());
+        value["shape"] = std::move(shape);
+    }
+    return value;
+}
+
+Json inspect_model(const Json& request) {
+    const auto model_path_text = required_string(request.at("inputs"), "model_path");
+    std::u8string model_path_utf8;
+    model_path_utf8.reserve(model_path_text.size());
+    for (const auto byte : model_path_text) {
+        model_path_utf8.push_back(static_cast<char8_t>(static_cast<unsigned char>(byte)));
+    }
+    const std::filesystem::path model_path(model_path_utf8);
+    std::error_code filesystem_error;
+    if (!std::filesystem::is_regular_file(model_path, filesystem_error) || filesystem_error) {
+        throw RequestError("model_path must identify an existing regular file");
+    }
+
+    Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "QuantForge");
+    Ort::SessionOptions options;
+    options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+    options.SetIntraOpNumThreads(1);
+    options.SetInterOpNumThreads(1);
+    Ort::Session session(environment, model_path.c_str(), options);
+
+    Json inputs = Json::array();
+    Json outputs = Json::array();
+    for (std::size_t index = 0; index < session.GetInputCount(); ++index) {
+        inputs.push_back(describe_value(session, true, index));
+    }
+    for (std::size_t index = 0; index < session.GetOutputCount(); ++index) {
+        outputs.push_back(describe_value(session, false, index));
+    }
+    if (inputs.empty() || outputs.empty()) {
+        throw RequestError("model must declare at least one input and one output");
+    }
+    return Json{{"runtime_version", Ort::GetVersionString()},
+                {"execution_provider", "CPUExecutionProvider"},
+                {"inputs", std::move(inputs)},
+                {"outputs", std::move(outputs)}};
+}
+
+std::vector<std::int64_t> read_shape(const Json& shape_json) {
+    if (!shape_json.is_array()) {
+        throw RequestError("tensor shape must be an array of positive dimensions");
+    }
+    std::vector<std::int64_t> shape;
+    shape.reserve(shape_json.size());
+    for (const auto& dimension : shape_json) {
+        if (!dimension.is_number_unsigned() || dimension.get<std::uint64_t>() == 0 ||
+            dimension.get<std::uint64_t>() > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            throw RequestError("tensor dimensions must be positive signed 64-bit integers");
+        }
+        shape.push_back(dimension.get<std::int64_t>());
+    }
+    return shape;
+}
+
+struct InputTensor {
+    std::string name;
+    std::vector<std::int64_t> shape;
+    std::vector<float> data;
+};
+
+std::vector<InputTensor> read_input_tensors(const Ort::Session& session, const Json& inputs) {
+    if (!inputs.contains("tensors") || !inputs.at("tensors").is_object()) {
+        throw RequestError("inputs.tensors must map every model input name to a float32 tensor");
+    }
+    const auto& tensors_json = inputs.at("tensors");
+    const auto input_count = session.GetInputCount();
+    if (tensors_json.size() != input_count) {
+        throw RequestError("inputs.tensors must provide exactly one tensor for every model input");
+    }
+
+    std::vector<InputTensor> tensors;
+    tensors.reserve(input_count);
+    Ort::AllocatorWithDefaultOptions allocator;
+    for (std::size_t index = 0; index < input_count; ++index) {
+        auto input_name = session.GetInputNameAllocated(index, allocator);
+        const std::string name(input_name.get());
+        const auto found = tensors_json.find(name);
+        if (found == tensors_json.end() || !found->is_object() || found->size() != 2 ||
+            !found->contains("shape") || !found->contains("data")) {
+            throw RequestError("input tensor '" + name + "' must contain only shape and data fields");
+        }
+
+        const auto type_info = session.GetInputTypeInfo(index).GetTensorTypeAndShapeInfo();
+        if (type_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+            throw RequestError("input tensor '" + name + "' is not float32; this operation accepts float32 inputs");
+        }
+
+        InputTensor tensor;
+        tensor.name = name;
+        tensor.shape = read_shape(found->at("shape"));
+        const auto model_shape = type_info.GetShape();
+        if (tensor.shape.size() != model_shape.size()) {
+            throw RequestError("input tensor '" + name + "' rank does not match the model");
+        }
+        for (std::size_t dimension = 0; dimension < tensor.shape.size(); ++dimension) {
+            if (model_shape[dimension] >= 0 && model_shape[dimension] != tensor.shape[dimension]) {
+                throw RequestError("input tensor '" + name + "' shape does not match the model");
+            }
+        }
+
+        std::size_t element_count = 1;
+        for (const auto dimension : tensor.shape) {
+            const auto size = static_cast<std::size_t>(dimension);
+            if (size > kMaximumTensorElements || element_count > kMaximumTensorElements / size) {
+                throw RequestError("input tensor exceeds the 1 Mi-element worker limit");
+            }
+            element_count *= size;
+        }
+        const auto& data = found->at("data");
+        if (!data.is_array() || data.size() != element_count) {
+            throw RequestError("input tensor data length does not match its shape");
+        }
+        tensor.data.reserve(element_count);
+        for (const auto& item : data) {
+            if (!item.is_number()) {
+                throw RequestError("input tensor values must be finite numbers");
+            }
+            const auto number = item.get<double>();
+            if (!std::isfinite(number) || std::abs(number) > std::numeric_limits<float>::max()) {
+                throw RequestError("input tensor values must be finite float32 numbers");
+            }
+            tensor.data.push_back(static_cast<float>(number));
+        }
+        tensors.push_back(std::move(tensor));
+    }
+    return tensors;
+}
+
+void validate_float_outputs(std::vector<Ort::Value>& outputs) {
+    for (auto& output : outputs) {
+        if (!output.IsTensor()) {
+            throw RequestError("model produced a non-tensor output; this worker currently supports tensors");
+        }
+        const auto info = output.GetTensorTypeAndShapeInfo();
+        if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+            throw RequestError("model output is not float32; this worker currently supports float32 outputs");
+        }
+        const auto count = info.GetElementCount();
+        if (count > kMaximumTensorElements) {
+            throw RequestError("model output exceeds the 1 Mi-element worker limit");
+        }
+        const auto* values = output.GetTensorData<float>();
+        for (std::size_t index = 0; index < count; ++index) {
+            if (!std::isfinite(values[index])) {
+                throw RequestError("model produced a NaN or infinite output value");
+            }
+        }
+    }
+}
+
+Json infer_model(const Json& request) {
+    const auto model_path_text = required_string(request.at("inputs"), "model_path");
+    std::u8string model_path_utf8;
+    model_path_utf8.reserve(model_path_text.size());
+    for (const auto byte : model_path_text) {
+        model_path_utf8.push_back(static_cast<char8_t>(static_cast<unsigned char>(byte)));
+    }
+    const std::filesystem::path model_path(model_path_utf8);
+    std::error_code filesystem_error;
+    if (!std::filesystem::is_regular_file(model_path, filesystem_error) || filesystem_error) {
+        throw RequestError("model_path must identify an existing regular file");
+    }
+
+    Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "QuantForge");
+    Ort::SessionOptions options;
+    options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+    options.SetIntraOpNumThreads(1);
+    options.SetInterOpNumThreads(1);
+    const auto load_start = std::chrono::steady_clock::now();
+    Ort::Session session(environment, model_path.c_str(), options);
+    const auto load_duration_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - load_start).count();
+
+    auto tensors = read_input_tensors(session, request.at("inputs"));
+    Ort::MemoryInfo memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    std::vector<const char*> input_names;
+    std::vector<Ort::Value> input_values;
+    input_names.reserve(tensors.size());
+    input_values.reserve(tensors.size());
+    for (auto& tensor : tensors) {
+        input_names.push_back(tensor.name.c_str());
+        input_values.push_back(Ort::Value::CreateTensor<float>(
+            memory_info, tensor.data.data(), tensor.data.size(), tensor.shape.data(), tensor.shape.size()));
+    }
+
+    Ort::AllocatorWithDefaultOptions allocator;
+    std::vector<Ort::AllocatedStringPtr> output_name_owners;
+    std::vector<const char*> output_names;
+    output_name_owners.reserve(session.GetOutputCount());
+    output_names.reserve(session.GetOutputCount());
+    for (std::size_t index = 0; index < session.GetOutputCount(); ++index) {
+        output_name_owners.push_back(session.GetOutputNameAllocated(index, allocator));
+        output_names.push_back(output_name_owners.back().get());
+    }
+
+    Ort::RunOptions run_options;
+    const auto inference_start = std::chrono::steady_clock::now();
+    auto output_values = session.Run(run_options,
+                                     input_names.data(), input_values.data(), input_values.size(),
+                                     output_names.data(), output_names.size());
+    const auto inference_duration_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - inference_start).count();
+    validate_float_outputs(output_values);
+
+    Json outputs = Json::array();
+    for (std::size_t index = 0; index < output_values.size(); ++index) {
+        auto& value = output_values[index];
+        const auto tensor_info = value.GetTensorTypeAndShapeInfo();
+        const auto count = tensor_info.GetElementCount();
+        if (count > kMaximumReturnedTensorElements) {
+            throw RequestError("inference output exceeds the 50 Ki-element response limit");
+        }
+        Json shape = Json::array();
+        for (const auto dimension : tensor_info.GetShape()) {
+            shape.push_back(dimension < 0 ? Json(nullptr) : Json(dimension));
+        }
+        Json data = Json::array();
+        const auto* values = value.GetTensorData<float>();
+        for (std::size_t element = 0; element < count; ++element) {
+            data.push_back(values[element]);
+        }
+        outputs.push_back(Json{{"name", output_names[index]},
+                               {"element_type", "float32"},
+                               {"shape", std::move(shape)},
+                               {"data", std::move(data)}});
+    }
+    return Json{{"runtime_version", Ort::GetVersionString()},
+                {"execution_provider", "CPUExecutionProvider"},
+                {"load_duration_ms", load_duration_ms},
+                {"inference_duration_ms", inference_duration_ms},
+                {"outputs", std::move(outputs)}};
+}
+
+std::uint64_t bounded_setting(const Json& settings,
+                              std::string_view name,
+                              std::uint64_t fallback,
+                              std::uint64_t minimum,
+                              std::uint64_t maximum) {
+    if (!settings.contains(name)) {
+        return fallback;
+    }
+    const auto& value = settings.at(name);
+    if (!value.is_number_unsigned()) {
+        throw RequestError("settings." + std::string(name) + " must be an unsigned integer");
+    }
+    const auto parsed = value.get<std::uint64_t>();
+    if (parsed < minimum || parsed > maximum) {
+        throw RequestError("settings." + std::string(name) + " is outside the supported range");
+    }
+    return parsed;
+}
+
+double percentile(const std::vector<double>& sorted, double quantile) {
+    const auto position = quantile * static_cast<double>(sorted.size() - 1);
+    const auto lower_index = static_cast<std::size_t>(position);
+    const auto upper_index = std::min(lower_index + 1, sorted.size() - 1);
+    const auto weight = position - static_cast<double>(lower_index);
+    return sorted[lower_index] + weight * (sorted[upper_index] - sorted[lower_index]);
+}
+
+Json benchmark_model(const Json& request) {
+    const auto model_path_text = required_string(request.at("inputs"), "model_path");
+    std::u8string model_path_utf8;
+    model_path_utf8.reserve(model_path_text.size());
+    for (const auto byte : model_path_text) {
+        model_path_utf8.push_back(static_cast<char8_t>(static_cast<unsigned char>(byte)));
+    }
+    const std::filesystem::path model_path(model_path_utf8);
+    std::error_code filesystem_error;
+    if (!std::filesystem::is_regular_file(model_path, filesystem_error) || filesystem_error) {
+        throw RequestError("model_path must identify an existing regular file");
+    }
+
+    const auto& settings = request.at("settings");
+    for (auto item = settings.begin(); item != settings.end(); ++item) {
+        if (item.key() != "warmup_runs" && item.key() != "rounds" &&
+            item.key() != "runs_per_round" && item.key() != "intra_op_threads") {
+            throw RequestError("unsupported benchmark setting '" + item.key() + "'");
+        }
+    }
+    const auto warmup_runs = bounded_setting(settings, "warmup_runs", 50, 1, 10'000);
+    const auto rounds = bounded_setting(settings, "rounds", 5, 1, 50);
+    const auto runs_per_round = bounded_setting(settings, "runs_per_round", 100, 1, 10'000);
+    const auto intra_op_threads = bounded_setting(settings, "intra_op_threads", 1, 1, 256);
+    if (rounds > kMaximumBenchmarkSamples / runs_per_round) {
+        throw RequestError("benchmark sample count exceeds the 10,000-sample worker limit");
+    }
+
+    Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "QuantForge");
+    Ort::SessionOptions options;
+    options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+    options.SetIntraOpNumThreads(static_cast<int>(intra_op_threads));
+    options.SetInterOpNumThreads(1);
+    const auto load_start = std::chrono::steady_clock::now();
+    Ort::Session session(environment, model_path.c_str(), options);
+    const auto load_duration_ms = std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now() - load_start).count();
+
+    auto tensors = read_input_tensors(session, request.at("inputs"));
+    Ort::MemoryInfo memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    std::vector<const char*> input_names;
+    std::vector<Ort::Value> input_values;
+    input_names.reserve(tensors.size());
+    input_values.reserve(tensors.size());
+    for (auto& tensor : tensors) {
+        input_names.push_back(tensor.name.c_str());
+        input_values.push_back(Ort::Value::CreateTensor<float>(
+            memory_info, tensor.data.data(), tensor.data.size(), tensor.shape.data(), tensor.shape.size()));
+    }
+
+    Ort::AllocatorWithDefaultOptions allocator;
+    std::vector<Ort::AllocatedStringPtr> output_name_owners;
+    std::vector<const char*> output_names;
+    if (session.GetOutputCount() == 0) {
+        throw RequestError("model must declare at least one output");
+    }
+    output_name_owners.reserve(session.GetOutputCount());
+    output_names.reserve(session.GetOutputCount());
+    for (std::size_t index = 0; index < session.GetOutputCount(); ++index) {
+        output_name_owners.push_back(session.GetOutputNameAllocated(index, allocator));
+        output_names.push_back(output_name_owners.back().get());
+    }
+
+    Ort::RunOptions run_options;
+    for (std::uint64_t index = 0; index < warmup_runs; ++index) {
+        auto outputs = session.Run(run_options,
+                                   input_names.data(), input_values.data(), input_values.size(),
+                                   output_names.data(), output_names.size());
+        if (outputs.size() != output_names.size()) {
+            throw RequestError("ONNX Runtime returned an unexpected warm-up output count");
+        }
+        validate_float_outputs(outputs);
+    }
+
+    std::vector<double> samples_ms;
+    samples_ms.reserve(static_cast<std::size_t>(rounds * runs_per_round));
+    Json round_samples = Json::array();
+    for (std::uint64_t round = 0; round < rounds; ++round) {
+        Json values = Json::array();
+        for (std::uint64_t run = 0; run < runs_per_round; ++run) {
+            const auto start = std::chrono::steady_clock::now();
+            auto outputs = session.Run(run_options,
+                                       input_names.data(), input_values.data(), input_values.size(),
+                                       output_names.data(), output_names.size());
+            const auto elapsed = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+            if (outputs.size() != output_names.size()) {
+                throw RequestError("ONNX Runtime returned an unexpected benchmark output count");
+            }
+            validate_float_outputs(outputs);
+            samples_ms.push_back(elapsed);
+            values.push_back(elapsed);
+        }
+        round_samples.push_back(std::move(values));
+    }
+
+    auto sorted = samples_ms;
+    std::sort(sorted.begin(), sorted.end());
+    const auto total_ms = std::accumulate(samples_ms.begin(), samples_ms.end(), 0.0);
+    const auto first_shape = tensors.empty() ? std::vector<std::int64_t>{} : tensors.front().shape;
+    const auto batch_size = first_shape.empty() ? 1 : first_shape.front();
+    char* processor_text = nullptr;
+    std::size_t processor_text_size = 0;
+    (void)_dupenv_s(&processor_text, &processor_text_size, "PROCESSOR_IDENTIFIER");
+    const std::unique_ptr<char, decltype(&std::free)> processor(processor_text, &std::free);
+    return Json{{"runtime_version", Ort::GetVersionString()},
+                {"execution_provider", "CPUExecutionProvider"},
+                {"os", "Windows"},
+                {"cpu", processor == nullptr ? "unknown" : processor.get()},
+                {"logical_processors", std::thread::hardware_concurrency()},
+                {"intra_op_threads", intra_op_threads},
+                {"batch_size", batch_size},
+                {"warmup_runs", warmup_runs},
+                {"rounds", rounds},
+                {"runs_per_round", runs_per_round},
+                {"sample_count", samples_ms.size()},
+                {"load_duration_ms", load_duration_ms},
+                {"p50_latency_ms", percentile(sorted, 0.50)},
+                {"p95_latency_ms", percentile(sorted, 0.95)},
+                {"p99_latency_ms", percentile(sorted, 0.99)},
+                {"throughput_items_per_second", total_ms > 0.0
+                    ? (1000.0 * static_cast<double>(samples_ms.size()) * static_cast<double>(batch_size) / total_ms)
+                    : 0.0},
+                {"round_latencies_ms", std::move(round_samples)}};
+}
+
+void validate_request(const Json& request) {
+    require_exact_keys(request,
+                       {"protocol_version", "request_id", "operation", "inputs", "settings", "limits", "output_dir"},
+                       "request");
+    if (!request.at("protocol_version").is_number_unsigned() || request.at("protocol_version").get<std::uint64_t>() != kProtocolVersion) {
+        throw RequestError("protocol_version must be 1");
+    }
+    (void)required_string(request, "request_id");
+    (void)required_string(request, "operation");
+    (void)required_string(request, "output_dir");
+    if (!request.at("inputs").is_object() || !request.at("settings").is_object()) {
+        throw RequestError("inputs and settings must be JSON objects");
+    }
+    require_exact_keys(request.at("limits"), {"timeout_seconds"}, "limits");
+    const auto timeout = request.at("limits").at("timeout_seconds");
+    if (!timeout.is_number_unsigned() || timeout.get<std::uint64_t>() == 0) {
+        throw RequestError("limits.timeout_seconds must be a positive integer");
+    }
+}
+
+Json error_response(std::string request_id, std::string code, std::string message) {
+    return Json{{"protocol_version", kProtocolVersion},
+                {"request_id", std::move(request_id)},
+                {"status", "error"},
+                {"error", {{"code", std::move(code)}, {"message", std::move(message)}}}};
+}
+
+} // namespace
+
+int main() {
+    std::string line;
+    line.reserve(1024);
+    char character = '\0';
+    while (std::cin.get(character) && character != '\n') {
+        if (line.size() == kMaximumRequestBytes) {
+            std::cerr << "worker request exceeds 4 MiB limit\n";
+            return 2;
+        }
+        if (character != '\r') {
+            line.push_back(character);
+        }
+    }
+    if (line.empty() || (!std::cin && !std::cin.eof())) {
+        std::cerr << "worker expected one newline-delimited JSON request\n";
+        return 2;
+    }
+
+    Json request;
+    std::string request_id;
+    try {
+        request = parse_request(line);
+        if (request.is_object() && request.contains("request_id") && request.at("request_id").is_string()) {
+            request_id = request.at("request_id").get<std::string>();
+        }
+        validate_request(request);
+    } catch (const std::exception& error) {
+        if (request_id.empty()) {
+            std::cerr << "invalid worker request: " << error.what() << '\n';
+            return 2;
+        }
+        std::cout << error_response(request_id, "INVALID_INPUT", error.what()).dump() << '\n';
+        return 0;
+    }
+
+    const auto start = std::chrono::steady_clock::now();
+    Json response;
+    try {
+        Json result;
+        if (request.at("operation") == "inspect") {
+            result = inspect_model(request);
+        } else if (request.at("operation") == "infer") {
+            result = infer_model(request);
+        } else if (request.at("operation") == "benchmark") {
+            result = benchmark_model(request);
+        } else {
+            throw RequestError("unsupported operation; this worker supports 'inspect', 'infer', and 'benchmark'");
+        }
+        const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        response = Json{{"protocol_version", kProtocolVersion},
+                        {"request_id", request_id},
+                        {"status", "ok"},
+                        {"result", std::move(result)},
+                        {"duration_ms", elapsed}};
+    } catch (const RequestError& error) {
+        response = error_response(request_id, "INVALID_INPUT", error.what());
+    } catch (const Ort::Exception& error) {
+        response = error_response(request_id, "UNSUPPORTED_MODEL", error.what());
+    } catch (const std::exception& error) {
+        response = error_response(request_id, "INTERNAL_ERROR", error.what());
+    }
+    std::cout << response.dump() << '\n';
+    return std::cout ? 0 : 3;
+}

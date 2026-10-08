@@ -1,0 +1,1 @@
+{"protocol_version":1,"request_id":"ctest-inspect-model","operation":"inspect","inputs":{"model_path":""},"settings":{},"limits":{"timeout_seconds":30},"output_dir":"runs/test"}

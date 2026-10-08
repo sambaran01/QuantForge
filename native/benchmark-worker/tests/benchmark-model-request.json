@@ -1,0 +1,1 @@
+{"protocol_version":1,"request_id":"ctest-benchmark-model","operation":"benchmark","inputs":{"model_path":"","tensors":{"x":{"shape":[1],"data":[3.5]}}},"settings":{"warmup_runs":2,"rounds":3,"runs_per_round":4,"intra_op_threads":1},"limits":{"timeout_seconds":30},"output_dir":"runs/test"}

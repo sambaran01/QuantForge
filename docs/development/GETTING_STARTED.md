@@ -1,14 +1,14 @@
 # Getting started (development plan)
 
-**Current status:** The Rust workspace, CLI version command, candidate foundations, and optimize-configuration validation are implemented. Commands below require a local Rust stable toolchain; ONNX workers and the desktop app are not implemented.
+**Current status:** The Rust workspace, CLI foundations, typed worker protocol, and Windows x64 ONNX Runtime C++ worker are implemented. Native operations inspect models, run bounded float32 inference and collect serial benchmark samples. Dataset evaluation, quantization, optimization execution and desktop packaging remain in progress.
 
 ## Prerequisites
 
-- Rust stable + Cargo, CMake, C++17/20 compiler, Node.js LTS and package manager.
-- Windows: MSVC toolchain and WebView2/Tauri build prerequisites.
+- Rust stable + Cargo, CMake 3.21+, MSVC 2022 x64, Node.js LTS and package manager.
+- Windows: WebView2/Tauri build prerequisites are only needed once the desktop app is added.
 - Linux: Tauri system WebKit/GTK development dependencies appropriate to distribution.
 - Python build environment for bundling quantization worker (not required for end users).
-- Locally available ONNX Runtime headers and native libraries, version pinned by the project.
+- Run `scripts/Provision-WindowsNative.ps1` to retrieve and checksum the pinned ONNX Runtime 1.30.0 CPU SDK. The worker vendors nlohmann/json 3.12.0 under its MIT license.
 
 ## Planned commands
 
@@ -16,8 +16,10 @@
 cargo fmt --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cmake -S native/benchmark-worker -B build/benchmark-worker
-cmake --build build/benchmark-worker --config Release
+pwsh -File scripts/Provision-WindowsNative.ps1
+cmake -S native/benchmark-worker -B build/native/benchmark-worker -G "Visual Studio 17 2022" -A x64
+cmake --build build/native/benchmark-worker --config Release
+ctest --test-dir build/native/benchmark-worker -C Release --output-on-failure
 # UI after scaffolding:
 # cd apps/desktop && npm ci && npm run typecheck && npm run build
 ```
@@ -28,4 +30,4 @@ The root Cargo workspace must build without downloading models or datasets. Inte
 
 ## First contribution
 
-The workspace pins Serde, serde_json, and a test-only JSON Schema validator in `Cargo.lock`. After an approved first dependency fetch, Rust checks run offline with `--offline`. Run `cargo run -p quantforge-cli -- --version` to smoke-test the CLI. `quantforge optimize` validates arguments but reports that execution is not implemented. Linux support is deferred for the current Windows x64 release target.
+The workspace pins its Rust dependencies in `Cargo.lock`. After dependencies are available, Rust checks run offline with `--offline`. Run `cargo run -p quantforge-cli -- --version` to smoke-test the CLI. `quantforge optimize` validates arguments but reports that optimization execution is not implemented. Linux support is deferred for the current Windows x64 release target.

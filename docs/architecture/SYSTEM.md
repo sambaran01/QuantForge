@@ -23,7 +23,7 @@ flowchart TD
 
 Launch workers as subprocesses; send versioned JSON requests through stdin or a local IPC channel; receive structured result and logs separately. Do not pass arbitrary shell commands. Benchmark one process at a time; candidate creation may run in parallel under memory/CPU limits.
 
-The core `worker` module provides bounded stdin/stdout/stderr handling, exit-code capture, cancellation and timeout termination. The separate `protocol` module provides typed Serde JSON request/response messages and v1 schema conformance tests.
+The core `worker` module provides bounded stdin/stdout/stderr handling, exit-code capture, cancellation and timeout termination. `run_protocol_worker` adds typed response decoding and request-ID correlation. The Windows C++ worker currently supports model inspection, one bounded float32 inference, and serial latency sampling using the pinned ONNX Runtime CPU package. Dataset evaluation and optimization orchestration are still separate pending components.
 
 ## Cross-platform distribution
 

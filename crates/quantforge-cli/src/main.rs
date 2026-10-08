@@ -1,5 +1,7 @@
 use std::env;
+use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Duration;
 
 fn main() -> ExitCode {
     let mut arguments = env::args().skip(1);
@@ -9,10 +11,31 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--help" | "-h") | None => {
-            println!(
-                "QuantForge offline ONNX optimization workbench\n\nUsage:\n  quantforge --version\n  quantforge optimize --model PATH --calibration PATH --validation PATH --preprocess PATH --metric top1-accuracy --output DIR [OPTIONS]\n\nOptimize options:\n  --max-size SIZE            Default 256MiB; units B, KiB, MiB\n  --max-accuracy-loss VALUE  Absolute percentage points, for example 1pp\n  --objective p50-latency    Default objective\n  --max-candidates COUNT    Default 40\n  --time-budget DURATION     Default 30m; units s, m, h\n  --seed INTEGER             Default 42"
-            );
+            println!("QuantForge offline ONNX optimization workbench
+
+Usage:
+  quantforge --version
+  quantforge inspect --model PATH [--worker PATH] [--json]
+  quantforge optimize --model PATH --calibration PATH --validation PATH --preprocess PATH --metric top1-accuracy --output DIR [OPTIONS]
+
+Optimize options:
+  --max-size SIZE            Default 256MiB; units B, KiB, MiB
+  --max-accuracy-loss VALUE  Absolute percentage points, for example 1pp
+  --objective p50-latency    Default objective
+  --max-candidates COUNT     Default 40
+  --time-budget DURATION     Default 30m; units s, m, h
+  --seed INTEGER             Default 42");
             ExitCode::SUCCESS
+        }
+        Some("inspect") => {
+            let options: Vec<String> = arguments.collect();
+            match inspect_command(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    ExitCode::from(code)
+                }
+            }
         }
         Some("optimize") => {
             let options: Vec<String> = arguments.collect();
@@ -32,4 +55,147 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+fn inspect_command(options: &[String]) -> Result<(), (u8, String)> {
+    let mut model_path = None;
+    let mut worker_path = None;
+    let mut json_output = false;
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--json" => {
+                if json_output {
+                    return Err((2, "--json was provided more than once".to_owned()));
+                }
+                json_output = true;
+                index += 1;
+            }
+            option @ ("--model" | "--worker") => {
+                let value = options
+                    .get(index + 1)
+                    .ok_or_else(|| (2, format!("{option} requires a path")))?;
+                if value.is_empty() || value.starts_with("--") {
+                    return Err((2, format!("{option} requires a path")));
+                }
+                let destination = if option == "--model" {
+                    &mut model_path
+                } else {
+                    &mut worker_path
+                };
+                if destination.replace(PathBuf::from(value)).is_some() {
+                    return Err((2, format!("{option} was provided more than once")));
+                }
+                index += 2;
+            }
+            other => return Err((2, format!("unknown inspect option '{other}'"))),
+        }
+    }
+
+    let model_path = model_path.ok_or_else(|| (2, "inspect requires --model PATH".to_owned()))?;
+    let model_path = std::fs::canonicalize(&model_path)
+        .map_err(|error| (2, format!("cannot access model path: {error}")))?;
+    let model_path_text = model_path
+        .to_str()
+        .ok_or_else(|| (2, "model path must be valid Unicode".to_owned()))?;
+    let worker_path = worker_path
+        .or_else(|| env::var_os("QUANTFORGE_BENCHMARK_WORKER").map(PathBuf::from))
+        .or_else(|| {
+            env::current_exe()
+                .ok()
+                .and_then(|executable| executable.parent().map(PathBuf::from))
+                .map(|directory| directory.join("quantforge-benchmark-worker.exe"))
+        })
+        .ok_or_else(|| {
+            (
+                3,
+                "could not locate quantforge-benchmark-worker.exe".to_owned(),
+            )
+        })?;
+    let working_directory = env::current_dir()
+        .map_err(|error| (3, format!("could not determine current directory: {error}")))?;
+    let process_id = std::process::id();
+    let request = quantforge_core::protocol::WorkerRequest::new(
+        format!("inspect-{process_id}"),
+        "inspect",
+        quantforge_core::protocol::JsonObject::from([(
+            "model_path".to_owned(),
+            serde_json::Value::String(model_path_text.to_owned()),
+        )]),
+        quantforge_core::protocol::JsonObject::new(),
+        300,
+        "runs/inspect",
+    )
+    .map_err(|error| (2, format!("invalid inspect request: {error}")))?;
+    let specification = quantforge_core::worker::WorkerSpec::new(worker_path, working_directory)
+        .timeout(Duration::from_secs(300));
+    let output = quantforge_core::worker::run_protocol_worker(
+        &specification,
+        &request,
+        &quantforge_core::worker::CancellationToken::default(),
+    )
+    .map_err(|error| (3, format!("native model inspection failed: {error}")))?;
+
+    match &output.response {
+        quantforge_core::protocol::WorkerResponse::Ok { .. } if json_output => {
+            println!(
+                "{}",
+                serde_json::to_string(&output.response).map_err(|error| (
+                    3,
+                    format!("could not serialize inspection result: {error}")
+                ))?
+            );
+        }
+        quantforge_core::protocol::WorkerResponse::Ok { result, .. } => {
+            let result = serde_json::to_value(result)
+                .map_err(|error| (3, format!("could not read inspection result: {error}")))?;
+            println!("ONNX model inspection succeeded");
+            println!(
+                "Runtime: {}",
+                result["runtime_version"].as_str().unwrap_or("unknown")
+            );
+            println!("Execution provider: CPUExecutionProvider");
+            for (label, key) in [("Inputs", "inputs"), ("Outputs", "outputs")] {
+                println!("{label}:");
+                if let Some(values) = result[key].as_array() {
+                    for value in values {
+                        let name = value["name"].as_str().unwrap_or("unknown");
+                        let element_type = value["element_type"].as_str().unwrap_or("non-tensor");
+                        let shape = value["shape"]
+                            .as_array()
+                            .map(|dimensions| {
+                                dimensions
+                                    .iter()
+                                    .map(|dimension| {
+                                        dimension
+                                            .as_i64()
+                                            .map_or_else(|| "?".to_owned(), |size| size.to_string())
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            })
+                            .unwrap_or_default();
+                        println!("  {name}: {element_type} [{shape}]");
+                    }
+                }
+            }
+        }
+        quantforge_core::protocol::WorkerResponse::Error { error, .. } if json_output => {
+            println!(
+                "{}",
+                serde_json::to_string(&output.response).map_err(|serialization| (
+                    3,
+                    format!("could not serialize worker error: {serialization}")
+                ))?
+            );
+            return Err((3, format!("model inspection rejected: {}", error.message)));
+        }
+        quantforge_core::protocol::WorkerResponse::Error { error, .. } => {
+            return Err((3, format!("model inspection rejected: {}", error.message)));
+        }
+        quantforge_core::protocol::WorkerResponse::Cancelled { .. } => {
+            return Err((3, "model inspection was cancelled".to_owned()));
+        }
+    }
+    Ok(())
 }

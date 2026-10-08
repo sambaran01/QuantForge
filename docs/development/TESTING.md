@@ -14,6 +14,9 @@ Constraint arithmetic (MiB vs MB, percentage points), candidate lifecycle transi
 - Accuracy gate: equality passes; below-threshold fails.
 - Oversize candidate rejection, no-feasible-candidate report, timeout/cancellation and worker crash recovery.
 - Offline operation and missing runtime dependency diagnostics.
+- Windows native worker: CMake/MSVC build with warnings as errors, protocol error mapping, ONNX model metadata, float32 inference output, tensor-shape rejection, and serial benchmark report fields. Run with ctest --test-dir build/native/benchmark-worker -C Release --output-on-failure after native dependency provisioning.
+
+The current native test model is a 124-byte generated ONNX Identity graph. It verifies runtime loading and data flow, not support for a production classification model or dataset.
 
 ## Benchmark regression
 

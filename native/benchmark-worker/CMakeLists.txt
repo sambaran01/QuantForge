@@ -1,0 +1,98 @@
+cmake_minimum_required(VERSION 3.21)
+project(quantforge_benchmark_worker VERSION 0.1.0 LANGUAGES CXX)
+
+if(NOT WIN32 OR NOT MSVC)
+    message(FATAL_ERROR "The current release target is Windows x64 with MSVC")
+endif()
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(QUANTFORGE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(ONNXRUNTIME_ROOT "${QUANTFORGE_ROOT}/build/deps/onnxruntime-1.30.0" CACHE PATH
+    "Root of the pinned ONNX Runtime CPU NuGet package")
+set(JSON_INCLUDE_DIR "${QUANTFORGE_ROOT}/native/third_party" CACHE PATH
+    "Directory containing nlohmann/json.hpp")
+
+set(ONNXRUNTIME_INCLUDE_DIR "${ONNXRUNTIME_ROOT}/build/native/include")
+set(ONNXRUNTIME_LIBRARY "${ONNXRUNTIME_ROOT}/runtimes/win-x64/native/onnxruntime.lib")
+set(ONNXRUNTIME_RUNTIME_DIR "${ONNXRUNTIME_ROOT}/runtimes/win-x64/native")
+
+foreach(required_file IN ITEMS
+    "${ONNXRUNTIME_INCLUDE_DIR}/onnxruntime_cxx_api.h"
+    "${ONNXRUNTIME_LIBRARY}"
+    "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime.dll"
+    "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime_providers_shared.dll"
+    "${JSON_INCLUDE_DIR}/nlohmann/json.hpp")
+    if(NOT EXISTS "${required_file}")
+        message(FATAL_ERROR "Required native dependency is missing: ${required_file}. Run scripts/Provision-WindowsNative.ps1.")
+    endif()
+endforeach()
+
+add_executable(quantforge-benchmark-worker src/main.cpp)
+target_include_directories(quantforge-benchmark-worker SYSTEM PRIVATE
+    "${ONNXRUNTIME_INCLUDE_DIR}"
+    "${JSON_INCLUDE_DIR}")
+target_link_libraries(quantforge-benchmark-worker PRIVATE "${ONNXRUNTIME_LIBRARY}")
+target_compile_options(quantforge-benchmark-worker PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
+
+add_custom_command(TARGET quantforge-benchmark-worker POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime.dll"
+        "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime_providers_shared.dll"
+        "$<TARGET_FILE_DIR:quantforge-benchmark-worker>")
+
+install(TARGETS quantforge-benchmark-worker RUNTIME DESTINATION .)
+install(FILES
+    "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime.dll"
+    "${ONNXRUNTIME_RUNTIME_DIR}/onnxruntime_providers_shared.dll"
+    DESTINATION .)
+install(FILES
+    "${ONNXRUNTIME_ROOT}/LICENSE"
+    "${ONNXRUNTIME_ROOT}/ThirdPartyNotices.txt"
+    DESTINATION licenses/onnxruntime)
+install(FILES
+    "${QUANTFORGE_ROOT}/native/third_party/nlohmann/LICENSE.MIT"
+    DESTINATION licenses/nlohmann)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_test(NAME worker_protocol_invalid_model
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/invalid-model-request.json"
+            "-DEXPECTED_CODE=INVALID_INPUT"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_protocol_unknown_operation
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/unknown-operation-request.json"
+            "-DEXPECTED_CODE=INVALID_INPUT"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_rejects_wrong_tensor_shape
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/invalid-shape-request.json"
+            "-DMODEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/identity.onnx"
+            "-DEXPECTED_CODE=INVALID_INPUT"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_inspects_valid_onnx_model
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/inspect-model-request.json"
+            "-DMODEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/identity.onnx"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_runs_cpu_inference
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/infer-model-request.json"
+            "-DMODEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/identity.onnx"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_benchmarks_cpu_inference
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/benchmark-model-request.json"
+            "-DMODEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/identity.onnx"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+endif()

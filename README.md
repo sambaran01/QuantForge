@@ -4,7 +4,7 @@
 
 QuantForge helps ML students and engineers optimize supported ONNX models for a specific CPU, while tracking model size, predictive accuracy, and inference latency. It is a native desktop application with a scriptable CLI, not a cloud service.
 
-> **Status:** Foundation implementation. The Rust CLI, constraint checks, candidate lifecycle, deterministic queue, optimize-configuration validation, and typed worker protocol exist. Optimization execution, ONNX workers, real benchmarks, and production builds are not implemented yet. Results in design documents are illustrative, not claims of measured performance.
+> **Status:** Early Windows x64 implementation. Rust candidate foundations and a standalone C++ ONNX Runtime 1.30.0 worker now support protocol-v1 model inspection, bounded float32 inference, and serial CPU latency sampling. The CLI does not invoke these native operations yet. A held-out dataset evaluator, end-to-end classification baseline, quantization, Autopilot execution, desktop app, and distributable packages remain unimplemented. Test fixtures verify function behavior; no performance claims are made.
 
 ## Core promise
 
@@ -16,7 +16,7 @@ Given an ONNX model, a compatible labeled evaluation dataset, preprocessing conf
 
 - **UI:** Tauri 2, React, TypeScript, Vite
 - **Controller / CLI:** Rust workspace; Tokio for async process orchestration, SQLite for metadata
-- **Native benchmark worker:** C++17/20 + ONNX Runtime C++ API
+- **Native benchmark worker:** C++20 + ONNX Runtime C++ API, currently Windows x64/MSVC
 - **Optimization worker:** bundled Python runtime + ONNX Runtime quantization tools (isolated subprocess)
 - **Distribution:** Windows x64 executable is the current target; Linux AppImage / `.deb` is deferred
 
