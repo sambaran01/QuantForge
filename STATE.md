@@ -1,8 +1,8 @@
 # STATE.md — QuantForge current project state
 
 **Last reviewed:** 2026-10-09
-**Phase:** 0 — foundation implementation
-**Overall status:** Windows foundation work is locally verified through candidate queue and lifecycle; later milestones remain unimplemented.
+**Phase:** 1 — native inference
+**Overall status:** M0 Windows foundation acceptance is locally verified. M1 native inference is next; ONNX Runtime and CMake are not yet installed.
 **Latest verified implementation commit:** `967b2bb` — `feat(core): validate paths within authorized roots`.
 
 ## Verified implementation and checks
@@ -15,13 +15,15 @@
 - [x] Default 256 MiB and 1 percentage-point constraints implemented with boundary unit tests.
 - [x] Worker protocol v1 JSON Schema added and referenced from protocol documentation.
 - [x] Windows/Linux CI workflow added for format, Clippy, tests, and release builds.
-- [x] Windows local checks passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `cargo test --workspace --locked` (28 tests), and `cargo build --workspace --release --locked`.
+- [x] Windows local checks passed: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked --offline -- -D warnings`, `cargo test --workspace --locked --offline` (32 tests), `cargo build --workspace --release --locked --offline`, and the CLI `--version` smoke test.
 - [x] Worker protocol schema JSON and workspace TOML parsed successfully; `git diff --check` passed.
 - [x] Core existing-path resolver rejects traversal and absolute paths and checks canonical containment; focused tests added.
 - [x] Candidate lifecycle state machine enforces ordered evaluation, stage-specific rejection/inconclusive outcomes, and terminal states.
 - [x] Deterministic candidate-family queue deduplicates full caller-supplied candidate fingerprint components across queued and already-popped items.
 - [x] CLI optimize arguments parse explicit size units, absolute percentage-point accuracy loss, required data paths and bounded run settings; execution remains unavailable.
 - [x] Core worker runner provides argument-array launch, bounded request/output, stderr/exit capture, timeout, cancellation, and Windows process-tree termination request.
+- [x] Typed worker protocol v1 request/response serialization, validation, request-ID correlation, and JSON Schema conformance tests.
+- [x] M0 Windows acceptance verified: CLI launches, format/Clippy/tests/release build pass offline after dependency fetch; Linux support is deferred.
 
 ## Not yet implemented
 
@@ -34,16 +36,15 @@
 
 ## Windows foundation verification status
 
-Windows local verification passed with Cargo 1.99.0 found at `C:\Users\Lenovo\.cargo\bin\cargo.exe`. Elevated access was needed because Rust tools could not canonicalize the workspace path in the default sandbox. The hand-authored lockfile was accepted by all locked Cargo checks. Linux support is deferred for this release target; WSL is unavailable (`E_ACCESSDENIED`) and no Linux CI was triggered.
+Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`). All 32 workspace tests, Clippy, formatting, release build, protocol schema tests and CLI smoke passed with Cargo offline after the approved dependency fetch. Elevated access was needed because Rust tools could not canonicalize the workspace path in the default sandbox. Linux support is deferred for this release target; an earlier WSL status check returned `E_ACCESSDENIED`.
 
 ## Immediate next task
 
-**Next:** Check an approved Cargo registry workflow for typed JSON protocol dependencies. If unavailable, continue with independent experiment metadata/state structures; then resume protocol conformance when dependency access is possible. Do not begin quantization before baseline correctness is demonstrated.
+**Next:** Install CMake and a pinned ONNX Runtime CPU C++ SDK through the approved Windows dependency workflow. Then implement and test the C++ model-inspection/load operation. Do not begin quantization before baseline correctness is demonstrated.
 
 ## Blockers / decisions pending
 
 - Linux support is deferred by the current Windows-only release target. WSL invocation returned `E_ACCESSDENIED`; Linux verification is outside the current milestone.
-- Worker protocol conformance tests need a JSON implementation/schema validator dependency, but no crates are cached locally and network access is restricted. Do not claim schema conformance until that dependency can be resolved and tests run.
 - CMake is not installed or available on PATH; MSVC 14.44 is installed. ONNX Runtime headers/libraries are not present in the repository. Native C++ worker compilation is pending these dependencies.
 - Select license and dependency distribution strategy.
 - Pin exact ONNX Runtime version and verify redistributable runtime packaging.
@@ -60,7 +61,9 @@ Windows local verification passed with Cargo 1.99.0 found at `C:\Users\Lenovo\.c
 | 2026-10-09 | Candidate lifecycle enforced | Windows format, Clippy, 13 workspace tests and locked release build passed; full accuracy required before benchmarking or feasibility |
 | 2026-10-09 | Deterministic candidate queue and duplicate suppression added | Windows format, Clippy, 16 workspace tests and locked release build passed; duplicate key retains all caller-supplied digest components |
 | 2026-10-09 | CLI optimize configuration parser integrated | Windows format, Clippy, 22 workspace tests, release build and `git diff --check` passed; valid options are explicitly not executed yet |
-| 2026-10-09 | Worker subprocess lifecycle implemented | Windows format, Clippy, 28 workspace tests and release build passed; process-tree fallback and protocol parsing remain limited as documented |
+| 2026-10-09 | Worker subprocess lifecycle implemented | Windows format, Clippy, 28 workspace tests and release build passed; process-tree fallback remains as documented |
+| 2026-10-09 | Typed worker protocol v1 integrated | Windows format/Clippy and 32 workspace tests passed offline; release build and CLI smoke passed offline; request/response JSON Schema conformance verified |
+| 2026-10-09 | M0 Windows acceptance completed | Windows x64 MSVC Rust toolchain confirmed; all M0 source and tests pass locally; Linux is deferred |
 
 ## Updating this file
 

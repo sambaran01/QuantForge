@@ -40,9 +40,9 @@
         "duration_ms": { "type": "number", "minimum": 0 }
       },
       "oneOf": [
-        { "properties": { "status": { "const": "ok" }, "result": { "type": "object" } }, "required": ["result"] },
-        { "properties": { "status": { "const": "error" }, "error": { "$ref": "#/$defs/error" } }, "required": ["error"] },
-        { "properties": { "status": { "const": "cancelled" } } }
+        { "properties": { "status": { "const": "ok" }, "result": { "type": "object" } }, "required": ["result"], "not": { "required": ["error"] } },
+        { "properties": { "status": { "const": "error" }, "error": { "$ref": "#/$defs/error" } }, "required": ["error"], "not": { "required": ["result"] } },
+        { "properties": { "status": { "const": "cancelled" } }, "not": { "anyOf": [{ "required": ["result"] }, { "required": ["error"] }] } }
       ]
     },
     "error": {

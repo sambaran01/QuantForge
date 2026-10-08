@@ -1,8 +1,8 @@
-# Worker protocol v1 (proposed)
+# Worker protocol v1
 
 Use newline-delimited JSON (NDJSON) over stdin/stdout for control and results; stderr is diagnostic only. Workers never print unstructured progress to stdout. Requests contain `protocol_version`, `request_id`, `operation`, `inputs`, `settings`, `limits` and `output_dir`. Responses contain `protocol_version`, `request_id`, `status`, `result` or structured `error`, plus duration. Treat paths as untrusted and constrain them to authorized run directories.
 
-The v1 JSON Schema is maintained at [`schemas/worker-protocol-v1.schema.json`](../../schemas/worker-protocol-v1.schema.json). Requests and responses use `protocol_version: 1`; unknown fields are rejected so protocol drift is visible. The schema describes wire shape only; worker implementations must still validate paths and operation-specific settings.
+The Rust protocol types in `quantforge-core::protocol` serialize and parse NDJSON request and response messages. They require `protocol_version: 1`, reject unknown fields, check required string values and timeout/duration ranges, and verify response request IDs against the originating request. The v1 JSON Schema is maintained at [`schemas/worker-protocol-v1.schema.json`](../../schemas/worker-protocol-v1.schema.json); tests validate serialized requests and each response status against it. Workers must still validate paths and operation-specific settings.
 
 ## Example request
 
@@ -22,4 +22,4 @@ Stable categories: `INVALID_INPUT`, `UNSUPPORTED_MODEL`, `UNSUPPORTED_OPERATOR`,
 
 ## Cancellation and durability
 
-Rust owns cancellation tokens and terminates worker processes on timeout/cancel. On Windows it requests process-tree termination through the absolute System32 `taskkill.exe` path, then falls back to terminating the direct child if that request fails. Requests and captured output are bounded. Writes go to temporary files followed by atomic rename where supported. Protocol mismatches fail clearly; never silently reinterpret fields. JSON schema conformance remains incomplete until typed serialization/validation dependencies are available.
+Rust owns cancellation tokens and terminates worker processes on timeout/cancel. On Windows it requests process-tree termination through the absolute System32 `taskkill.exe` path, then falls back to terminating the direct child if that request fails. Request and captured output sizes are bounded. Writes go to temporary files followed by atomic rename where supported. Protocol mismatches fail clearly; never silently reinterpret fields. Typed JSON serialization and schema conformance are implemented; worker-specific path and operation validation remain worker responsibilities.

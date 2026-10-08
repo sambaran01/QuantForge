@@ -28,4 +28,4 @@ The root Cargo workspace must build without downloading models or datasets. Inte
 
 ## First contribution
 
-The workspace currently has no third-party Rust dependencies. Run `cargo run -p quantforge-cli -- --version` to smoke-test the CLI. `quantforge optimize` validates arguments but reports that execution is not implemented. Linux support is deferred for the current Windows x64 release target.
+The workspace pins Serde, serde_json, and a test-only JSON Schema validator in `Cargo.lock`. After an approved first dependency fetch, Rust checks run offline with `--offline`. Run `cargo run -p quantforge-cli -- --version` to smoke-test the CLI. `quantforge optimize` validates arguments but reports that execution is not implemented. Linux support is deferred for the current Windows x64 release target.

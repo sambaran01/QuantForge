@@ -7,7 +7,8 @@ Constraint arithmetic (MiB vs MB, percentage points), candidate lifecycle transi
 ## Integration tests
 
 - Worker subprocess request I/O, stderr capture, exit status, bounded output, timeout and cancellation.
-- Native worker protocol schema conformance and error mapping (pending typed serialization/validation integration).
+- Typed request/response roundtrip, schema conformance, unknown-field rejection, protocol-version validation and request-ID correlation.
+- Native worker operation-specific error mapping after the C++ worker is integrated.
 - Known ONNX classification fixture baseline inference and top-1 evaluation.
 - Dynamic/static quantization candidate generation for supported model/operator types.
 - Accuracy gate: equality passes; below-threshold fails.

@@ -4,7 +4,7 @@
 
 QuantForge helps ML students and engineers optimize supported ONNX models for a specific CPU, while tracking model size, predictive accuracy, and inference latency. It is a native desktop application with a scriptable CLI, not a cloud service.
 
-> **Status:** Foundation implementation. The Rust CLI, constraint checks, candidate lifecycle, deterministic queue, and optimize-configuration validation exist. Optimization execution, ONNX workers, real benchmarks, and production builds are not implemented yet. Results in design documents are illustrative, not claims of measured performance.
+> **Status:** Foundation implementation. The Rust CLI, constraint checks, candidate lifecycle, deterministic queue, optimize-configuration validation, and typed worker protocol exist. Optimization execution, ONNX workers, real benchmarks, and production builds are not implemented yet. Results in design documents are illustrative, not claims of measured performance.
 
 ## Core promise
 
