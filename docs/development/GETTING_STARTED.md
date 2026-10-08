@@ -1,6 +1,6 @@
 # Getting started (development plan)
 
-**Current status:** The M0.1 Rust workspace and CLI version command are scaffolded. Commands below require a local Rust stable toolchain; the ONNX workers and desktop app are not implemented.
+**Current status:** The Rust workspace, CLI version command, candidate foundations, and optimize-configuration validation are implemented. Commands below require a local Rust stable toolchain; ONNX workers and the desktop app are not implemented.
 
 ## Prerequisites
 
@@ -28,4 +28,4 @@ The root Cargo workspace must build without downloading models or datasets. Inte
 
 ## First contribution
 
-M0.1 has no third-party Rust dependencies yet. The workspace lockfile records the three local crates. Run `cargo run -p quantforge-cli -- --version` to smoke-test the CLI after installing Rust. CI runs formatting, Clippy, tests, and release builds on Windows and Linux.
+The workspace currently has no third-party Rust dependencies. Run `cargo run -p quantforge-cli -- --version` to smoke-test the CLI. `quantforge optimize` validates arguments but reports that execution is not implemented. Linux support is deferred for the current Windows x64 release target.

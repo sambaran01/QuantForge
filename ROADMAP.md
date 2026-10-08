@@ -1,0 +1,41 @@
+# ROADMAP.md — QuantForge delivery plan
+
+Estimates are planning targets for one developer, not promises. **Do not mark milestones complete until tests and evidence exist.**
+
+| Milestone | Target | Deliverable | Acceptance criteria |
+|---|---|---|---|
+| M0 Foundation | Weeks 1–2 | Rust workspace, CLI, protocol, CI | CLI starts on Windows x64; unit tests, Clippy, and format checks pass. Linux support is deferred. |
+| M1 Baseline | Weeks 3–4 | ONNX import, dataset adapter, accuracy and native CPU benchmark | One pinned ONNX classification model evaluated end-to-end; baseline report reproducible |
+| M2 Quantization | Weeks 5–6 | Dynamic and static INT8 workers | At least two supported variants; unsupported cases fail safely; model correctness verified |
+| M3 Autopilot | Weeks 7–9 | Constrained search, selective quantization, ranking, cancellation | Search respects 256 MiB/1 pp defaults; infeasible runs return reasoned reports |
+| M4 Desktop | Weeks 10–12 | Tauri UI, graphs, experiment browser | Users can run and inspect local experiments without CLI; keyboard usable |
+| M5 Windows Release | Weeks 13–15 | Windows package, reports, docs | Clean-machine offline install/run on Windows x64; checksumed release; Windows CI and smoke tests |
+
+Linux builds and packages are deferred beyond the current release target. Existing portable source and CI configuration may remain, but Linux verification is not a Windows milestone gate.
+
+## Backlog by priority
+
+### P0 — necessary for credible MVP
+- [ ] Define and validate ONNX input/output contract, task metric and preprocessing pipeline.
+- [ ] Capture baseline, operator compatibility, CPU feature flags and runtime versions.
+- [ ] Run subprocess workers with cancellation, timeout, exit-code and stderr capture.
+- [ ] Candidate fingerprinting and duplicate suppression (queue deduplication by caller-supplied digest components is implemented; canonical digest generation remains pending).
+- [ ] Deterministic calibration sampling; separate full validation set.
+- [ ] Accuracy threshold, artifact-size check and serial latency benchmarking.
+- [ ] Finalist rebenchmark and failure/inconclusive report.
+- [ ] Reproducibility manifest and exported model integrity verification.
+
+### P1 — differentiators
+- [ ] Operator-level profiling and quantization sensitivity analysis.
+- [ ] Pareto frontier and candidate comparison charts.
+- [ ] Saved experiment resume and content-addressed cache.
+- [ ] CLI JSON output for automation.
+
+### P2 — future
+- [ ] Hardware-specific candidate performance predictor.
+- [ ] Additional task metrics and model families.
+- [ ] GPU execution providers and advanced quantization methods.
+
+## Release gates
+
+See `docs/development/TESTING.md`, `docs/engineering/BENCHMARKING.md`, `docs/release/PACKAGING.md` and `DEMO.md`. No public speedup claims until supported by repeatable real-device results.

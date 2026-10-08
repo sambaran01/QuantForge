@@ -1,0 +1,415 @@
+//! Parsing and validation for offline Autopilot command-line configuration.
+
+use std::collections::BTreeSet;
+use std::error::Error;
+use std::fmt::{self, Display, Formatter};
+use std::path::PathBuf;
+
+/// The supported v1 evaluation metric.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EvaluationMetric {
+    Top1Accuracy,
+}
+
+/// The supported v1 optimization objective.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum OptimizationObjective {
+    P50Latency,
+}
+
+/// Validated, offline optimization inputs and hard constraints.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OptimizationConfig {
+    pub model_path: PathBuf,
+    pub calibration_manifest_path: PathBuf,
+    pub validation_manifest_path: PathBuf,
+    pub preprocessing_path: PathBuf,
+    pub output_dir: PathBuf,
+    pub metric: EvaluationMetric,
+    pub objective: OptimizationObjective,
+    pub max_artifact_bytes: u64,
+    pub max_accuracy_loss_basis_points: u16,
+    pub max_candidates: u32,
+    pub time_budget_seconds: u64,
+    pub seed: u64,
+}
+
+impl OptimizationConfig {
+    /// Parses `--name value` options. Input paths are recorded but not opened here.
+    ///
+    /// Calibration and validation must be checked for disjoint sample identities
+    /// when their manifests are loaded by the evaluation layer.
+    pub fn parse_args(args: &[String]) -> Result<Self, ConfigError> {
+        let mut values = std::collections::BTreeMap::new();
+        let mut index = 0;
+        while index < args.len() {
+            let option = &args[index];
+            if !option.starts_with("--") || option.len() == 2 {
+                return Err(ConfigError::new(format!(
+                    "expected an option name, received '{option}'"
+                )));
+            }
+            if values.contains_key(option.as_str()) {
+                return Err(ConfigError::new(format!(
+                    "option '{option}' was provided more than once"
+                )));
+            }
+            let value = args
+                .get(index + 1)
+                .ok_or_else(|| ConfigError::new(format!("option '{option}' requires a value")))?;
+            if value.starts_with("--") {
+                return Err(ConfigError::new(format!(
+                    "option '{option}' requires a value"
+                )));
+            }
+            values.insert(option.as_str(), value.as_str());
+            index += 2;
+        }
+
+        let allowed: BTreeSet<&str> = [
+            "--model",
+            "--calibration",
+            "--validation",
+            "--preprocess",
+            "--metric",
+            "--output",
+            "--max-size",
+            "--max-accuracy-loss",
+            "--objective",
+            "--max-candidates",
+            "--time-budget",
+            "--seed",
+        ]
+        .into_iter()
+        .collect();
+        if let Some(option) = values.keys().find(|option| !allowed.contains(**option)) {
+            return Err(ConfigError::new(format!(
+                "unknown optimize option '{option}'"
+            )));
+        }
+
+        let model_path = required_path(&values, "--model")?;
+        let calibration_manifest_path = required_path(&values, "--calibration")?;
+        let validation_manifest_path = required_path(&values, "--validation")?;
+        let preprocessing_path = required_path(&values, "--preprocess")?;
+        let output_dir = required_path(&values, "--output")?;
+
+        let metric = match required_value(&values, "--metric")? {
+            "top1-accuracy" => EvaluationMetric::Top1Accuracy,
+            value => return Err(ConfigError::new(format!("unsupported metric '{value}'"))),
+        };
+        let objective = match values.get("--objective").copied().unwrap_or("p50-latency") {
+            "p50-latency" => OptimizationObjective::P50Latency,
+            value => return Err(ConfigError::new(format!("unsupported objective '{value}'"))),
+        };
+
+        Ok(Self {
+            model_path,
+            calibration_manifest_path,
+            validation_manifest_path,
+            preprocessing_path,
+            output_dir,
+            metric,
+            objective,
+            max_artifact_bytes: values
+                .get("--max-size")
+                .map_or(Ok(DEFAULT_MAX_SIZE_BYTES), |value| parse_size(value))?,
+            max_accuracy_loss_basis_points: values
+                .get("--max-accuracy-loss")
+                .map_or(Ok(DEFAULT_MAX_ACCURACY_LOSS_BASIS_POINTS), |value| {
+                    parse_accuracy_loss(value)
+                })?,
+            max_candidates: values.get("--max-candidates").map_or(Ok(40), |value| {
+                let count = parse_positive_integer(value, "candidate count")?;
+                u32::try_from(count).map_err(|_| ConfigError::new("candidate count is too large"))
+            })?,
+            time_budget_seconds: values
+                .get("--time-budget")
+                .map_or(Ok(1_800), |value| parse_duration(value))?,
+            seed: values
+                .get("--seed")
+                .map_or(Ok(42), |value| parse_integer(value, "seed"))?,
+        })
+    }
+
+    /// Converts the configured absolute constraints into the evaluator's domain type.
+    pub fn constraints(&self) -> crate::Constraints {
+        crate::Constraints {
+            max_artifact_bytes: self.max_artifact_bytes,
+            max_accuracy_loss: f64::from(self.max_accuracy_loss_basis_points) / 10_000.0,
+        }
+    }
+}
+
+const DEFAULT_MAX_SIZE_BYTES: u64 = 268_435_456;
+const DEFAULT_MAX_ACCURACY_LOSS_BASIS_POINTS: u16 = 100;
+
+fn required_path(
+    values: &std::collections::BTreeMap<&str, &str>,
+    option: &str,
+) -> Result<PathBuf, ConfigError> {
+    let value = values
+        .get(option)
+        .ok_or_else(|| ConfigError::new(format!("required option '{option}' is missing")))?;
+    if value.is_empty() {
+        return Err(ConfigError::new(format!(
+            "option '{option}' cannot be empty"
+        )));
+    }
+    Ok(PathBuf::from(value))
+}
+
+fn required_value<'a>(
+    values: &'a std::collections::BTreeMap<&str, &str>,
+    option: &str,
+) -> Result<&'a str, ConfigError> {
+    values
+        .get(option)
+        .copied()
+        .ok_or_else(|| ConfigError::new(format!("required option '{option}' is missing")))
+}
+
+fn parse_size(value: &str) -> Result<u64, ConfigError> {
+    if value.ends_with("MB") || value.ends_with("KB") {
+        return Err(ConfigError::new(
+            "decimal MB and KB units are unsupported; use MiB or KiB",
+        ));
+    }
+    let (number, multiplier) = if let Some(number) = value.strip_suffix("MiB") {
+        (number, 1_048_576_u64)
+    } else if let Some(number) = value.strip_suffix("KiB") {
+        (number, 1_024_u64)
+    } else if let Some(number) = value.strip_suffix('B') {
+        (number, 1_u64)
+    } else {
+        return Err(ConfigError::new(
+            "size must use an explicit B, KiB, or MiB unit",
+        ));
+    };
+    let amount = parse_integer(number, "size")?;
+    amount
+        .checked_mul(multiplier)
+        .ok_or_else(|| ConfigError::new("size is too large"))
+}
+
+fn parse_accuracy_loss(value: &str) -> Result<u16, ConfigError> {
+    let points = value.strip_suffix("pp").ok_or_else(|| {
+        ConfigError::new("accuracy loss must use percentage points, for example '1pp'")
+    })?;
+    let mut parts = points.split('.');
+    let whole = parse_integer(parts.next().unwrap_or_default(), "accuracy loss")?;
+    let fraction = parts.next();
+    if parts.next().is_some() {
+        return Err(ConfigError::new(
+            "accuracy loss has an invalid decimal value",
+        ));
+    }
+    let basis_points = match fraction {
+        None => whole.checked_mul(100),
+        Some(digits) if digits.len() == 1 && digits.bytes().all(|byte| byte.is_ascii_digit()) => {
+            whole.checked_mul(100).and_then(|base| {
+                digits.parse::<u16>().ok().and_then(|tenths| {
+                    tenths
+                        .checked_mul(10)
+                        .and_then(|part| base.checked_add(u64::from(part)))
+                })
+            })
+        }
+        _ => {
+            return Err(ConfigError::new(
+                "accuracy loss supports at most one decimal place",
+            ))
+        }
+    }
+    .ok_or_else(|| ConfigError::new("accuracy loss is too large"))?;
+    if basis_points > 10_000 {
+        return Err(ConfigError::new("accuracy loss cannot exceed 100pp"));
+    }
+    u16::try_from(basis_points).map_err(|_| ConfigError::new("accuracy loss is too large"))
+}
+
+fn parse_duration(value: &str) -> Result<u64, ConfigError> {
+    let (number, multiplier) = if let Some(number) = value.strip_suffix('s') {
+        (number, 1_u64)
+    } else if let Some(number) = value.strip_suffix('m') {
+        (number, 60_u64)
+    } else if let Some(number) = value.strip_suffix('h') {
+        (number, 3_600_u64)
+    } else {
+        return Err(ConfigError::new(
+            "time budget must use an explicit s, m, or h unit",
+        ));
+    };
+    parse_positive_integer(number, "time budget")?
+        .checked_mul(multiplier)
+        .ok_or_else(|| ConfigError::new("time budget is too large"))
+}
+
+fn parse_positive_integer(value: &str, name: &str) -> Result<u64, ConfigError> {
+    let parsed = parse_integer(value, name)?;
+    if parsed == 0 {
+        return Err(ConfigError::new(format!(
+            "{name} must be greater than zero"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn parse_integer(value: &str, name: &str) -> Result<u64, ConfigError> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ConfigError::new(format!(
+            "{name} must be a non-negative integer"
+        )));
+    }
+    value
+        .parse()
+        .map_err(|_| ConfigError::new(format!("{name} is too large")))
+}
+
+/// A configuration error suitable for safe CLI output.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConfigError {
+    message: String,
+}
+
+impl ConfigError {
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+}
+
+impl Display for ConfigError {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for ConfigError {}
+
+#[cfg(test)]
+mod tests {
+    use super::{EvaluationMetric, OptimizationConfig, OptimizationObjective};
+    use std::path::PathBuf;
+
+    fn base_args() -> Vec<String> {
+        [
+            "--model",
+            "model.onnx",
+            "--calibration",
+            "calibration.json",
+            "--validation",
+            "validation.json",
+            "--preprocess",
+            "preprocess.json",
+            "--metric",
+            "top1-accuracy",
+            "--output",
+            "run",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    fn set_option(args: &mut Vec<String>, option: &str, value: &str) {
+        args.extend([option.to_owned(), value.to_owned()]);
+    }
+
+    #[test]
+    fn parses_required_paths_and_documented_defaults() {
+        let config = OptimizationConfig::parse_args(&base_args()).expect("valid config");
+        assert_eq!(config.model_path, PathBuf::from("model.onnx"));
+        assert_eq!(
+            config.calibration_manifest_path,
+            PathBuf::from("calibration.json")
+        );
+        assert_eq!(
+            config.validation_manifest_path,
+            PathBuf::from("validation.json")
+        );
+        assert_eq!(config.preprocessing_path, PathBuf::from("preprocess.json"));
+        assert_eq!(config.output_dir, PathBuf::from("run"));
+        assert_eq!(config.metric, EvaluationMetric::Top1Accuracy);
+        assert_eq!(config.objective, OptimizationObjective::P50Latency);
+        assert_eq!(config.max_artifact_bytes, 268_435_456);
+        assert_eq!(config.max_accuracy_loss_basis_points, 100);
+        assert_eq!(config.constraints().max_accuracy_loss, 0.01);
+        assert_eq!(config.max_candidates, 40);
+        assert_eq!(config.time_budget_seconds, 1_800);
+        assert_eq!(config.seed, 42);
+    }
+
+    #[test]
+    fn parses_explicit_size_accuracy_time_budget_and_seed() {
+        let mut args = base_args();
+        set_option(&mut args, "--max-size", "512KiB");
+        set_option(&mut args, "--max-accuracy-loss", "0.5pp");
+        set_option(&mut args, "--max-candidates", "12");
+        set_option(&mut args, "--time-budget", "2h");
+        set_option(&mut args, "--seed", "7");
+
+        let config = OptimizationConfig::parse_args(&args).expect("valid config");
+        assert_eq!(config.max_artifact_bytes, 524_288);
+        assert_eq!(config.max_accuracy_loss_basis_points, 50);
+        assert_eq!(config.max_candidates, 12);
+        assert_eq!(config.time_budget_seconds, 7_200);
+        assert_eq!(config.seed, 7);
+    }
+
+    #[test]
+    fn rejects_ambiguous_units_and_relative_accuracy_percent() {
+        for (option, value) in [
+            ("--max-size", "256MB"),
+            ("--max-accuracy-loss", "1%"),
+            ("--time-budget", "30"),
+        ] {
+            let mut args = base_args();
+            set_option(&mut args, option, value);
+            assert!(
+                OptimizationConfig::parse_args(&args).is_err(),
+                "{option}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_missing_duplicate_unknown_and_invalid_values() {
+        assert!(OptimizationConfig::parse_args(&[]).is_err());
+
+        let mut missing_metric = base_args();
+        let metric_index = missing_metric
+            .iter()
+            .position(|value| value == "--metric")
+            .expect("base config includes metric");
+        missing_metric.drain(metric_index..metric_index + 2);
+        assert!(OptimizationConfig::parse_args(&missing_metric).is_err());
+
+        let mut duplicate = base_args();
+        set_option(&mut duplicate, "--seed", "1");
+        set_option(&mut duplicate, "--seed", "2");
+        assert!(OptimizationConfig::parse_args(&duplicate).is_err());
+
+        let mut unknown = base_args();
+        set_option(&mut unknown, "--surprise", "value");
+        assert!(OptimizationConfig::parse_args(&unknown).is_err());
+
+        for (option, value) in [
+            ("--max-size", "18446744073709551615MiB"),
+            ("--max-accuracy-loss", "100.1pp"),
+            ("--max-candidates", "0"),
+            ("--max-candidates", "4294967296"),
+            ("--time-budget", "0m"),
+            ("--metric", "top5-accuracy"),
+            ("--objective", "throughput"),
+        ] {
+            let mut args = base_args();
+            set_option(&mut args, option, value);
+            assert!(
+                OptimizationConfig::parse_args(&args).is_err(),
+                "{option}={value}"
+            );
+        }
+    }
+}
