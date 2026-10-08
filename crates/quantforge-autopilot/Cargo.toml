@@ -1,0 +1,11 @@
+[package]
+name = "quantforge-autopilot"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+quantforge-core = { path = "../quantforge-core" }
+
+[lints]
+workspace = true
