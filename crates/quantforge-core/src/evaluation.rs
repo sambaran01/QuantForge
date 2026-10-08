@@ -268,6 +268,10 @@ fn evaluate_uci_optdigits_top1_internal(
             correct_count += 1;
         }
     }
+    // Only the exact pinned baseline is known to be single-file. Candidate reports
+    // may omit ONNX external tensor files and must not pass a size constraint on that basis.
+    let artifact_size_complete =
+        baseline_model_sha256.is_none() || model_sha256 == spec.model_sha256;
     Ok(Top1Report {
         schema_version: "1.0".to_owned(),
         product: "QuantForge".to_owned(),
@@ -283,7 +287,7 @@ fn evaluate_uci_optdigits_top1_internal(
         model_sha256,
         onnx_file_bytes: model_metadata.len(),
         external_tensor_data_bytes: 0,
-        artifact_size_complete: true,
+        artifact_size_complete,
         sample_count: samples.len(),
         correct_count,
         top1_accuracy: correct_count as f64 / samples.len() as f64,
