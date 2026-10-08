@@ -2,8 +2,8 @@
 
 **Last reviewed:** 2026-10-09
 **Phase:** 1 — native inference
-**Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: a named UCI Optdigits top-1 baseline and file-backed serial CPU benchmark run through the Rust CLI and native worker. Its preprocessing adapter pins one single-file model hash, so that model's complete artifact size is measurable. Strict reusable dataset manifests, split-overlap checking, and deterministic calibration selection are now implemented; quantization and candidate optimization remain incomplete.
-**Latest verified implementation commit:** `b4b325a` — `feat(core): validate dataset splits and sample calibration`.
+**Overall status:** M0 Windows foundation acceptance is locally verified. M1 is in progress: a named UCI Optdigits top-1 baseline and file-backed serial CPU benchmark run through the Rust CLI and native worker. Its preprocessing adapter pins one single-file model hash, so that model's complete artifact size is measurable. Strict reusable dataset manifests, split-overlap checking, deterministic calibration selection, and a transactional SQLite experiment journal are implemented; artifact indexing, CLI workflow integration, quantization, and candidate optimization remain incomplete.
+**Latest verified implementation commit:** `1169b0e` — `feat(core): persist experiment lifecycle in sqlite`.
 
 ## Verified implementation and checks
 
@@ -41,6 +41,10 @@
 - [x] Real local baseline executed offline using the exact SHA-256-pinned single-file ONNX Model Zoo MNIST model + UCI Optdigits held-out split: 1,095/1,797 correct (0.6093489 point estimate); 500 timed samples recorded; artifact size complete for the pinned file (26,143 bytes, zero external files). This is cross-domain adaptation, not the model's MNIST score; measurements are machine-specific and not performance claims.
 - [x] Versioned dataset manifest utilities validate stable sample IDs, labels, relative input paths, per-input SHA-256 hashes, file bounds, split compatibility, and calibration/validation overlap by ID or identical input hash.
 - [x] Deterministic calibration subset selector ranks inputs by versioned SHA-256 domain key plus seed, sample ID, and input digest; same manifest and seed replay exactly.
+- [x] Pinned `rusqlite` 0.32.1 with bundled SQLite; schema-v1 migration creates WAL-mode experiment/event tables with JSON validity and status constraints.
+- [x] Experiment creation and valid status transitions persist metadata and append-only events transactionally; queued/running entries are queryable after reopening for crash recovery.
+- [x] Store tests cover roundtrip persistence, status/event atomicity, invalid transitions, split-fingerprint rejection, and queued/running recovery after reopen.
+- [x] Full workspace format/Clippy passed, 52 tests passed offline, and optimized release build passed after SQLite integration.
 - [x] M0 Windows acceptance verified: CLI launches, format/Clippy/tests/release build pass offline after dependency fetch; Linux support is deferred.
 
 ## Not yet implemented
@@ -48,7 +52,7 @@
 - [ ] Tauri desktop app.
 - [ ] Connect general dataset manifests/adapters to evaluation and quantization (UCI baseline adapter still reads only the official test CSV file).
 - [ ] Quantization worker, calibration, dataset adapters.
-- [ ] SQLite experiment store and content-addressed artifact index (streaming SHA-256 primitives now exist).
+- [ ] Content-addressed artifact index and CLI experiment-store integration (SQLite journal primitives are available in core).
 - [ ] Baseline evaluator support for generic tasks and model formats, generic external model data accounting, accuracy uncertainty reporting and candidate comparison/search.
 - [ ] Desktop UI and reports, installers and clean-machine release smoke tests.
 
@@ -58,7 +62,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 
 ## Immediate next task
 
-**Next:** Connect the dataset manifest and deterministic calibration selector to an actual evaluation/quantization pipeline; then add SQLite-backed experiment persistence. Extend artifact size accounting beyond the currently hash-pinned, single-file baseline model before accepting other models into size-constrained runs.
+**Next:** Add content-addressed artifact registration with integrity verification, then connect persisted experiment lifecycle/status history to the CLI baseline workflow. After that, wire manifests and selected calibration samples into the quantization worker. Extend artifact size accounting beyond the currently hash-pinned, single-file baseline model before accepting other models into size-constrained runs.
 
 ## Blockers / decisions pending
 
@@ -92,6 +96,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-09 | UCI Optdigits baseline and real CPU benchmark path implemented | Commit `7079362`; Rust format/Clippy and 41 workspace tests passed offline; MSVC `/W4 /WX` build and eight CTest tests passed; release build passed; real 1,797-sample cross-domain top-1 run returned 1,095 correct; repeated 500-sample raw latency distribution persisted in ignored build output (machine-specific; no performance claim); accuracy uncertainty was not estimated |
 | 2026-10-09 | Supported baseline model size boundary pinned | Commit `a47ae4b`; exact model hash mismatch rejected; Rust format/Clippy/tests and release build passed; full offline baseline rerun confirmed 26,143 ONNX bytes, zero external tensor bytes and `artifact_size_complete: true` for this model only |
 | 2026-10-09 | Dataset manifest and deterministic calibration utilities added | Commit `b4b325a`; Rust format/Clippy passed, 48 workspace tests passed offline, release build passed; tests cover path traversal, duplicate IDs, content/ID overlap, seed replay, bounded selection, canonical hash replay, and changed input bytes |
+| 2026-10-09 | SQLite experiment lifecycle journal added | Commit `1169b0e`; exact `rusqlite` 0.32.1 dependency resolved and locked; Rust format/Clippy passed; all 52 workspace tests and offline release build passed; persistent queued/running recovery verified after database reopen; CLI and artifact-index integration remain |
 
 ## Updating this file
 
