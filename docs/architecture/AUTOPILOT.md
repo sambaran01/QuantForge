@@ -23,6 +23,8 @@ Model loads with CPUExecutionProvider; task and output interpretation are define
 
 The Rust `quantforge-autopilot::lifecycle` module enforces these stage transitions. It permits rejection only at the matching validation, size, screening, or full-accuracy gate; inconclusive outcomes have stage-specific reasons. Unsupported and failed candidates are terminal. A screening pass cannot transition directly to a benchmark or feasible result.
 
+The `scheduler` module orders candidate families deterministically and suppresses duplicate `CandidateFingerprint` values for the whole run, including after a queued candidate has been popped. A fingerprint contains separate SHA-256 digests for the source model, transform recipe, calibration identifiers, toolchain, and settings. Digest generation and canonical serialization remain the caller's responsibility until the approved hashing and JSON dependencies are selected.
+
 - Validate artifact parseability, inputs/outputs, numeric finiteness and shape consistency first.
 - Reject oversize artifacts before expensive evaluation.
 - Use a **conservative** screening subset: only reject clearly bad candidates using a defensible statistical or deterministic bound; uncertain candidates advance.
