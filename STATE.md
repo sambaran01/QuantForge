@@ -1,9 +1,9 @@
 # STATE.md — QuantForge current project state
 
-**Last reviewed:** 2026-10-09
+**Last reviewed:** 2026-10-10
 **Phase:** 2 — quantization
 **Overall status:** M0 Windows foundation acceptance is locally verified. Baseline inference, benchmarking, persistence, artifact indexing/recovery, shared `InputContractV1`, static/dynamic quantization workers, candidate comparison and multi-candidate `optimize`/bounded `autopilot` commands are implemented for the pinned UCI Optdigits adapter. Autopilot uses deterministic model-family/thread-count/graph-level grids by default, experiment and candidate deadlines, cancellation, persisted measurements and SQLite comparison. With no explicit thread list, Autopilot uses bounded profiles derived from physical/logical processor counts; `optimize` keeps a single thread and graph level by default. Dynamic INT8 is explicitly unsupported on the pinned MNIST graph and positively verified end-to-end on a known-quantizable MatMul fixture. Windows hardware data and available ORT providers are recorded; CPU thread configurations are bounded to available processors and all configuration benchmarks run serially. Provider selection, general datasets, desktop and Windows packaging remain incomplete.
-**Latest verified implementation commit:** `91656bd` — `feat(data): add manifest-backed float32 tensor preparation`.
+**Latest verified implementation commit:** `407a01a` — `feat(native): generalize file-backed classifier evaluation`.
 
 **Current milestone:** Optimization engine integration (partial; acceptance criteria are not yet complete).
 **Next executable task:** Add a Rust evaluation wrapper and CLI entry point that consume the manifest-backed tensor adapter, decode labels and persist reproducible evaluation/benchmark results.
