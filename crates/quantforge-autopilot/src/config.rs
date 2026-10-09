@@ -36,6 +36,7 @@ pub struct OptimizationConfig {
     pub time_budget_seconds: u64,
     pub candidate_timeout_seconds: u64,
     pub thread_counts: Vec<u32>,
+    pub graph_optimization_level: String,
     pub seed: u64,
 }
 
@@ -88,6 +89,7 @@ impl OptimizationConfig {
             "--candidate-timeout",
             "--intra-op-threads",
             "--thread-counts",
+            "--graph-optimization-level",
             "--seed",
         ]
         .into_iter()
@@ -132,6 +134,16 @@ impl OptimizationConfig {
         } else {
             vec![1]
         };
+        let graph_optimization_level = values
+            .get("--graph-optimization-level")
+            .copied()
+            .unwrap_or("disable")
+            .to_owned();
+        if !["disable", "basic", "extended", "all"].contains(&graph_optimization_level.as_str()) {
+            return Err(ConfigError::new(
+                "--graph-optimization-level must be disable, basic, extended, or all",
+            ));
+        }
         let max_candidates = values.get("--max-candidates").map_or(Ok(40), |value| {
             let count = parse_positive_integer(value, "candidate count")?;
             u32::try_from(count).map_err(|_| ConfigError::new("candidate count is too large"))
@@ -177,6 +189,7 @@ impl OptimizationConfig {
                 .get("--candidate-timeout")
                 .map_or(Ok(600), |value| parse_duration(value))?,
             thread_counts,
+            graph_optimization_level,
             seed: values
                 .get("--seed")
                 .map_or(Ok(42), |value| parse_integer(value, "seed"))?,
@@ -447,6 +460,7 @@ mod tests {
         assert_eq!(config.time_budget_seconds, 1_800);
         assert_eq!(config.candidate_timeout_seconds, 600);
         assert_eq!(config.thread_counts, [1]);
+        assert_eq!(config.graph_optimization_level, "disable");
         assert_eq!(config.seed, 42);
     }
 
@@ -459,6 +473,7 @@ mod tests {
         set_option(&mut args, "--time-budget", "2h");
         set_option(&mut args, "--candidate-timeout", "15m");
         set_option(&mut args, "--intra-op-threads", "6");
+        set_option(&mut args, "--graph-optimization-level", "extended");
         set_option(&mut args, "--seed", "7");
 
         let config = OptimizationConfig::parse_args(&args).expect("valid config");
@@ -468,6 +483,7 @@ mod tests {
         assert_eq!(config.time_budget_seconds, 7_200);
         assert_eq!(config.candidate_timeout_seconds, 900);
         assert_eq!(config.thread_counts, [6]);
+        assert_eq!(config.graph_optimization_level, "extended");
         assert_eq!(config.seed, 7);
     }
 
@@ -483,6 +499,18 @@ mod tests {
             assert!(
                 OptimizationConfig::parse_args(&args).is_err(),
                 "{option}={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn graph_optimization_level_is_explicit_and_limited_to_ort_levels() {
+        for unsupported in ["", "fast", "ORT_ENABLE_ALL", "extended,all"] {
+            let mut args = base_args();
+            set_option(&mut args, "--graph-optimization-level", unsupported);
+            assert!(
+                OptimizationConfig::parse_args(&args).is_err(),
+                "unexpectedly accepted graph level {unsupported:?}"
             );
         }
     }

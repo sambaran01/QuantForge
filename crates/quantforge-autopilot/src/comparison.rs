@@ -32,6 +32,8 @@ pub struct HardwareProfile {
     pub operating_system: String,
     pub onnxruntime_version: String,
     pub execution_provider: String,
+    #[serde(default)]
+    pub available_execution_providers: Vec<String>,
     /// Additive host details; defaults keep earlier snapshots readable.
     #[serde(default)]
     pub physical_cores: Option<u32>,
@@ -58,6 +60,8 @@ pub struct BenchmarkConfiguration {
     pub round_count: u32,
     pub runs_per_round: u32,
     pub input_workload_sha256: String,
+    #[serde(default)]
+    pub graph_optimization_level: String,
 }
 
 /// Full evaluation record consumed by candidate comparison.
@@ -344,6 +348,7 @@ mod tests {
                 round_count: 5,
                 runs_per_round: 100,
                 input_workload_sha256: "b".repeat(64),
+                graph_optimization_level: "disable".into(),
             }),
             hardware_profile: Some(HardwareProfile {
                 cpu_vendor: "GenuineIntel".into(),
@@ -353,6 +358,7 @@ mod tests {
                 operating_system: "Windows 11 x64".into(),
                 onnxruntime_version: "1.30.0".into(),
                 execution_provider: "CPUExecutionProvider".into(),
+                available_execution_providers: vec!["CPUExecutionProvider".into()],
                 physical_cores: Some(4),
                 installed_memory_bytes: None,
                 available_memory_bytes: None,

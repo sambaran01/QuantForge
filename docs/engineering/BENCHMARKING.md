@@ -15,6 +15,8 @@ Median (P50) **steady-state inference latency**, measured per invocation at fixe
 7. Rebenchmark finalists with alternating run order to reduce temporal bias.
 8. Summarize distributions and uncertainty; if close, report inconclusive rather than false precision.
 
+The pinned Windows worker supports ONNX Runtime graph levels `disable`, `basic`, `extended`, and `all`. `quantforge optimize` and `quantforge autopilot` accept `--graph-optimization-level`; the selected value is applied to both held-out inference and timed sessions and is persisted in the experiment and benchmark configuration. This controls ONNX Runtime session graph passes; it does not rewrite or export a transformed ONNX artifact. Provider inventory comes from ONNX Runtime's `GetAvailableProviders()` API, while inference continues to use CPUExecutionProvider.
+
 ## Reporting
 
 Include sample count, per-round distributions, P50/P95/P99, units, CPU environment, warmup count, threads, batch size and ONNX Runtime version. Report speedup as baseline median / candidate median **only when measurements are comparable**. Do not present illustrative numbers as measured outcomes.

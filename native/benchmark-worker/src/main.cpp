@@ -21,6 +21,7 @@
 namespace {
 
 using Json = nlohmann::json;
+GraphOptimizationLevel graph_optimization_level(const Json& settings);
 constexpr std::size_t kMaximumRequestBytes = 4U * 1024U * 1024U;
 constexpr std::size_t kMaximumTensorElements = 1U * 1024U * 1024U;
 constexpr std::size_t kMaximumReturnedTensorElements = 50U * 1024U;
@@ -264,6 +265,17 @@ std::vector<InputTensor> read_input_tensors(const Ort::Session& session, const J
     return tensors;
 }
 
+GraphOptimizationLevel graph_optimization_level(const Json& settings) {
+    const auto found = settings.find("graph_optimization_level");
+    const auto value = found == settings.end() ? std::string("disable") :
+        (found->is_string() ? found->get<std::string>() : std::string{});
+    if (value == "disable") return GraphOptimizationLevel::ORT_DISABLE_ALL;
+    if (value == "basic") return GraphOptimizationLevel::ORT_ENABLE_BASIC;
+    if (value == "extended") return GraphOptimizationLevel::ORT_ENABLE_EXTENDED;
+    if (value == "all") return GraphOptimizationLevel::ORT_ENABLE_ALL;
+    throw RequestError("settings.graph_optimization_level must be disable, basic, extended, or all");
+}
+
 void validate_float_outputs(std::vector<Ort::Value>& outputs) {
     for (auto& output : outputs) {
         if (!output.IsTensor()) {
@@ -371,6 +383,10 @@ Json infer_model(const Json& request) {
 }
 
 Json evaluate_top1_model(const Json& request) {
+    const auto& settings = request.at("settings");
+    if (settings.size() != 1 || !settings.contains("graph_optimization_level")) {
+        throw RequestError("evaluation settings require graph_optimization_level");
+    }
     const auto& inputs = request.at("inputs");
     require_exact_keys(inputs,
                        {"model_path", "input_file_path", "input_name", "sample_count", "sample_shape"},
@@ -413,7 +429,7 @@ Json evaluate_top1_model(const Json& request) {
     Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "QuantForge");
     Ort::SessionOptions options;
     options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+    options.SetGraphOptimizationLevel(graph_optimization_level(settings));
     options.SetIntraOpNumThreads(1);
     options.SetInterOpNumThreads(1);
     const auto load_start = std::chrono::steady_clock::now();
@@ -524,7 +540,8 @@ Json benchmark_evaluation_file(const Json& request) {
     const auto& settings = request.at("settings");
     for (auto item = settings.begin(); item != settings.end(); ++item) {
         if (item.key() != "warmup_runs" && item.key() != "rounds" &&
-            item.key() != "runs_per_round" && item.key() != "intra_op_threads") {
+            item.key() != "runs_per_round" && item.key() != "intra_op_threads" &&
+            item.key() != "graph_optimization_level") {
             throw RequestError("unsupported benchmark setting '" + item.key() + "'");
         }
     }
@@ -538,7 +555,8 @@ Json benchmark_evaluation_file(const Json& request) {
     Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "QuantForge");
     Ort::SessionOptions options;
     options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+    const auto graph_level = graph_optimization_level(settings);
+    options.SetGraphOptimizationLevel(graph_level);
     options.SetIntraOpNumThreads(static_cast<int>(intra_op_threads));
     options.SetInterOpNumThreads(1);
     const auto load_start = std::chrono::steady_clock::now();
@@ -631,8 +649,11 @@ Json benchmark_evaluation_file(const Json& request) {
     std::size_t processor_text_size = 0;
     (void)_dupenv_s(&processor_text, &processor_text_size, "PROCESSOR_IDENTIFIER");
     const std::unique_ptr<char, decltype(&std::free)> processor(processor_text, &std::free);
+    const auto available_providers = Ort::GetAvailableProviders();
     return Json{{"runtime_version", Ort::GetVersionString()},
                 {"execution_provider", "CPUExecutionProvider"},
+                {"available_execution_providers", available_providers},
+                {"graph_optimization_level", settings.value("graph_optimization_level", std::string("disable"))},
                 {"os", "Windows"},
                 {"cpu", processor == nullptr ? "unknown" : processor.get()},
                 {"logical_processors", std::thread::hardware_concurrency()},

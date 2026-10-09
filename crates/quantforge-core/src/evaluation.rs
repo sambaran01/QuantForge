@@ -47,6 +47,10 @@ pub struct Top1Report {
 pub struct BenchmarkSummary {
     pub runtime_version: String,
     pub execution_provider: String,
+    #[serde(default)]
+    pub available_execution_providers: Vec<String>,
+    #[serde(default)]
+    pub graph_optimization_level: String,
     pub os: String,
     pub cpu: String,
     pub logical_processors: u32,
@@ -71,6 +75,7 @@ pub struct EvaluationControl<'a> {
     pub cancellation: &'a CancellationToken,
     pub timeout: Duration,
     pub intra_op_threads: usize,
+    pub graph_optimization_level: &'a str,
 }
 
 /// Evaluates UCI Optical Digits test CSV rows against a single-input float32 classifier.
@@ -92,6 +97,7 @@ pub fn evaluate_uci_optdigits_top1(
             cancellation: &CancellationToken::default(),
             timeout: Duration::from_secs(300),
             intra_op_threads: 1,
+            graph_optimization_level: "disable",
         },
     )
 }
@@ -168,6 +174,7 @@ pub fn evaluate_uci_optdigits_candidate_top1(
             cancellation: &CancellationToken::default(),
             timeout: Duration::from_secs(300),
             intra_op_threads: 1,
+            graph_optimization_level: "disable",
         },
     )
 }
@@ -273,7 +280,10 @@ fn evaluate_uci_optdigits_top1_internal(
         format!("evaluate-{}", std::process::id()),
         "evaluate_top1",
         inputs.clone(),
-        JsonObject::new(),
+        JsonObject::from([(
+            "graph_optimization_level".to_owned(),
+            control.graph_optimization_level.into(),
+        )]),
         worker_timeout_seconds,
         "runs/baseline",
     )
@@ -292,6 +302,10 @@ fn evaluate_uci_optdigits_top1_internal(
             (
                 "intra_op_threads".to_owned(),
                 control.intra_op_threads.into(),
+            ),
+            (
+                "graph_optimization_level".to_owned(),
+                control.graph_optimization_level.into(),
             ),
         ]),
         worker_timeout_seconds,
