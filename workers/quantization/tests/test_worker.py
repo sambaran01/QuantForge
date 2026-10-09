@@ -59,6 +59,41 @@ class WorkerProtocolTests(unittest.TestCase):
         self.assertEqual(response["status"], "error")
         self.assertEqual(response["error"]["code"], "INVALID_INPUT")
 
+    def test_shared_input_contract_rejects_tensor_mismatch_and_unsupported_operations(self) -> None:
+        sys.path.insert(0, str(WORKER.parent))
+        try:
+            from worker import WorkerFailure, _validate_input_contract
+        finally:
+            sys.path.pop(0)
+
+        tensors = [{"name": "input", "shape": [1, 3], "dtype": "float32"}]
+        preprocessing = {"id": "fixture-v1"}
+        contract = {
+            "schema_version": 1,
+            "dataset_id": "fixture",
+            "partition": "calibration",
+            "manifest_sha256": None,
+            "tensors": [{"name": "input", "element_type": "float32", "shape": [1, 3]}],
+            "feature_order": "row_major",
+            "preprocessing": {"id": "fixture-v1", "operations": []},
+            "missing_values": "reject",
+            "categorical_encodings": {},
+        }
+        _validate_input_contract(contract, tensors, preprocessing, "fixture", "calibration")
+        wrong_partition = json.loads(json.dumps(contract))
+        wrong_partition["partition"] = "validation"
+        with self.assertRaises(WorkerFailure):
+            _validate_input_contract(wrong_partition, tensors, preprocessing, "fixture", "calibration")
+        wrong_shape = json.loads(json.dumps(contract))
+        wrong_shape["tensors"][0]["shape"] = [1, 4]
+        with self.assertRaises(WorkerFailure):
+            _validate_input_contract(wrong_shape, tensors, preprocessing, "fixture", "calibration")
+        unsupported = json.loads(json.dumps(contract))
+        unsupported["preprocessing"]["operations"] = [{"op": "execute_python", "source": "unsafe"}]
+        with self.assertRaises(WorkerFailure) as failure:
+            _validate_input_contract(unsupported, tensors, preprocessing, "fixture", "calibration")
+        self.assertEqual(failure.exception.code, "INVALID_INPUT")
+
     def test_rejects_duplicate_json_keys(self) -> None:
         process, response = invoke(
             b'{"protocol_version":1,"protocol_version":1,"request_id":"duplicate",'
@@ -116,6 +151,7 @@ class DynamicQuantizationIntegrationTests(unittest.TestCase):
                 "dataset_id": "synthetic-matmul-v1", "split": "calibration",
                 "preprocessing": {"id": "fixture-f32-v1", "metadata": {"layout": "row-major", "normalization": "none"}},
                 "tensors": [{"name": "input", "shape": [1, 3], "dtype": "float32"}],
+                "input_contract": {"schema_version": 1, "dataset_id": "synthetic-matmul-v1", "partition": "calibration", "manifest_sha256": None, "tensors": [{"name": "input", "element_type": "float32", "shape": [1, 3]}], "feature_order": "row_major", "preprocessing": {"id": "fixture-f32-v1", "operations": []}, "missing_values": "reject", "categorical_encodings": {}},
                 "samples": samples,
             }), encoding="utf-8")
             request = request_for(model_path, output, hashlib.sha256(model_path.read_bytes()).hexdigest())

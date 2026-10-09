@@ -125,6 +125,10 @@ fn evaluate_uci_optdigits_top1_internal(
         || spec.source_max != 16
         || spec.normalization != "divide-by-16"
         || spec.resize != "half-pixel-bilinear-edge-clamp"
+        || spec
+            .input_contract
+            .as_ref()
+            .is_some_and(|contract| !valid_uci_input_contract(contract, &spec.input_name, &spec.id))
     {
         return Err(EvaluationError::UnsupportedPreprocessing);
     }
@@ -319,6 +323,53 @@ struct PreprocessingSpec {
     source_max: u8,
     normalization: String,
     resize: String,
+    #[serde(default)]
+    input_contract: Option<crate::input_contract::InputContractV1>,
+}
+
+fn valid_uci_input_contract(
+    contract: &crate::input_contract::InputContractV1,
+    input_name: &str,
+    preprocessing_id: &str,
+) -> bool {
+    use crate::input_contract::{
+        FeatureOrder, MissingValuePolicy, PreprocessingOperation, TensorDimension,
+        TensorElementType,
+    };
+    let expected_operations = vec![
+        PreprocessingOperation::ResizeBilinear {
+            source_shape: [8, 8],
+            target_shape: [28, 28],
+            coordinate_mode: "half_pixel".into(),
+            border_mode: "edge_clamp".into(),
+        },
+        PreprocessingOperation::Scale {
+            multiplier: 0.0625,
+            offset: 0.0,
+        },
+    ];
+    contract.validate().is_ok()
+        && contract.schema_version == 1
+        && contract.dataset_id == "uci-optical-recognition-of-handwritten-digits"
+        && contract.partition == "validation"
+        && contract.tensors.len() == 1
+        && contract.tensors[0].name == input_name
+        && contract.tensors[0].element_type == TensorElementType::Float32
+        && contract.tensors[0].shape
+            == [
+                TensorDimension::Fixed(1),
+                TensorDimension::Fixed(1),
+                TensorDimension::Fixed(28),
+                TensorDimension::Fixed(28),
+            ]
+        && contract.feature_order == FeatureOrder::RowMajor
+        && contract.preprocessing.id == preprocessing_id
+        && contract.preprocessing.operations == expected_operations
+        && contract.missing_values == MissingValuePolicy::Reject
+        && contract.categorical_encodings.is_empty()
+        && contract.target.as_ref().is_some_and(|target| {
+            target.source == "last_csv_column" && target.label_mapping.is_empty()
+        })
 }
 
 struct Sample {
@@ -599,6 +650,31 @@ mod tests {
         assert!(!is_sha256("ABC"));
         assert!(!is_sha256(
             "5C688690F8BACF667D4C2074AF5AD0646CA328D7AB03ECCF944A65B320171BDD"
+        ));
+    }
+
+    #[test]
+    fn documented_uci_preprocessing_uses_the_shared_tensor_contract() {
+        let spec: super::PreprocessingSpec = serde_json::from_str(include_str!(
+            "../../../docs/datasets/uci-optdigits8-to-mnist28-v1.json"
+        ))
+        .expect("documented preprocessing schema");
+        let contract = spec.input_contract.as_ref().expect("shared contract");
+        assert!(super::valid_uci_input_contract(
+            contract,
+            &spec.input_name,
+            &spec.id
+        ));
+        let mut changed = contract.clone();
+        changed.preprocessing.operations[1] =
+            crate::input_contract::PreprocessingOperation::Scale {
+                multiplier: 0.1,
+                offset: 0.0,
+            };
+        assert!(!super::valid_uci_input_contract(
+            &changed,
+            &spec.input_name,
+            &spec.id
         ));
     }
 }

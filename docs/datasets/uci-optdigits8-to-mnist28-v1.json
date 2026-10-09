@@ -8,5 +8,23 @@
   "source_min": 0,
   "source_max": 16,
   "normalization": "divide-by-16",
-  "resize": "half-pixel-bilinear-edge-clamp"
+  "resize": "half-pixel-bilinear-edge-clamp",
+  "input_contract": {
+    "schema_version": 1,
+    "dataset_id": "uci-optical-recognition-of-handwritten-digits",
+    "partition": "validation",
+    "manifest_sha256": null,
+    "tensors": [{"name": "Input3", "element_type": "float32", "shape": [1, 1, 28, 28]}],
+    "feature_order": "row_major",
+    "preprocessing": {
+      "id": "uci-optdigits8-to-mnist28-v1",
+      "operations": [
+        {"op": "resize_bilinear", "source_shape": [8, 8], "target_shape": [28, 28], "coordinate_mode": "half_pixel", "border_mode": "edge_clamp"},
+        {"op": "scale", "multiplier": 0.0625, "offset": 0.0}
+      ]
+    },
+    "missing_values": "reject",
+    "categorical_encodings": {},
+    "target": {"source": "last_csv_column", "label_mapping": {}}
+  }
 }

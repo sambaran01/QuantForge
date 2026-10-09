@@ -128,6 +128,7 @@ pub fn run_static_quantization(
     let calibration_contract: Value =
         serde_json::from_slice(&std::fs::read(&contract_path).map_err(QuantizationError::Io)?)
             .map_err(QuantizationError::Serialization)?;
+    validate_shared_input_contract(&calibration_contract)?;
     validate_calibration_split(&calibration_contract, validation_manifest_path)?;
     let (source_sha256, source_model_bytes) =
         fingerprint_file(&model_path).map_err(QuantizationError::Artifact)?;
@@ -250,6 +251,62 @@ pub fn run_static_quantization(
         return Err(QuantizationError::OutputIntegrityMismatch);
     }
     Ok(result)
+}
+
+fn validate_shared_input_contract(contract: &Value) -> Result<(), QuantizationError> {
+    let Some(value) = contract.get("input_contract") else {
+        // Version-1 calibration documents remain readable during the migration period.
+        return Ok(());
+    };
+    let shared: crate::input_contract::InputContractV1 =
+        serde_json::from_value(value.clone()).map_err(QuantizationError::Serialization)?;
+    shared
+        .validate()
+        .map_err(|_| QuantizationError::InvalidCalibrationContract)?;
+    let preprocessing_id = contract
+        .get("preprocessing")
+        .and_then(|item| item.get("id"))
+        .and_then(Value::as_str)
+        .ok_or(QuantizationError::InvalidCalibrationContract)?;
+    if shared.preprocessing.id != preprocessing_id
+        || contract.get("dataset_id").and_then(Value::as_str) != Some(&shared.dataset_id)
+        || contract.get("split").and_then(Value::as_str) != Some(&shared.partition)
+    {
+        return Err(QuantizationError::InvalidCalibrationContract);
+    }
+    let legacy_tensors = contract
+        .get("tensors")
+        .and_then(Value::as_array)
+        .ok_or(QuantizationError::InvalidCalibrationContract)?;
+    if legacy_tensors.len() != shared.tensors.len() {
+        return Err(QuantizationError::InvalidCalibrationContract);
+    }
+    for tensor in &shared.tensors {
+        let matching = legacy_tensors.iter().any(|legacy| {
+            legacy.get("name").and_then(Value::as_str) == Some(tensor.name.as_str())
+                && legacy.get("dtype").and_then(Value::as_str) == Some("float32")
+                && tensor.element_type == crate::input_contract::TensorElementType::Float32
+                && legacy
+                    .get("shape")
+                    .and_then(Value::as_array)
+                    .is_some_and(|shape| {
+                        shape.len() == tensor.shape.len()
+                            && shape.iter().zip(&tensor.shape).all(|(value, dimension)| {
+                                value.as_u64().and_then(|value| u32::try_from(value).ok())
+                                    == match dimension {
+                                        crate::input_contract::TensorDimension::Fixed(size) => {
+                                            Some(*size)
+                                        }
+                                        crate::input_contract::TensorDimension::Dynamic(_) => None,
+                                    }
+                            })
+                    })
+        });
+        if !matching {
+            return Err(QuantizationError::InvalidCalibrationContract);
+        }
+    }
+    Ok(())
 }
 
 fn validate_calibration_split(
@@ -540,6 +597,42 @@ mod tests {
         assert!(matches!(
             validate_names(&["unsafe\nname".to_owned()], 64),
             Err(QuantizationError::InvalidSettings)
+        ));
+    }
+
+    #[test]
+    fn shared_calibration_contract_must_match_float32_tensor_metadata_and_preprocessing() {
+        let base = json!({
+            "dataset_id":"digits", "split":"calibration",
+            "preprocessing":{"id":"pixels-v1"},
+            "tensors":[{"name":"input","shape":[1,3],"dtype":"float32"}],
+            "input_contract":{
+                "schema_version":1,
+                "dataset_id":"digits", "partition":"calibration", "manifest_sha256":null,
+                "tensors":[{"name":"input","element_type":"float32","shape":[1,3]}],
+                "feature_order":"row_major",
+                "preprocessing":{"id":"pixels-v1","operations":[]},
+                "missing_values":"reject","categorical_encodings":{}
+            }
+        });
+        assert!(super::validate_shared_input_contract(&base).is_ok());
+        let mut wrong_dtype = base.clone();
+        wrong_dtype["input_contract"]["tensors"][0]["element_type"] = "int32".into();
+        assert!(matches!(
+            super::validate_shared_input_contract(&wrong_dtype),
+            Err(QuantizationError::InvalidCalibrationContract)
+        ));
+        let mut wrong_shape = base.clone();
+        wrong_shape["input_contract"]["tensors"][0]["shape"] = json!([1, 4]);
+        assert!(matches!(
+            super::validate_shared_input_contract(&wrong_shape),
+            Err(QuantizationError::InvalidCalibrationContract)
+        ));
+        let mut wrong_preprocess = base;
+        wrong_preprocess["input_contract"]["preprocessing"]["id"] = "other-v1".into();
+        assert!(matches!(
+            super::validate_shared_input_contract(&wrong_preprocess),
+            Err(QuantizationError::InvalidCalibrationContract)
         ));
     }
 

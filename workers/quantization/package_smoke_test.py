@@ -93,6 +93,7 @@ def main() -> int:
             "dataset_id": "packaged-smoke-v1", "split": "calibration",
             "preprocessing": {"id": "packaged-smoke-f32-v1", "metadata": {"layout": "row-major"}},
             "tensors": [{"name": "input", "shape": [1, 3], "dtype": "float32"}],
+            "input_contract": {"schema_version": 1, "dataset_id": "packaged-smoke-v1", "partition": "calibration", "manifest_sha256": None, "tensors": [{"name": "input", "element_type": "float32", "shape": [1, 3]}], "feature_order": "row_major", "preprocessing": {"id": "packaged-smoke-f32-v1", "operations": []}, "missing_values": "reject", "categorical_encodings": {}},
             "samples": [{"id": "cal-1", "input_sha256": hashlib.sha256(sample_path.read_bytes()).hexdigest(), "inputs": {"input": {
                 "path": "calibration/sample.f32",
                 "sha256": hashlib.sha256(sample_path.read_bytes()).hexdigest(),

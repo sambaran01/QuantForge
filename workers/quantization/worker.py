@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import platform
 import sys
@@ -263,7 +264,7 @@ def _quantize_static(request: dict[str, Any]) -> dict[str, Any]:
         contract = json.loads(contract_path.read_text(encoding="utf-8"), object_pairs_hook=_pairs_without_duplicates)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
         raise WorkerFailure("INVALID_INPUT", "calibration contract is not valid JSON") from error
-    contract = _object(contract, {"schema_version", "model_sha256", "dataset_id", "split", "preprocessing", "tensors", "samples"}, set(), "calibration contract")
+    contract = _object(contract, {"schema_version", "model_sha256", "dataset_id", "split", "preprocessing", "tensors", "samples"}, {"input_contract"}, "calibration contract")
     if contract["schema_version"] != 1 or contract["model_sha256"] != source_sha256:
         raise WorkerFailure("INVALID_INPUT", "calibration contract version or model hash does not match")
     if not isinstance(contract["dataset_id"], str) or not contract["dataset_id"].strip() or not isinstance(contract["split"], str) or not contract["split"].strip():
@@ -275,6 +276,8 @@ def _quantize_static(request: dict[str, Any]) -> dict[str, Any]:
     samples = contract["samples"]
     if not isinstance(tensors, list) or not tensors or len(tensors) > 64 or not isinstance(samples, list) or not samples or len(samples) > 10000:
         raise WorkerFailure("INVALID_INPUT", "contract tensors and samples are outside supported bounds")
+    if "input_contract" in contract:
+        _validate_input_contract(contract["input_contract"], tensors, preprocessing, contract["dataset_id"], contract["split"])
     try:
         model = onnx.load(str(model_path), load_external_data=False)
         onnx.checker.check_model(model)
@@ -384,6 +387,76 @@ def _quantize_static(request: dict[str, Any]) -> dict[str, Any]:
         raise WorkerFailure("UNSUPPORTED_MODEL", f"static quantization failed: {error}") from error
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _validate_input_contract(value: Any, legacy_tensors: list[Any], preprocessing: dict[str, Any], dataset_id: str, partition: str) -> None:
+    contract = _object(value, {"schema_version", "dataset_id", "partition", "tensors", "feature_order", "preprocessing", "missing_values", "categorical_encodings"}, {"manifest_sha256", "feature_names", "target"}, "shared input contract")
+    if type(contract["schema_version"]) is not int or contract["schema_version"] != 1:
+        raise WorkerFailure("INVALID_INPUT", "unsupported shared input contract version")
+    if contract["dataset_id"] != dataset_id or contract["partition"] != partition:
+        raise WorkerFailure("INVALID_INPUT", "shared dataset provenance differs from calibration contract")
+    manifest_sha256 = contract.get("manifest_sha256")
+    if manifest_sha256 is not None and (not isinstance(manifest_sha256, str) or len(manifest_sha256) != 64 or any(character not in "0123456789abcdef" for character in manifest_sha256)):
+        raise WorkerFailure("INVALID_INPUT", "shared manifest digest must be lowercase SHA-256")
+    if contract["feature_order"] not in {"row_major", "column_major", "named"}:
+        raise WorkerFailure("INVALID_INPUT", "unsupported feature ordering")
+    feature_names = contract.get("feature_names")
+    if contract["feature_order"] == "named":
+        if not isinstance(feature_names, list) or not feature_names or any(not isinstance(name, str) or not name for name in feature_names) or len(set(feature_names)) != len(feature_names):
+            raise WorkerFailure("INVALID_INPUT", "named feature ordering requires unique feature_names")
+    elif feature_names is not None:
+        raise WorkerFailure("INVALID_INPUT", "feature_names require named ordering")
+    shared_tensors = contract["tensors"]
+    if not isinstance(shared_tensors, list) or len(shared_tensors) != len(legacy_tensors):
+        raise WorkerFailure("INVALID_INPUT", "shared tensor declarations differ from calibration tensors")
+    legacy_by_name = {item.get("name"): item for item in legacy_tensors if isinstance(item, dict)}
+    shared_names: set[str] = set()
+    for item in shared_tensors:
+        item = _object(item, {"name", "element_type", "shape"}, set(), "shared tensor")
+        if not isinstance(item["name"], str) or item["name"] in shared_names:
+            raise WorkerFailure("INVALID_INPUT", "shared tensor names must be unique strings")
+        shared_names.add(item["name"])
+        legacy = legacy_by_name.get(item["name"])
+        if legacy is None or item["element_type"] != "float32" or legacy.get("dtype") != "float32" or not isinstance(item["shape"], list) or any(type(size) is not int or size <= 0 for size in item["shape"]) or item["shape"] != legacy.get("shape"):
+            raise WorkerFailure("INVALID_INPUT", "shared tensor name, dtype, or shape differs from calibration tensor metadata")
+    pipeline = _object(contract["preprocessing"], {"id", "operations"}, set(), "shared preprocessing")
+    if not isinstance(pipeline["id"], str) or pipeline["id"] != preprocessing["id"] or not isinstance(pipeline["operations"], list):
+        raise WorkerFailure("INVALID_INPUT", "shared preprocessing id differs from calibration provenance")
+    impute_seen = False
+    for operation in pipeline["operations"]:
+        if not isinstance(operation, dict) or operation.get("op") not in {"scale", "resize_bilinear", "flatten", "impute"}:
+            raise WorkerFailure("INVALID_INPUT", "shared preprocessing contains an unsupported operation")
+        if operation["op"] == "scale":
+            operation = _object(operation, {"op", "multiplier", "offset"}, set(), "scale operation")
+            if any(type(operation[key]) not in (int, float) or not math.isfinite(operation[key]) for key in ("multiplier", "offset")):
+                raise WorkerFailure("INVALID_INPUT", "scale parameters must be finite")
+        elif operation["op"] == "resize_bilinear":
+            operation = _object(operation, {"op", "source_shape", "target_shape", "coordinate_mode", "border_mode"}, set(), "resize operation")
+            if operation["coordinate_mode"] != "half_pixel" or operation["border_mode"] != "edge_clamp" or any(not isinstance(operation[key], list) or len(operation[key]) != 2 or any(type(size) is not int or size <= 0 for size in operation[key]) for key in ("source_shape", "target_shape")):
+                raise WorkerFailure("INVALID_INPUT", "unsupported resize mode or shape")
+        elif operation["op"] == "flatten":
+            operation = _object(operation, {"op", "order"}, set(), "flatten operation")
+            if operation["order"] not in {"row_major", "column_major"}:
+                raise WorkerFailure("INVALID_INPUT", "unsupported flatten feature order")
+        else:
+            operation = _object(operation, {"op", "value"}, set(), "impute operation")
+            if type(operation["value"]) not in (int, float) or not math.isfinite(operation["value"]):
+                raise WorkerFailure("INVALID_INPUT", "imputation value must be finite")
+            impute_seen = True
+    if contract["missing_values"] not in {"reject", "impute"} or (contract["missing_values"] == "impute") != impute_seen:
+        raise WorkerFailure("INVALID_INPUT", "missing-value policy conflicts with preprocessing")
+    if not isinstance(contract["categorical_encodings"], dict):
+        raise WorkerFailure("INVALID_INPUT", "categorical encodings must be an object")
+    for feature, mapping in contract["categorical_encodings"].items():
+        if not isinstance(feature, str) or not feature or not isinstance(mapping, dict) or not mapping or any(not isinstance(key, str) or not key or type(code) is not int for key, code in mapping.items()) or len(set(mapping.values())) != len(mapping):
+            raise WorkerFailure("INVALID_INPUT", "categorical mappings require non-empty categories and unique integer codes")
+    target = contract.get("target")
+    if target is not None:
+        target = _object(target, {"source", "label_mapping"}, set(), "target extraction")
+        if not isinstance(target["source"], str) or not target["source"] or not isinstance(target["label_mapping"], dict):
+            raise WorkerFailure("INVALID_INPUT", "target extraction is invalid")
+        if any(not isinstance(key, str) or not key or type(label) is not int for key, label in target["label_mapping"].items()):
+            raise WorkerFailure("INVALID_INPUT", "target labels must map non-empty names to integer classes")
 
 
 def _respond(request_id: str, status: str, *, result: dict[str, Any] | None = None,
