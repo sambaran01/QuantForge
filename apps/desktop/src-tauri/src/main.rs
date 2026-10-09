@@ -1,0 +1,418 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use quantforge_core::{hardware, store::ExperimentStore};
+use serde::Deserialize;
+use serde_json::Value;
+use std::{
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tauri::{Manager, State};
+use tokio::{
+    io::AsyncReadExt,
+    process::{Child, Command},
+    sync::Mutex,
+};
+
+#[derive(Default)]
+struct DesktopState {
+    active: Mutex<Option<Child>>,
+    cancel_marker: Mutex<Option<PathBuf>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OptimizationRequest {
+    model: String,
+    dataset: String,
+    calibration: String,
+    validation: String,
+    preprocess: String,
+    output: String,
+    candidates: String,
+    max_candidates: u8,
+    max_accuracy_loss: String,
+    max_size: String,
+    autopilot: bool,
+}
+
+fn canonical_file(path: &str, label: &str) -> Result<PathBuf, String> {
+    let canonical = Path::new(path)
+        .canonicalize()
+        .map_err(|error| format!("cannot access {label}: {error}"))?;
+    if !canonical.is_file() {
+        return Err(format!("{label} must be a regular file"));
+    }
+    Ok(canonical)
+}
+
+fn cli_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    if let Some(override_path) = std::env::var_os("QUANTFORGE_CLI_PATH") {
+        let path = PathBuf::from(override_path)
+            .canonicalize()
+            .map_err(|error| format!("could not resolve QUANTFORGE_CLI_PATH: {error}"))?;
+        return Ok(path);
+    }
+    if let Ok(resources) = app.path().resource_dir() {
+        for name in ["quantforge-cli.exe", "quantforge.exe"] {
+            let candidate = resources.join(name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    let development_binary = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../../target/release/quantforge.exe")
+        .canonicalize()
+        .map_err(|_| {
+            "QuantForge CLI was not found; set QUANTFORGE_CLI_PATH for development".to_owned()
+        })?;
+    Ok(development_binary)
+}
+
+async fn cli_json(app: &tauri::AppHandle, args: &[&str]) -> Result<Value, String> {
+    let executable = cli_path(app)?;
+    let output = Command::new(executable)
+        .args(args)
+        .arg("--json")
+        .stdin(Stdio::null())
+        .output()
+        .await
+        .map_err(|error| format!("could not start QuantForge CLI: {error}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    serde_json::from_slice(&output.stdout)
+        .map_err(|error| format!("QuantForge CLI returned invalid JSON: {error}"))
+}
+
+#[tauri::command]
+fn hardware_profile() -> Value {
+    let host = hardware::detect();
+    serde_json::json!({
+        "cpu_vendor": host.cpu_vendor,
+        "cpu_model": host.cpu_model,
+        "physical_cores": host.physical_cores,
+        "logical_processors": host.logical_processors,
+        "instruction_sets": host.instruction_sets,
+        "avx2": host.avx2,
+        "avx512": host.avx512,
+        "vnni": host.vnni,
+        "installed_memory_bytes": host.installed_memory_bytes,
+        "available_memory_bytes": host.available_memory_bytes,
+        "windows_version": host.windows_version,
+    })
+}
+
+#[tauri::command]
+async fn inspect_model(app: tauri::AppHandle, model_path: String) -> Result<Value, String> {
+    let model = canonical_file(&model_path, "ONNX model")?;
+    let model_text = model.to_str().ok_or("model path must be valid Unicode")?;
+    cli_json(&app, &["inspect", "--model", model_text]).await
+}
+
+#[tauri::command]
+fn list_experiments(
+    output_dir: String,
+) -> Result<Vec<quantforge_core::store::ExperimentRecord>, String> {
+    let root = Path::new(&output_dir)
+        .canonicalize()
+        .map_err(|error| format!("cannot access experiment folder: {error}"))?;
+    if !root.is_dir() {
+        return Err("experiment store path must be a directory".into());
+    }
+    let database = root.join("experiments.sqlite");
+    if !database.is_file() {
+        return Ok(Vec::new());
+    }
+    ExperimentStore::open(&database)
+        .and_then(|store| store.list_all())
+        .map_err(|error| format!("could not read experiment history: {error}"))
+}
+
+#[tauri::command]
+async fn compare_experiment(
+    app: tauri::AppHandle,
+    output_dir: String,
+    experiment_id: String,
+) -> Result<Value, String> {
+    let root = Path::new(&output_dir)
+        .canonicalize()
+        .map_err(|error| format!("cannot access experiment folder: {error}"))?;
+    if !root.is_dir() || experiment_id.is_empty() || experiment_id.len() > 128 {
+        return Err("invalid experiment comparison request".into());
+    }
+    let root_text = root
+        .to_str()
+        .ok_or("experiment path must be valid Unicode")?;
+    cli_json(
+        &app,
+        &[
+            "compare",
+            "--output",
+            root_text,
+            "--experiment",
+            &experiment_id,
+        ],
+    )
+    .await
+}
+
+#[tauri::command]
+fn read_report(output_dir: String, experiment_id: String) -> Result<Value, String> {
+    let root = Path::new(&output_dir)
+        .canonicalize()
+        .map_err(|error| format!("cannot access experiment folder: {error}"))?;
+    let report_path = root.join("optimization.json");
+    let report_path = report_path
+        .canonicalize()
+        .map_err(|error| format!("could not locate optimization report: {error}"))?;
+    if !report_path.starts_with(&root) {
+        return Err("report path escapes the selected experiment folder".into());
+    }
+    let metadata = std::fs::metadata(&report_path)
+        .map_err(|error| format!("could not inspect report: {error}"))?;
+    if !metadata.is_file() || metadata.len() > 16 * 1024 * 1024 {
+        return Err("report must be a regular file no larger than 16 MiB".into());
+    }
+    let bytes =
+        std::fs::read(report_path).map_err(|error| format!("could not read report: {error}"))?;
+    let report: Value =
+        serde_json::from_slice(&bytes).map_err(|error| format!("invalid report JSON: {error}"))?;
+    if report.get("experiment_id").and_then(Value::as_str) != Some(&experiment_id) {
+        return Err("report experiment ID does not match the selected history record".into());
+    }
+    Ok(report)
+}
+
+#[tauri::command]
+fn export_report(
+    output_dir: String,
+    experiment_id: String,
+    destination: String,
+) -> Result<(), String> {
+    let report = read_report(output_dir, experiment_id)?;
+    let destination = PathBuf::from(destination);
+    let parent = destination
+        .parent()
+        .ok_or("export destination requires a parent folder")?
+        .canonicalize()
+        .map_err(|error| format!("cannot access export folder: {error}"))?;
+    let name = destination
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or("export destination requires a file name")?;
+    let destination = parent.join(name);
+    if std::fs::symlink_metadata(&destination)
+        .map(|metadata| metadata.file_type().is_symlink())
+        .unwrap_or(false)
+    {
+        return Err("export destination cannot be a symbolic link".into());
+    }
+    let bytes = serde_json::to_vec_pretty(&report)
+        .map_err(|error| format!("could not serialize report: {error}"))?;
+    std::fs::write(destination, bytes).map_err(|error| format!("could not export report: {error}"))
+}
+
+#[tauri::command]
+async fn run_optimization(
+    app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
+    request: OptimizationRequest,
+) -> Result<Value, String> {
+    if request.max_candidates == 0 || request.max_candidates > 40 {
+        return Err("candidate budget must be between 1 and 40".into());
+    }
+    let model = canonical_file(&request.model, "ONNX model")?;
+    let dataset = Path::new(&request.dataset)
+        .canonicalize()
+        .map_err(|error| format!("cannot access dataset: {error}"))?;
+    let calibration = canonical_file(&request.calibration, "calibration contract")?;
+    let validation = canonical_file(&request.validation, "held-out manifest")?;
+    let preprocess = canonical_file(&request.preprocess, "input contract")?;
+    let output = PathBuf::from(&request.output);
+    std::fs::create_dir_all(&output)
+        .map_err(|error| format!("cannot create output folder: {error}"))?;
+    let output = output
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve output folder: {error}"))?;
+    let cancel_marker = output.join(format!(".quantforge-cancel-{}.flag", std::process::id()));
+    let _ = std::fs::remove_file(&cancel_marker);
+    let candidates = request.candidates.trim();
+    if candidates.is_empty() {
+        return Err("select at least one candidate family".into());
+    }
+    let executable = cli_path(&app)?;
+    let command = if request.autopilot {
+        "autopilot"
+    } else {
+        "optimize"
+    };
+    let mut child_command = Command::new(executable);
+    child_command
+        .args([command, "--model"])
+        .arg(model)
+        .args(["--dataset"])
+        .arg(dataset)
+        .args(["--calibration"])
+        .arg(calibration)
+        .args(["--validation"])
+        .arg(validation)
+        .args(["--preprocess"])
+        .arg(preprocess)
+        .args([
+            "--metric",
+            "top1-accuracy",
+            "--candidates",
+            candidates,
+            "--max-candidates",
+        ])
+        .arg(request.max_candidates.to_string())
+        .args([
+            "--max-size",
+            &request.max_size,
+            "--max-accuracy-loss",
+            &request.max_accuracy_loss,
+            "--output",
+        ])
+        .arg(output)
+        .args(["--cancel-file"])
+        .arg(&cancel_marker)
+        .arg("--json")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    {
+        let active = state.active.lock().await;
+        if active.is_some() {
+            return Err("an optimization process is already active".into());
+        }
+    }
+    let mut child = child_command
+        .spawn()
+        .map_err(|error| format!("could not launch QuantForge CLI: {error}"))?;
+    let stdout = child.stdout.take().ok_or("CLI stdout was not captured")?;
+    let stderr = child.stderr.take().ok_or("CLI stderr was not captured")?;
+    let stdout_task = tokio::spawn(async move {
+        let mut reader = stdout;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.map(|_| bytes)
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut reader = stderr;
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.map(|_| bytes)
+    });
+    *state.active.lock().await = Some(child);
+    *state.cancel_marker.lock().await = Some(cancel_marker.clone());
+    let status = loop {
+        let status = {
+            let mut active = state.active.lock().await;
+            match active.as_mut() {
+                Some(child) => child
+                    .try_wait()
+                    .map_err(|error| format!("could not monitor optimizer: {error}"))?,
+                None => return Err("optimizer process state was cleared unexpectedly".into()),
+            }
+        };
+        if let Some(status) = status {
+            break status;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    state.active.lock().await.take();
+    state.cancel_marker.lock().await.take();
+    let was_cancelled = cancel_marker.is_file();
+    let _ = std::fs::remove_file(&cancel_marker);
+    let stdout = stdout_task
+        .await
+        .map_err(|error| format!("CLI output task failed: {error}"))?
+        .map_err(|error| format!("could not read CLI output: {error}"))?;
+    let stderr = stderr_task
+        .await
+        .map_err(|error| format!("CLI diagnostics task failed: {error}"))?
+        .map_err(|error| format!("could not read CLI diagnostics: {error}"))?;
+    if was_cancelled {
+        return Err("optimization cancelled by user".into());
+    }
+    if !status.success() {
+        return Err(String::from_utf8_lossy(&stderr).trim().to_owned());
+    }
+    serde_json::from_slice(&stdout)
+        .map_err(|error| format!("optimizer returned invalid JSON: {error}"))
+}
+
+#[tauri::command]
+async fn cancel_optimization(state: State<'_, DesktopState>) -> Result<(), String> {
+    let marker = state.cancel_marker.lock().await;
+    if let Some(path) = marker.as_ref() {
+        std::fs::write(path, b"cancel")
+            .map_err(|error| format!("could not request cooperative cancellation: {error}"))?;
+        Ok(())
+    } else {
+        Err("no optimization is currently active".into())
+    }
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .manage(DesktopState::default())
+        .invoke_handler(tauri::generate_handler![
+            hardware_profile,
+            inspect_model,
+            list_experiments,
+            compare_experiment,
+            read_report,
+            export_report,
+            run_optimization,
+            cancel_optimization
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run QuantForge desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{export_report, read_report};
+    use std::{fs, path::PathBuf};
+
+    fn temp_dir() -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "quantforge-desktop-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ))
+    }
+
+    #[test]
+    fn reads_and_exports_only_the_matching_experiment_report() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("optimization.json"),
+            br#"{"experiment_id":"run-1","comparison":{"selected_candidate_id":"baseline"}}"#,
+        )
+        .unwrap();
+        let report = read_report(root.to_string_lossy().into_owned(), "run-1".into()).unwrap();
+        assert_eq!(report["comparison"]["selected_candidate_id"], "baseline");
+        assert!(read_report(root.to_string_lossy().into_owned(), "other".into()).is_err());
+        let destination = root.join("export.json");
+        export_report(
+            root.to_string_lossy().into_owned(),
+            "run-1".into(),
+            destination.to_string_lossy().into_owned(),
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(destination).unwrap()).unwrap(),
+            report
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+}

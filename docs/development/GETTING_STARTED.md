@@ -1,11 +1,11 @@
 # Getting started (development plan)
 
-**Current status:** The Windows x64 Rust CLI runs baseline evaluation and serial CPU benchmarking, static QDQ and dynamic INT8 candidate generation, candidate constraints/comparison, persisted experiments, and deterministic Autopilot searches. Dataset support includes the pinned UCI Optdigits adapter and a narrow manifest-backed single-input float32 adapter with shared `Scale` preprocessing. The Tauri desktop application and distributable Windows desktop package have not been scaffolded or verified yet.
+**Current status:** The Windows x64 Rust CLI runs baseline evaluation and serial CPU benchmarking, static QDQ and dynamic INT8 candidate generation, candidate constraints/comparison, persisted experiments, and deterministic Autopilot searches. Dataset support includes the pinned UCI Optdigits adapter and a narrow manifest-backed single-input float32 adapter with shared `Scale` preprocessing. An initial Tauri + React desktop scaffold is present and its frontend, Rust backend, and Windows release build have passed local checks. An NSIS installer was generated, but its silent installation could not be tested because Windows failed to start the installer with an “Illegal System DLL Relocation” error. Installed worker discovery, interactive workflows, and clean-machine behavior remain unverified.
 
 ## Prerequisites
 
 - Windows 10/11 x64, Rust stable + Cargo (MSVC target), CMake 3.21+, Visual Studio 2022 C++ x64 tools, Node.js and npm for the planned desktop app.
-- WebView2 and Tauri build prerequisites will be required after desktop scaffolding is added.
+- WebView2 runtime and Tauri build prerequisites are required for the desktop application.
 - Python build environment for bundling quantization worker (not required for end users).
 - Run `scripts/Provision-WindowsNative.ps1` to retrieve and checksum the pinned ONNX Runtime 1.30.0 CPU SDK. The worker vendors nlohmann/json 3.12.0 under its MIT license.
 

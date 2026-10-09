@@ -1,0 +1,191 @@
+import { invoke } from "@tauri-apps/api/core";
+import { open, save } from "@tauri-apps/plugin-dialog";
+import {
+  Activity, ArrowDownToLine, ArrowRight, ChartNoAxesCombined, Check, ChevronDown,
+  CircleAlert, Cpu, Database, FileBox, FilePlus2, Gauge, HardDrive, LayoutDashboard,
+  LoaderCircle, Play, Radar, RefreshCw, Search, Settings2, ShieldCheck, SlidersHorizontal,
+  Square, X,
+} from "lucide-react";
+import { useCallback, useEffect, useId, useMemo, useState } from "react";
+
+type View = "Overview" | "Models" | "Autopilot" | "Benchmarks" | "Reports";
+type Hardware = {
+  cpu_vendor: string | null; cpu_model: string | null; physical_cores: number | null;
+  logical_processors: number; avx2: boolean; avx512: string[]; vnni: string[];
+  installed_memory_bytes: number | null; available_memory_bytes: number | null;
+  windows_version: string | null;
+};
+type Experiment = {
+  id: string; status: string; created_at_unix_ms: number; updated_at_unix_ms: number;
+  configuration: Record<string, unknown>; source_model_sha256: string;
+  validation_manifest_sha256: string; calibration_manifest_sha256: string | null;
+};
+type Candidate = Record<string, unknown> & {
+  candidate_id?: string; state?: string; accuracy?: number; median_latency_ms?: number;
+  p95_latency_ms?: number; artifact_bytes?: number; rejection_reasons?: string[];
+};
+type OptimizationRequest = {
+  model: string; dataset: string; calibration: string; validation: string;
+  preprocess: string; output: string; candidates: string; max_candidates: number;
+  max_accuracy_loss: string; max_size: string; autopilot: boolean;
+};
+const navigation: { name: View; icon: typeof LayoutDashboard; caption: string }[] = [
+  { name: "Overview", icon: LayoutDashboard, caption: "Workspace" },
+  { name: "Models", icon: FileBox, caption: "Library" },
+  { name: "Autopilot", icon: Radar, caption: "Experiments" },
+  { name: "Benchmarks", icon: ChartNoAxesCombined, caption: "Measurements" },
+  { name: "Reports", icon: FilePlus2, caption: "Exports" },
+];
+const emptyRequest: OptimizationRequest = {
+  model: "", dataset: "", calibration: "", validation: "", preprocess: "", output: "",
+  candidates: "baseline,static-int8,dynamic-int8", max_candidates: 12,
+  max_accuracy_loss: "1pp", max_size: "256MiB", autopilot: true,
+};
+const fmtBytes = (value?: number | null) => value == null ? "—" : `${(value / 1073741824).toFixed(1)} GB`;
+const fmtMetric = (value?: number) => value == null || !Number.isFinite(value) ? "—" : value.toFixed(4);
+const fmtTime = (value: number) => new Date(value).toLocaleString();
+
+export default function App() {
+  const [view, setView] = useState<View>("Overview");
+  const [hardware, setHardware] = useState<Hardware | null>(null);
+  const [workspace, setWorkspace] = useState(localStorage.getItem("qf-workspace") ?? "");
+  const [experiments, setExperiments] = useState<Experiment[]>([]);
+  const [selectedModel, setSelectedModel] = useState("");
+  const [modelInspection, setModelInspection] = useState<Record<string, unknown> | null>(null);
+  const [request, setRequest] = useState<OptimizationRequest>(emptyRequest);
+  const [running, setRunning] = useState(false);
+  const [activeReport, setActiveReport] = useState<Record<string, unknown> | null>(null);
+  const [comparison, setComparison] = useState<{ comparison?: { selected_candidate_id?: string | null }; candidates?: Candidate[] } | null>(null);
+  const [search, setSearch] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+
+  const refresh = useCallback(async () => {
+    setError("");
+    try {
+      const detected = await invoke<Hardware>("hardware_profile");
+      setHardware(detected);
+      if (workspace) {
+        const rows = await invoke<Experiment[]>("list_experiments", { outputDir: workspace });
+        setExperiments(rows);
+      }
+    } catch (cause) { setError(String(cause)); }
+  }, [workspace]);
+  useEffect(() => { void refresh(); }, [refresh]);
+  useEffect(() => { localStorage.setItem("qf-workspace", workspace); }, [workspace]);
+
+  const choosePath = async (options: Parameters<typeof open>[0]) => {
+    const selected = await open(options);
+    return Array.isArray(selected) ? selected[0] ?? "" : selected ?? "";
+  };
+  const pickWorkspace = async () => {
+    const path = await choosePath({ directory: true, multiple: false, title: "Choose experiment folder" });
+    if (path) setWorkspace(path);
+  };
+  const inspect = async (path = selectedModel) => {
+    if (!path) return;
+    setBusy(true); setError(""); setModelInspection(null);
+    try {
+      const result = await invoke<Record<string, unknown>>("inspect_model", { modelPath: path });
+      setModelInspection(result); setNotice("Model inspection completed using ONNX Runtime CPU.");
+    } catch (cause) { setError(String(cause)); }
+    finally { setBusy(false); }
+  };
+  const run = async () => {
+    setError(""); setNotice(""); setRunning(true); setActiveReport(null);
+    try {
+      const result = await invoke<Record<string, unknown>>("run_optimization", { request });
+      setActiveReport(result); setWorkspace(request.output); setNotice("Experiment finished. Measurements below came from the QuantForge workers.");
+      setExperiments(await invoke<Experiment[]>("list_experiments", { outputDir: request.output }));
+      setView("Reports");
+    } catch (cause) { setError(String(cause)); }
+    finally { setRunning(false); void refresh(); }
+  };
+  const cancel = async () => {
+    try { await invoke("cancel_optimization"); setNotice("Cancellation requested. The active worker process tree is being stopped."); }
+    catch (cause) { setError(String(cause)); }
+  };
+  const loadComparison = async (id: string) => {
+    if (!workspace || !id) return;
+    setBusy(true); setError("");
+    try {
+      setComparison(await invoke("compare_experiment", { outputDir: workspace, experimentId: id }));
+    } catch (cause) { setError(String(cause)); }
+    finally { setBusy(false); }
+  };
+  const loadReport = async (id: string) => {
+    if (!workspace || !id) return;
+    setBusy(true); setError("");
+    try { setActiveReport(await invoke("read_report", { outputDir: workspace, experimentId: id })); }
+    catch (cause) { setError(String(cause)); }
+    finally { setBusy(false); }
+  };
+  const exportReport = async () => {
+    if (!activeReport) return;
+    const path = await save({ title: "Export reproducibility report", defaultPath: "quantforge-report.json", filters: [{ name: "JSON report", extensions: ["json"] }] });
+    if (!path) return;
+    try {
+      await invoke("export_report", { outputDir: workspace, experimentId: String(activeReport.experiment_id), destination: path });
+      setNotice(`Report exported to ${path}`);
+    } catch (cause) { setError(String(cause)); }
+  };
+  const filteredExperiments = useMemo(() => experiments.filter((row) => row.id.toLowerCase().includes(search.toLowerCase())), [experiments, search]);
+  const updateRequest = (key: keyof OptimizationRequest, value: string | number | boolean) => setRequest((current) => ({ ...current, [key]: value }));
+
+  return <div className="app-shell">
+    <aside className="sidebar">
+      <div className="brand"><div className="brand-mark"><Activity size={18} strokeWidth={2.4} /></div><div><strong>QUANTFORGE</strong><span>CPU OPTIMIZATION</span></div></div>
+      <div className="nav-label">WORKSPACE</div>
+      <nav aria-label="Main navigation">{navigation.map(({ name, icon: Icon, caption }) => <button type="button" key={name} className={`nav-item ${view === name ? "active" : ""}`} onClick={() => setView(name)}><Icon size={17} /><span>{name}</span><small>{caption}</small>{view === name && <span className="nav-indicator" />}</button>)}</nav>
+      <div className="sidebar-spacer" />
+      <button type="button" className="workspace-picker" onClick={() => void pickWorkspace()}><Database size={16} /><span><b>EXPERIMENT STORE</b><small>{workspace ? workspace.split(/[\\/]/).at(-1) : "Choose a folder"}</small></span><ChevronDown size={14} /></button>
+      <div className="sidebar-footer"><span className="online-dot" /> OFFLINE · LOCAL ONLY <span className="version">0.1.0</span></div>
+    </aside>
+
+    <main className="main-area">
+      <header className="topbar"><div className="breadcrumb"><span>QUANTFORGE</span><ArrowRight size={12} /><b>{view.toUpperCase()}</b></div><div className="top-actions"><span className="runtime"><span className="online-dot" /> ONNX RUNTIME · CPU</span><button type="button" className="icon-button" aria-label="Refresh workspace" onClick={() => void refresh()}><RefreshCw size={16} /></button></div></header>
+      <div className="content">
+        {error && <div role="alert" className="alert error"><CircleAlert size={17} /><span>{error}</span><button type="button" onClick={() => setError("")} aria-label="Dismiss error"><X size={15} /></button></div>}
+        {notice && <div role="status" className="alert success"><Check size={16} /><span>{notice}</span><button type="button" onClick={() => setNotice("")} aria-label="Dismiss message"><X size={15} /></button></div>}
+        {view === "Overview" && <Overview hardware={hardware} experiments={filteredExperiments} search={search} setSearch={setSearch} onNavigate={setView} onOpenExperiment={(id) => { void loadReport(id); setView("Reports"); }} onChooseWorkspace={() => void pickWorkspace()} />}
+        {view === "Models" && <section><PageHeading eyebrow="MODEL LIBRARY" title="Models" detail="Inspect ONNX graphs with the bundled CPU runtime before starting an experiment." /><div className="panel model-import"><div className="import-icon"><FileBox size={24} /></div><div className="import-copy"><h3>{selectedModel ? selectedModel.split(/[\\/]/).at(-1) : "Import an ONNX model"}</h3><p>{selectedModel || "Select a local .onnx file. Model contents stay on this machine."}</p></div><button type="button" className="pill secondary" onClick={async () => { const path = await choosePath({ multiple: false, title: "Import ONNX model", filters: [{ name: "ONNX model", extensions: ["onnx"] }] }); if (path) { setSelectedModel(path); setModelInspection(null); } }}><FilePlus2 size={15} /> Browse</button><button type="button" className="pill primary" disabled={!selectedModel || busy} onClick={() => void inspect()}>{busy ? <LoaderCircle className="spin" size={15} /> : <ShieldCheck size={15} />} Validate model</button></div>{modelInspection && <JsonPanel title="ONNX Runtime inspection" value={modelInspection} />}</section>}
+        {view === "Autopilot" && <section><PageHeading eyebrow="DETERMINISTIC SEARCH" title="Autopilot" detail="Run the production optimizer against a held-out dataset and a separate calibration contract." /><div className="autopilot-layout"><div className="panel form-panel"><div className="panel-title"><div><h3>Experiment inputs</h3><p>All paths are passed as separate arguments to the local CLI.</p></div><Settings2 size={17} /></div><label className="autopilot-toggle"><input type="checkbox" checked={request.autopilot} onChange={(event) => updateRequest("autopilot", event.target.checked)} /><span><b>Deterministic Autopilot search</b><small>Explore the configured candidate and CPU runtime grid.</small></span></label><PathField label="ONNX model" value={request.model} onBrowse={async () => updateRequest("model", await choosePath({ multiple: false, filters: [{ name: "ONNX model", extensions: ["onnx"] }] }))} /><PathField label="Dataset root or CSV" value={request.dataset} onBrowse={async () => updateRequest("dataset", await choosePath({ directory: true, multiple: false, title: "Choose dataset folder" }))} /><button type="button" className="csv-picker" onClick={async () => { const path = await choosePath({ multiple: false, title: "Choose validation CSV", filters: [{ name: "CSV dataset", extensions: ["csv"] }] }); if (path) updateRequest("dataset", path); }}>Choose a pinned-adapter CSV instead</button><div className="two-fields"><PathField label="Calibration contract" value={request.calibration} onBrowse={async () => updateRequest("calibration", await choosePath({ multiple: false, filters: [{ name: "JSON contract", extensions: ["json"] }] }))} /><PathField label="Held-out manifest" value={request.validation} onBrowse={async () => updateRequest("validation", await choosePath({ multiple: false, filters: [{ name: "JSON manifest", extensions: ["json"] }] }))} /></div><PathField label="Input / preprocessing contract" value={request.preprocess} onBrowse={async () => updateRequest("preprocess", await choosePath({ multiple: false, filters: [{ name: "JSON contract", extensions: ["json"] }] }))} /><PathField label="Experiment output folder" value={request.output} onBrowse={async () => updateRequest("output", await choosePath({ directory: true, multiple: false, title: "Choose experiment output folder" }))} /><div className="two-fields"><label className="field"><span>Candidate families</span><input value={request.candidates} onChange={(e) => updateRequest("candidates", e.target.value)} /></label><label className="field"><span>Candidate budget</span><input type="number" min={1} max={40} value={request.max_candidates} onChange={(e) => updateRequest("max_candidates", Number(e.target.value))} /></label></div><div className="two-fields"><label className="field"><span>Maximum accuracy loss</span><input value={request.max_accuracy_loss} onChange={(e) => updateRequest("max_accuracy_loss", e.target.value)} /></label><label className="field"><span>Maximum artifact size</span><input value={request.max_size} onChange={(e) => updateRequest("max_size", e.target.value)} /></label></div><div className="form-footnote"><ShieldCheck size={14} /> Absolute percentage-point tolerance · measured median latency objective</div><div className="form-actions"><button type="button" className="pill primary large" disabled={running || !request.model || !request.dataset || !request.calibration || !request.validation || !request.preprocess || !request.output} onClick={() => void run()}>{running ? <><LoaderCircle className="spin" size={16} /> Running experiment</> : <><Play size={15} fill="currentColor" /> Start {request.autopilot ? "Autopilot" : "optimization"}</>}</button>{running && <button type="button" className="pill danger" onClick={() => void cancel()}><Square size={13} fill="currentColor" /> Cancel</button>}</div></div><div className="panel search-panel"><div className="radar-art"><div className="radar-ring ring-one" /><div className="radar-ring ring-two" /><div className="radar-center"><Radar size={25} /></div><i className="radar-point point-a" /><i className="radar-point point-b" /></div><div className="search-note"><span className="eyebrow">SUPPORTED SEARCH SPACE</span><p>FP32 baseline</p><p>Static INT8 · QDQ</p><p>Dynamic INT8</p><p>Graph levels · CPU thread profiles</p><div className="divider" /><small>One candidate is benchmarked at a time. Unsupported candidates remain visible and cannot be selected.</small></div></div></div></section>}
+        {view === "Benchmarks" && <section><PageHeading eyebrow="MEASUREMENTS" title="Benchmarks" detail="Compare persisted candidate results from a completed experiment." /><div className="toolbar"><label className="select-wrap"><Database size={15} /><select aria-label="Experiment" defaultValue="" onChange={(event) => void loadComparison(event.target.value)}><option value="" disabled>Select experiment</option>{experiments.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.status}</option>)}</select><ChevronDown size={14} /></label>{busy && <LoaderCircle className="spin muted" size={16} />}</div>{comparison ? <ComparisonTable comparison={comparison} /> : <EmptyState icon={Gauge} title="No comparison loaded" detail="Choose an experiment to inspect measured latency, accuracy, size, and feasibility." />}</section>}
+        {view === "Reports" && <section><PageHeading eyebrow="REPRODUCIBILITY" title="Reports" detail="Open or export the persisted JSON evidence for an experiment." /><div className="toolbar"><label className="select-wrap"><FileBox size={15} /><select aria-label="Report experiment" defaultValue="" onChange={(event) => void loadReport(event.target.value)}><option value="" disabled>Select experiment</option>{experiments.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.status}</option>)}</select><ChevronDown size={14} /></label><button type="button" className="pill secondary" disabled={!activeReport} onClick={() => void exportReport()}><ArrowDownToLine size={15} /> Export JSON</button></div>{activeReport ? <JsonPanel title="Experiment report · persisted evidence" value={activeReport} /> : <EmptyState icon={FilePlus2} title="No report selected" detail="Select an experiment with an optimization.json report or finish a run." />}</section>}
+      </div>
+    </main>
+  </div>;
+}
+
+function PageHeading({ eyebrow, title, detail }: { eyebrow: string; title: string; detail: string }) {
+  return <div className="page-heading"><span className="eyebrow">{eyebrow}</span><h1>{title}</h1><p>{detail}</p></div>;
+}
+function PathField({ label, value, onBrowse }: { label: string; value: string; onBrowse: () => void }) {
+  const id = useId();
+  return <div className="path-field"><label htmlFor={id}>{label}</label><div><input id={id} readOnly value={value} placeholder="Choose a file or folder" /><button type="button" onClick={onBrowse} aria-label={`Browse ${label}`}><Search size={14} /></button></div></div>;
+}
+function JsonPanel({ title, value }: { title: string; value: unknown }) {
+  return <div className="panel json-panel"><div className="panel-title"><div><h3>{title}</h3><p>Source: QuantForge local backend</p></div><span className="tag">JSON</span></div><pre>{JSON.stringify(value, null, 2)}</pre></div>;
+}
+function Overview({ hardware, experiments, search, setSearch, onNavigate, onOpenExperiment, onChooseWorkspace }: {
+  hardware: Hardware | null; experiments: Experiment[]; search: string; setSearch: (value: string) => void;
+  onNavigate: (view: View) => void; onOpenExperiment: (id: string) => void; onChooseWorkspace: () => void;
+}) {
+  const completed = experiments.filter((item) => item.status === "succeeded").length;
+  return <section><PageHeading eyebrow="LOCAL OPTIMIZATION WORKSPACE" title="Overview" detail="Measure what your model does on this machine. Every result is recorded locally." /><div className="metric-grid"><Metric icon={Cpu} label="CPU" value={hardware?.cpu_model ?? "Detecting host…"} detail={`${hardware?.physical_cores ?? "—"} physical · ${hardware?.logical_processors ?? "—"} logical cores`} /><Metric icon={Activity} label="INSTRUCTION SET" value={hardware?.avx2 ? "AVX2 available" : "AVX2 unavailable"} detail={`${hardware?.avx512?.length ?? 0} AVX-512 flags · ${hardware?.vnni?.length ?? 0} VNNI flags`} /><Metric icon={HardDrive} label="MEMORY" value={fmtBytes(hardware?.available_memory_bytes)} detail={`${fmtBytes(hardware?.installed_memory_bytes)} installed`} /><Metric icon={Database} label="EXPERIMENTS" value={String(experiments.length)} detail={`${completed} succeeded in selected store`} /></div><div className="overview-grid"><div className="panel history-panel"><div className="panel-title"><div><h3>Recent experiments</h3><p>Loaded from the selected SQLite experiment store.</p></div><div className="history-tools"><label className="history-search"><Search size={13} /><input aria-label="Search experiments" placeholder="Search ID" value={search} onChange={(event) => setSearch(event.target.value)} /></label><button type="button" className="text-button" onClick={() => onNavigate("Benchmarks")}>View benchmarks <ArrowRight size={14} /></button></div></div>{!experiments.length ? <EmptyState icon={Database} title="No experiment history" detail="Choose a folder containing experiments.sqlite or start an experiment." action={onChooseWorkspace} actionLabel="Choose store" /> : <><div className="table-head"><span>EXPERIMENT</span><span>STATUS</span><span>UPDATED</span><span /></div>{experiments.slice(0, 6).map((item) => <button type="button" className="history-row" key={item.id} onClick={() => onOpenExperiment(item.id)}><span className="mono">{item.id}</span><Status value={item.status} /><time>{fmtTime(item.updated_at_unix_ms)}</time><ArrowRight size={14} /></button>)}</>}</div><div className="panel quick-panel"><div className="panel-title"><div><h3>Quick start</h3><p>Start with a real model and a reproducible dataset contract.</p></div><SlidersHorizontal size={17} /></div><button type="button" className="quick-action" onClick={() => onNavigate("Models")}><span className="quick-icon"><FileBox size={17} /></span><span><b>Inspect a model</b><small>Read ONNX graph metadata</small></span><ArrowRight size={15} /></button><button type="button" className="quick-action" onClick={() => onNavigate("Autopilot")}><span className="quick-icon"><Radar size={17} /></span><span><b>Run Autopilot</b><small>Search measured candidates</small></span><ArrowRight size={15} /></button><div className="offline-note"><span className="online-dot" /> Models and reports stay on this device.</div></div></div><div className="bottom-line"><span>HOST PROFILE</span><b>{hardware?.cpu_vendor ?? "—"} · {hardware?.windows_version ?? "Windows host"}</b><span className="line" /><span>EXECUTION PROVIDER</span><b>CPUExecutionProvider</b></div></section>;
+}
+function Metric({ icon: Icon, label, value, detail }: { icon: typeof Cpu; label: string; value: string; detail: string }) {
+  return <div className="panel metric-card"><div className="metric-label"><Icon size={15} /><span>{label}</span></div><strong title={value}>{value}</strong><small>{detail}</small></div>;
+}
+function Status({ value }: { value: string }) {
+  const normalized = value.toLowerCase();
+  return <span className={`status status-${normalized}`}><i />{value}</span>;
+}
+function EmptyState({ icon: Icon, title, detail, action, actionLabel }: { icon: typeof Gauge; title: string; detail: string; action?: () => void; actionLabel?: string }) {
+  return <div className="empty-state"><Icon size={22} /><b>{title}</b><p>{detail}</p>{action && <button type="button" className="pill secondary" onClick={action}>{actionLabel}</button>}</div>;
+}
+function ComparisonTable({ comparison }: { comparison: { comparison?: { selected_candidate_id?: string | null }; candidates?: Candidate[] } }) {
+  const candidates = comparison.candidates ?? [];
+  return <div className="panel comparison-panel"><div className="panel-title"><div><h3>Candidate comparison</h3><p>Only candidates with complete evidence are eligible for selection.</p></div><span className="winner-tag"><Check size={13} /> Winner · {comparison.comparison?.selected_candidate_id ?? "None feasible"}</span></div><div className="comparison-table"><div className="table-head"><span>CANDIDATE</span><span>STATE</span><span>TOP-1</span><span>MEDIAN</span><span>P95</span><span>ARTIFACT</span></div>{candidates.map((candidate, index) => <div className="candidate-row" key={String(candidate.candidate_id ?? index)}><span className="mono candidate-name">{candidate.candidate_id ?? "unknown"}</span><Status value={String(candidate.state ?? "unknown")} /><span className="mono">{fmtMetric(candidate.accuracy)}</span><span className="mono">{candidate.median_latency_ms == null ? "—" : `${fmtMetric(candidate.median_latency_ms)} ms`}</span><span className="mono">{candidate.p95_latency_ms == null ? "—" : `${fmtMetric(candidate.p95_latency_ms)} ms`}</span><span className="mono">{candidate.artifact_bytes == null ? "—" : `${(candidate.artifact_bytes / 1048576).toFixed(2)} MiB`}</span></div>)}</div></div>;
+}

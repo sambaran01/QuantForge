@@ -1,12 +1,12 @@
 # STATE.md — QuantForge current project state
 
 **Last reviewed:** 2026-10-10
-**Phase:** 2 — quantization
-**Overall status:** M0 Windows foundation acceptance is locally verified. Baseline inference, benchmarking, persistence, artifact indexing/recovery, shared `InputContractV1`, static/dynamic quantization workers, candidate comparison and multi-candidate `optimize`/bounded `autopilot` commands support the pinned UCI Optdigits adapter. Autopilot uses deterministic model-family/thread-count/graph-level grids by default, experiment and candidate deadlines, cancellation, persisted measurements and SQLite comparison. With no explicit thread list, Autopilot uses bounded profiles derived from physical/logical processor counts; `optimize` keeps a single thread and graph level by default. Dynamic INT8 is explicitly unsupported on the pinned MNIST graph and positively verified end-to-end on a known-quantizable MatMul fixture. Windows hardware data and available ORT providers are recorded; CPU thread configurations are bounded to available processors and all configuration benchmarks run serially. Manifest-backed single-input float32 optimization now runs baseline, static QDQ, dynamic INT8, persisted comparison and `compare` reload with consistent deterministic `Scale` preprocessing for calibration and validation. Other preprocessing operations, tensor types, multi-input models, other execution providers, desktop and Windows packaging remain incomplete.
-**Latest verified implementation commit:** `2f18c65` — `test(autopilot): verify persisted comparison reload`.
+**Phase:** Desktop application (initial scaffold)
+**Overall status:** Windows CLI optimization foundation remains verified. A new Tauri 2 + React + TypeScript desktop scaffold now provides Overview, Models, Autopilot, Benchmarks and Reports views backed by existing local CLI/store/hardware APIs. Desktop backend supports model inspection, experiment listing, optimization/autopilot launch, cooperative cancellation, comparison, and report read/export. This is an initial functional slice; interactive runtime workflows, progress streaming, packaged worker discovery from an installed bundle, and full clean-machine validation remain unverified. The Tauri NSIS bundle was produced locally, but packaging is not considered complete.
+**Latest verified implementation commit:** `e9491fa` — `feat(store): list completed experiment history` (desktop work is currently uncommitted).
 
-**Current milestone:** Optimization engine integration (partial; acceptance criteria are not yet complete).
-**Next executable task:** Start the Tauri + React application with real model inspection and experiment listing. The repository has no desktop scaffold; Node/npm exist, but local caches contain no React or Tauri dependencies, and `cmake`/`cl` are not exposed in this shell (the VS 2022 installation directory is present). Provision or locate the Windows desktop build dependencies before claiming a buildable UI. Keep unsupported preprocessing explicitly rejected until evaluation/calibration parity exists.
+**Current milestone:** Desktop application and Windows packaging (partial; optimization workflow completion criteria and release acceptance are not yet met).
+**Next executable task:** Exercise the NSIS package in an isolated install location and verify that its resource layout exposes the CLI, native worker/DLLs, and quantization worker to the CLI's executable-relative discovery; then test model inspection and an actual small optimization from the installed app. Add progress reporting and fix any discovered packaging gaps. Keep unsupported preprocessing explicitly rejected until evaluation/calibration parity exists.
 
 ## Verified implementation and checks
 
@@ -83,12 +83,12 @@
 
 ## Not yet implemented
 
-- [ ] Tauri desktop app.
+- [ ] Complete Tauri desktop runtime integration, including verified installed-resource worker discovery, progress streaming, and real model/experiment workflows.
 - [ ] Connect general dataset manifests/adapters to evaluation and quantization (UCI baseline adapter still reads only the official test CSV file).
 - [ ] Generalized static calibration dataset adapters and held-out accuracy integration; the current static input contract accepts fixed-shape float32 tensor files, and conversion alone does not establish candidate feasibility.
 - [x] Explicit CLI recovery action marks interrupted journal entries; age-gated digest-object sweep removes unindexed objects under a SQLite write transaction. Stale incoming files are intentionally preserved.
 - [ ] Baseline evaluator support for generic tasks and model formats, accuracy uncertainty reporting, candidate generation/evaluation/benchmark orchestration and Autopilot search (pinned-adapter candidate evaluation and comparison snapshot persistence exist).
-- [ ] Desktop UI and reports, installers and clean-machine release smoke tests.
+- [ ] Installer/clean-machine smoke tests for model import, installed worker discovery, experiment execution, cancellation, comparison, and export.
 
 ## Windows foundation verification status
 
@@ -172,6 +172,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-10 | Scale preprocessing parity for calibration and manifest evaluation | Windows format passed; warning-free Clippy passed; all 102 locked offline Rust workspace tests passed (33 Autopilot +1 deadline +13 CLI +55 core); locked offline release build passed; Python worker suite passed 11/11. The production optimize CLI integration used non-identity `scale` on raw validation rows and the calibration contract, and static/dynamic candidate evaluation, serial benchmarks, SQLite persistence/reload, and baseline selection all passed. Resize, flatten, imputation, multi-input and non-float32 manifest preprocessing remain unsupported. |
 | 2026-10-10 | Autopilot manifest-path integration | Windows format passed; warning-free Clippy passed; all 102 locked offline Rust workspace tests passed; locked offline release build passed. The production CLI integration ran both `optimize` and `autopilot` against the same scaled manifest/contract, real ONNX classifier, static/dynamic quantizers and native worker; Autopilot persisted three candidate results, selected the baseline, and `compare` reloaded the same three candidate snapshots and baseline winner from SQLite. |
 | 2026-10-10 | Completed experiment history API | Formatting, warning-free Clippy, all 102 locked offline Rust workspace tests and the locked offline release build passed. `ExperimentStore::list_all` returns completed and incomplete records newest first with stable ID tie-breaking; lifecycle regression verifies completed records remain visible after leaving recovery listings. Added for desktop history integration. |
+| 2026-10-10 | Initial Tauri desktop application and Windows NSIS bundle (uncommitted) | Frontend Biome lint passed cleanly; Vitest keyboard navigation across Overview, Models, Autopilot, Benchmarks and Reports passed (1/1); TypeScript typecheck and Vite build passed. Root Rust fmt and warning-free Clippy passed; all 103 locked offline workspace tests passed; locked offline release build passed. Desktop Rust fmt, warning-free Clippy, and its report read/export unit test passed; Tauri release build passed offline. `QuantForge.exe` launched and remained alive for a 10-second process smoke interval. `npm exec tauri build -- --bundles nsis` produced a 33.98 MiB x64 installer after correcting Cargo PATH and workspace path access. The bundled standalone worker's dynamic/static quantization smoke passed. A Python unit invocation passed 4 tests and skipped 7 because system Python lacks worker dependencies; the isolated package smoke supplied the relevant integration proof. Attempted silent installer startup failed before process creation with Windows “Illegal System DLL Relocation”; cause is not established. Installed resource discovery and UI interaction remain unverified, as do progress streaming and clean-machine WebView2 validation. |
 
 ## Updating this file
 

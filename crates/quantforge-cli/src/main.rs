@@ -126,6 +126,7 @@ Optimize options:
   --max-candidates COUNT     Default 40
   --time-budget DURATION     Default 30m; units s, m, h
   --candidate-timeout DURATION Default 10m per candidate worker stage
+  --cancel-file PATH         Desktop cooperative cancellation marker
   --intra-op-threads COUNT   Default 1; cannot exceed detected logical processors
   --thread-counts LIST       Serial sweep, for example 1,2,4; sorted and deduplicated
                               Autopilot defaults to 1 and bounded CPU profiles
@@ -247,6 +248,7 @@ fn autopilot_command(options: &[String]) -> Result<(), (u8, String)> {
 fn optimization_command(options: &[String], workflow: &str) -> Result<(), (u8, String)> {
     let mut config_args = Vec::new();
     let mut worker_override = None;
+    let mut cancellation_marker = None;
     let mut json_output = false;
     let mut index = 0;
     while index < options.len() {
@@ -263,6 +265,16 @@ fn optimization_command(options: &[String], workflow: &str) -> Result<(), (u8, S
                     .ok_or_else(|| (2, "--worker requires a path".into()))?;
                 if worker_override.replace(PathBuf::from(value)).is_some() {
                     return Err((2, "--worker was provided more than once".into()));
+                }
+                index += 2;
+            }
+            "--cancel-file" => {
+                let value = options
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| (2, "--cancel-file requires a path".to_owned()))?;
+                if cancellation_marker.replace(PathBuf::from(value)).is_some() {
+                    return Err((2, "--cancel-file was provided more than once".into()));
                 }
                 index += 2;
             }
@@ -287,13 +299,35 @@ fn optimization_command(options: &[String], workflow: &str) -> Result<(), (u8, S
     }
     let cancellation = quantforge_core::worker::CancellationToken::default();
     install_optimize_cancellation_handler(cancellation.clone()).map_err(|error| (3, error))?;
-    execute_optimization(
+    let watcher =
+        cancellation_marker.map(|path| watch_cancellation_file(path, cancellation.clone()));
+    let result = execute_optimization(
         &config,
         worker_override,
         json_output,
         &cancellation,
         workflow,
-    )
+    );
+    cancellation.cancel();
+    if let Some(watcher) = watcher {
+        let _ = watcher.join();
+    }
+    result
+}
+
+fn watch_cancellation_file(
+    path: PathBuf,
+    token: quantforge_core::worker::CancellationToken,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        while !token.is_cancelled() {
+            if path.is_file() {
+                token.cancel();
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    })
 }
 
 fn validate_tensor_calibration_contract(
@@ -2810,7 +2844,7 @@ fn inspect_command(options: &[String]) -> Result<(), (u8, String)> {
 
 #[cfg(test)]
 mod optimize_deadline_tests {
-    use super::ExperimentDeadline;
+    use super::{watch_cancellation_file, ExperimentDeadline};
     use quantforge_core::worker::CancellationToken;
     use std::thread;
     use std::time::Duration;
@@ -2823,5 +2857,24 @@ mod optimize_deadline_tests {
         assert!(token.is_cancelled());
         assert!(token.is_deadline_expired());
         drop(deadline);
+    }
+
+    #[test]
+    fn cancellation_marker_sets_shared_worker_token() {
+        let path = std::env::temp_dir().join(format!(
+            "quantforge-cancel-{}-{}.flag",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let token = CancellationToken::default();
+        let watcher = watch_cancellation_file(path.clone(), token.clone());
+        std::thread::sleep(Duration::from_millis(40));
+        std::fs::write(&path, b"cancel").unwrap();
+        watcher.join().unwrap();
+        assert!(token.is_cancelled());
+        let _ = std::fs::remove_file(path);
     }
 }

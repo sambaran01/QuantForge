@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "QuantForge",
+  "version": "0.1.0",
+  "identifier": "com.quantforge.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://127.0.0.1:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "QuantForge",
+        "width": 1440,
+        "height": 960,
+        "minWidth": 1100,
+        "minHeight": 720,
+        "resizable": true
+      }
+    ],
+    "security": { "csp": "default-src 'self'; img-src 'self' asset: data:; style-src 'self' 'unsafe-inline'; connect-src ipc: http://ipc.localhost" }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/icon.ico"],
+    "resources": {
+      "../../../target/release/quantforge.exe": "quantforge-cli.exe",
+      "../../../build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe": "quantforge-benchmark-worker.exe",
+      "../../../build/native/benchmark-worker/Release/onnxruntime.dll": "onnxruntime.dll",
+      "../../../build/native/benchmark-worker/Release/onnxruntime_providers_shared.dll": "onnxruntime_providers_shared.dll",
+      "../../../build/quantization-package/quantforge-quantization-worker/": "quantization-worker"
+    },
+    "windows": { "webviewInstallMode": { "type": "downloadBootstrapper" } }
+  }
+}

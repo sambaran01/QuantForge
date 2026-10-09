@@ -2,7 +2,7 @@
 
 ## Current target
 
-Windows x64: portable application directory or Tauri installer (`.exe` or `.msi`) with `QuantForge.exe`, benchmark worker, quantizer worker, ONNX Runtime DLLs and notices. CLI binary name `quantforge.exe`.
+Windows x64: an initial Tauri NSIS x64 installer can be built with `QuantForge.exe`, CLI, benchmark worker/runtime DLLs and quantizer worker resources. The installer artifact was generated locally (33.98 MiB), but Windows returned “Illegal System DLL Relocation” before a silent-install process started; installed launch and worker discovery are unverified. CLI binary name `quantforge.exe`.
 
 Linux x86-64 packages are deferred and are not part of current acceptance criteria. Preserve portable source and existing CI where practical.
 
