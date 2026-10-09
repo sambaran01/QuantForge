@@ -1,10 +1,9 @@
-//! Validates manifest-backed, already-preprocessed float32 tensor datasets.
-//!
-//! This deliberately narrow adapter does not execute preprocessing operations. A contract with
-//! operations must be handled by a dedicated adapter rather than silently interpreted as identity.
+//! Validates and prepares manifest-backed float32 tensor datasets.
 
 use crate::dataset::DatasetManifest;
-use crate::input_contract::{InputContractV1, TensorDimension, TensorElementType};
+use crate::input_contract::{
+    InputContractV1, PreprocessingOperation, TensorDimension, TensorElementType,
+};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -54,10 +53,12 @@ pub fn prepare_float32_dataset(
             "input element type must be float32",
         ));
     }
-    if !contract.preprocessing.operations.is_empty() {
-        return Err(TensorDatasetError::Unsupported(
-            "preprocessing operations are not implemented by the raw tensor adapter",
-        ));
+    for operation in &contract.preprocessing.operations {
+        if !matches!(operation, PreprocessingOperation::Scale { .. }) {
+            return Err(TensorDatasetError::Unsupported(
+                "only deterministic scale preprocessing is supported",
+            ));
+        }
     }
     let dimensions = tensor
         .shape
@@ -112,10 +113,20 @@ pub fn prepare_float32_dataset(
         input
             .read_exact(&mut bytes)
             .map_err(TensorDatasetError::Io)?;
-        if bytes.chunks_exact(4).any(|chunk| {
-            !f32::from_le_bytes(chunk.try_into().expect("four-byte chunk")).is_finite()
-        }) {
-            return Err(TensorDatasetError::NonFinite(sample.id.clone()));
+        for chunk in bytes.chunks_exact_mut(4) {
+            let mut value = f32::from_le_bytes(chunk.try_into().expect("four-byte chunk"));
+            if !value.is_finite() {
+                return Err(TensorDatasetError::NonFinite(sample.id.clone()));
+            }
+            for operation in &contract.preprocessing.operations {
+                if let PreprocessingOperation::Scale { multiplier, offset } = operation {
+                    value = value * (*multiplier as f32) + (*offset as f32);
+                    if !value.is_finite() {
+                        return Err(TensorDatasetError::NonFinite(sample.id.clone()));
+                    }
+                }
+            }
+            chunk.copy_from_slice(&value.to_le_bytes());
         }
         output.write_all(&bytes).map_err(TensorDatasetError::Io)?;
     }
@@ -246,12 +257,25 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unsupported_preprocessing_and_bad_sample_shapes() {
+    fn applies_scale_in_operation_order_and_rejects_unsupported_preprocessing() {
         let (root, manifest, mut contract) = fixture();
         contract.preprocessing.operations.push(
             crate::input_contract::PreprocessingOperation::Scale {
                 multiplier: 2.0,
-                offset: 0.0,
+                offset: 1.0,
+            },
+        );
+        let output = root.join("scaled.bin");
+        prepare_float32_dataset(&manifest, &contract, &root, &output).unwrap();
+        let values: Vec<f32> = fs::read(output)
+            .unwrap()
+            .chunks_exact(4)
+            .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        assert_eq!(values, [3.0, 5.0]);
+        contract.preprocessing.operations.push(
+            crate::input_contract::PreprocessingOperation::Flatten {
+                order: crate::input_contract::FeatureOrder::RowMajor,
             },
         );
         assert!(matches!(

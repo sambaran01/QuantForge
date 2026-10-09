@@ -94,6 +94,21 @@ class WorkerProtocolTests(unittest.TestCase):
             _validate_input_contract(unsupported, tensors, preprocessing, "fixture", "calibration")
         self.assertEqual(failure.exception.code, "INVALID_INPUT")
 
+    def test_static_calibration_scale_matches_float32_evaluation_semantics(self) -> None:
+        import numpy as np
+        sys.path.insert(0, str(WORKER.parent))
+        try:
+            from worker import _apply_calibration_preprocessing
+        finally:
+            sys.path.pop(0)
+        values = np.asarray([2.0, 4.0, 6.0], dtype=np.float32)
+        result = _apply_calibration_preprocessing(
+            values,
+            [{"op": "scale", "multiplier": 0.5, "offset": 0.0}],
+            "input",
+        )
+        np.testing.assert_array_equal(result, np.asarray([1.0, 2.0, 3.0], dtype=np.float32))
+
     def test_rejects_duplicate_json_keys(self) -> None:
         process, response = invoke(
             b'{"protocol_version":1,"protocol_version":1,"request_id":"duplicate",'

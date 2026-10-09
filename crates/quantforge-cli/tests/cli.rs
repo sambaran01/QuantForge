@@ -398,9 +398,9 @@ fn evaluate_tensors_runs_manifest_contract_through_native_inference_and_benchmar
     let output_dir = root.join("run");
     std::fs::create_dir_all(&inputs).expect("create input root");
     let bytes = [
-        1.0f32.to_le_bytes(),
         2.0f32.to_le_bytes(),
-        3.0f32.to_le_bytes(),
+        4.0f32.to_le_bytes(),
+        6.0f32.to_le_bytes(),
     ]
     .concat();
     std::fs::write(inputs.join("a.bin"), &bytes).expect("write tensor row");
@@ -441,7 +441,12 @@ fn evaluate_tensors_runs_manifest_contract_through_native_inference_and_benchmar
         feature_names: None,
         preprocessing: PreprocessingPipeline {
             id: "raw-f32-v1".into(),
-            operations: vec![],
+            operations: vec![
+                quantforge_core::input_contract::PreprocessingOperation::Scale {
+                    multiplier: 0.5,
+                    offset: 0.0,
+                },
+            ],
         },
         missing_values: MissingValuePolicy::Reject,
         categorical_encodings: BTreeMap::new(),
@@ -556,7 +561,12 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
         feature_names: None,
         preprocessing: PreprocessingPipeline {
             id: "raw-f32-v1".into(),
-            operations: vec![],
+            operations: vec![
+                quantforge_core::input_contract::PreprocessingOperation::Scale {
+                    multiplier: 0.5,
+                    offset: 0.0,
+                },
+            ],
         },
         missing_values: MissingValuePolicy::Reject,
         categorical_encodings: BTreeMap::new(),
@@ -592,7 +602,7 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
         "model_sha256": model_hash,
         "dataset_id": "tiny-classifier-data",
         "split": "train",
-        "preprocessing": {"id": "raw-f32-v1", "metadata": {"layout": "row-major", "normalization": "none"}},
+        "preprocessing": {"id": "raw-f32-v1", "metadata": {"layout": "row-major", "normalization": "scale-0.5"}},
         "tensors": [{"name": "input", "shape": [1, 3], "dtype": "float32"}],
         "input_contract": calibration_input_contract,
         "samples": [{"id": "cal-1", "input_sha256": calibration_digest, "inputs": {

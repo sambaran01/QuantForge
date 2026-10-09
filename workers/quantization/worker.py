@@ -62,6 +62,18 @@ def _hash_file(path: Path) -> tuple[str, int]:
     return digest.hexdigest(), size
 
 
+def _apply_calibration_preprocessing(array: Any, operations: list[dict[str, Any]], name: str) -> Any:
+    import numpy as np
+
+    for operation in operations:
+        if operation.get("op") != "scale":
+            raise WorkerFailure("UNSUPPORTED_MODEL", "static calibration currently supports only scale preprocessing")
+        array = array * np.float32(operation["multiplier"]) + np.float32(operation["offset"])
+        if not np.isfinite(array).all():
+            raise WorkerFailure("INVALID_INPUT", f"scale preprocessing produced non-finite calibration values for {name}")
+    return array
+
+
 def _string_list(value: Any, name: str) -> list[str]:
     if not isinstance(value, list) or len(value) > 256:
         raise WorkerFailure("INVALID_INPUT", f"{name} must be an array of at most 256 strings")
@@ -328,6 +340,11 @@ def _quantize_static(request: dict[str, Any]) -> dict[str, Any]:
             array = np.fromfile(path, dtype=numpy_dtype).reshape(shape)
             if not np.isfinite(array).all():
                 raise WorkerFailure("INVALID_INPUT", f"calibration input {name} contains non-finite values")
+            array = _apply_calibration_preprocessing(
+                array,
+                contract.get("input_contract", {}).get("preprocessing", {}).get("operations", []),
+                name,
+            )
             row[name] = array
         input_digests = [sample_inputs[name]["sha256"] for name in sorted(sample_inputs)]
         expected_sample_digest = input_digests[0] if len(input_digests) == 1 else hashlib.sha256(
