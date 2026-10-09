@@ -81,7 +81,8 @@ pub fn persist_candidate_records(
 }
 
 /// Ranking and required finalist work for one comparison pass.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct ComparisonReport {
     /// Feasible candidate IDs ordered by median latency, artifact size, then ID.
     pub ranked_candidate_ids: Vec<String>,

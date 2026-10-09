@@ -18,6 +18,7 @@ Usage:
   quantforge inspect --model PATH [--worker PATH] [--json]
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
   quantforge evaluate candidate --model PATH --baseline-model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
+  quantforge compare --output DIR --experiment ID [--json]
   quantforge recover --output DIR [--json]
   quantforge gc --output DIR [--minimum-age-hours HOURS] [--json]
   quantforge quantize dynamic --model PATH --output DIR [--worker PATH] [--per-channel] [--reduce-range] [--op-type NAME] [--exclude-node NAME] [--json]
@@ -56,6 +57,16 @@ Optimize options:
         Some("evaluate") => {
             let options: Vec<String> = arguments.collect();
             match evaluate_command(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    ExitCode::from(code)
+                }
+            }
+        }
+        Some("compare") => {
+            let options: Vec<String> = arguments.collect();
+            match compare_command(&options) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err((code, message)) => {
                     eprintln!("{message}");
@@ -111,6 +122,104 @@ Optimize options:
             ExitCode::from(2)
         }
     }
+}
+
+fn compare_command(options: &[String]) -> Result<(), (u8, String)> {
+    let mut output_directory = None;
+    let mut experiment_id = None;
+    let mut json_output = false;
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--json" if !json_output => {
+                json_output = true;
+                index += 1;
+            }
+            "--json" => return Err((2, "--json was provided more than once".to_owned())),
+            option @ ("--output" | "--experiment") => {
+                let value = options
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| (2, format!("{option} requires a value")))?;
+                let destination = if option == "--output" {
+                    &mut output_directory
+                } else {
+                    &mut experiment_id
+                };
+                if destination.replace(value.to_owned()).is_some() {
+                    return Err((2, format!("{option} was provided more than once")));
+                }
+                index += 2;
+            }
+            option => return Err((2, format!("unknown compare option '{option}'"))),
+        }
+    }
+    let output_directory =
+        output_directory.ok_or_else(|| (2, "compare requires --output DIR".to_owned()))?;
+    let experiment_id =
+        experiment_id.ok_or_else(|| (2, "compare requires --experiment ID".to_owned()))?;
+    let database = PathBuf::from(output_directory).join("experiments.sqlite");
+    if !database.is_file() {
+        return Err((
+            2,
+            format!("experiment journal does not exist: {}", database.display()),
+        ));
+    }
+    let store = quantforge_core::store::ExperimentStore::open(&database)
+        .map_err(|error| (3, format!("could not open experiment journal: {error}")))?;
+    if store
+        .get(&experiment_id)
+        .map_err(|error| (3, format!("could not load experiment: {error}")))?
+        .is_none()
+    {
+        return Err((2, format!("unknown experiment '{experiment_id}'")));
+    }
+    let records = store
+        .candidate_records(&experiment_id)
+        .map_err(|error| (3, format!("could not load candidate records: {error}")))?;
+    let mut candidates: Vec<quantforge_autopilot::comparison::CandidateRecord> = records
+        .into_iter()
+        .map(serde_json::from_value)
+        .collect::<Result<_, _>>()
+        .map_err(|error| (3, format!("stored candidate record is invalid: {error}")))?;
+    let report = quantforge_autopilot::comparison::compare_candidates(
+        &mut candidates,
+        quantforge_autopilot::Constraints::default(),
+        0.02,
+    );
+    quantforge_autopilot::comparison::persist_candidate_records(
+        &store,
+        &experiment_id,
+        &candidates,
+    )
+    .map_err(|error| (3, format!("could not persist comparison results: {error}")))?;
+    let result = serde_json::json!({
+        "schema_version": 1,
+        "experiment_id": experiment_id,
+        "candidate_count": candidates.len(),
+        "candidates": candidates,
+        "comparison": report,
+    });
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&result)
+                .map_err(|error| (3, format!("could not serialize comparison: {error}")))?
+        );
+    } else {
+        println!("Compared {} candidate(s)", candidates.len());
+        if let Some(winner) = report.selected_candidate_id {
+            println!("Selected feasible candidate: {winner}");
+        } else if report.ranked_candidate_ids.is_empty() {
+            println!("No candidate satisfies the required constraints");
+        } else {
+            println!(
+                "Finalists require additional serial benchmarking: {}",
+                report.finalists_requiring_rebenchmark.join(", ")
+            );
+        }
+    }
+    Ok(())
 }
 
 fn recover_command(options: &[String]) -> Result<(), (u8, String)> {

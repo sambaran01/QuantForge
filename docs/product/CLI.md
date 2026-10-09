@@ -2,7 +2,7 @@
 
 Executable: `quantforge` (Windows `quantforge.exe`). Commands are offline by default.
 
-The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation, writes `baseline.json`, creates `experiments.sqlite`, and stores verified model/report objects under `artifacts/`. Its lifecycle is recorded as queued, running, and succeeded; evaluation errors are recorded as failed. A process interruption during evaluation leaves a queued/running journal entry for later recovery. `quantize dynamic` runs the packaged Python-based worker for supported graphs and writes `quantized.onnx` plus `quantization.json`; the Rust supervisor independently checks source identity, output containment, digest and byte size. The worker build script packages Python and dependencies so end users do not install Python. Static quantization is not implemented. `optimize` currently validates its configuration and reports that optimization execution is not implemented.
+The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation, writes `baseline.json`, creates `experiments.sqlite`, and stores verified model/report objects under `artifacts/`. Its lifecycle is recorded as queued, running, and succeeded; evaluation errors are recorded as failed. A process interruption during evaluation leaves a queued/running journal entry for later recovery. Dynamic and static INT8 commands use the packaged Python worker and Rust supervisors to verify source identity, output containment, candidate digest and size, and quantized transformations. Static conversion requires a versioned calibration tensor contract and a disjoint validation manifest. `compare` loads persisted candidate evidence, applies default hard constraints to validated records, persists comparison states, and reports the deterministic ranking and near-tie finalists. `optimize` still validates its configuration but does not execute candidate orchestration.
 
 `evaluate candidate` runs a candidate through the same UCI held-out test rows and preprocessing pinned by `--baseline-model`. It writes `candidate-evaluation.json` with accuracy, candidate/model and dataset hashes, complete ONNX plus external tensor-data byte accounting, and CPU benchmark details. It does not compare against baseline accuracy, check a size constraint, or declare the candidate feasible.
 
@@ -15,6 +15,7 @@ quantforge --version
 quantforge inspect --model model.onnx [--worker path] [--json]
 quantforge baseline --model mnist-12.onnx --dataset optdigits.tes --preprocess docs/datasets/uci-optdigits8-to-mnist28-v1.json --output runs/base [--worker path] [--json]
 quantforge evaluate candidate --model candidate.onnx --baseline-model mnist-12.onnx --dataset optdigits.tes --preprocess docs/datasets/uci-optdigits8-to-mnist28-v1.json --output runs/candidate [--worker path] [--json]
+quantforge compare --output runs/experiment --experiment experiment-id [--json]
 quantforge recover --output runs/base [--json]
 quantforge gc --output runs/base [--minimum-age-hours 24] [--json]
 quantforge quantize dynamic --model model.onnx --output runs/dynamic-int8 [--worker path] [--per-channel] [--reduce-range] [--op-type MatMul] [--exclude-node node-name] [--json]
@@ -34,7 +35,7 @@ On Windows, `inspect` and `baseline` run adjacent `quantforge-benchmark-worker.e
 
 ## Exit codes (current subset)
 
-`0` help/version/inspect/baseline/quantize success; `1` a valid optimize configuration where execution is not implemented; `2` invalid arguments/configuration; `3` worker or baseline evaluation failure. Other planned result codes remain undefined until corresponding behavior exists and is tested.
+`0` help/version/inspect/baseline/quantize/compare success; `1` a valid optimize configuration where execution is not implemented; `2` invalid arguments/configuration; `3` worker, evaluation or persistence failure. Other planned result codes remain undefined until corresponding behavior exists and is tested.
 
 ## Output contract
 

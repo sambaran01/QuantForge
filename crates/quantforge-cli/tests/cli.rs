@@ -158,6 +158,85 @@ fn optimize_reports_ambiguous_size_units_as_invalid_config() {
 }
 
 #[test]
+fn compare_command_ranks_and_persists_complete_candidate_snapshots() {
+    let output_directory = std::env::temp_dir().join(format!(
+        "quantforge-compare-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock follows Unix epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&output_directory).expect("create output");
+    let store =
+        quantforge_core::store::ExperimentStore::open(&output_directory.join("experiments.sqlite"))
+            .expect("store");
+    store
+        .create(&quantforge_core::store::ExperimentSpec {
+            id: "compare-run".to_owned(),
+            configuration: serde_json::json!({"objective":"p50-latency"}),
+            source_model_sha256: "a".repeat(64),
+            validation_manifest_sha256: "b".repeat(64),
+            calibration_manifest_sha256: None,
+        })
+        .expect("experiment");
+    let candidate = serde_json::json!({
+        "candidate_id":"dynamic-matmul-a",
+        "parent_model_id":"baseline",
+        "transformation_configuration":"{\"method\":\"dynamic_int8\"}",
+        "artifact_sha256":"c".repeat(64),
+        "artifact_bytes":1024,
+        "artifact_size_complete":true,
+        "baseline_accuracy":0.96,
+        "accuracy":0.96,
+        "accuracy_degradation":null,
+        "median_latency_us":100.0,
+        "p95_latency_us":120.0,
+        "benchmark_configuration":{
+            "intra_op_threads":1,"warmup_count":5,"round_count":5,"runs_per_round":100,
+            "input_workload_sha256":"d".repeat(64)
+        },
+        "hardware_profile":{
+            "cpu_vendor":"GenuineIntel","cpu_model":"fixture CPU","logical_processors":8,
+            "instruction_sets":["AVX2"],"operating_system":"Windows x64",
+            "onnxruntime_version":"1.30.0","execution_provider":"CPUExecutionProvider"
+        },
+        "constraint_outcomes":[],"rejection_reasons":[],"state":"validated"
+    });
+    store
+        .save_candidate_record("compare-run", "dynamic-matmul-a", &candidate)
+        .expect("candidate");
+    drop(store);
+
+    let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["compare", "--output"])
+        .arg(&output_directory)
+        .args(["--experiment", "compare-run", "--json"])
+        .output()
+        .expect("CLI launch");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).expect("JSON");
+    assert_eq!(
+        report["comparison"]["selected_candidate_id"],
+        "dynamic-matmul-a"
+    );
+    assert_eq!(report["candidates"][0]["state"], "feasible");
+    let store =
+        quantforge_core::store::ExperimentStore::open(&output_directory.join("experiments.sqlite"))
+            .expect("reopen");
+    assert_eq!(
+        store.candidate_records("compare-run").expect("records")[0]["state"],
+        "feasible"
+    );
+    drop(store);
+    std::fs::remove_dir_all(output_directory).expect("cleanup");
+}
+
+#[test]
 fn quantize_static_requires_a_calibration_contract() {
     let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
         .args([
