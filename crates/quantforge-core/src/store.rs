@@ -290,6 +290,19 @@ impl ExperimentStore {
             .map_err(StoreError::Sqlite)
     }
 
+    /// Lists all experiments newest first, with ID as a stable tie-breaker.
+    pub fn list_all(&self) -> Result<Vec<ExperimentRecord>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection
+            .prepare("SELECT id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256 FROM experiments ORDER BY created_at_unix_ms DESC, id")
+            .map_err(StoreError::Sqlite)?;
+        let rows = statement
+            .query_map([], map_record)
+            .map_err(StoreError::Sqlite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::Sqlite)
+    }
+
     /// Marks journal entries left queued/running by a process interruption as failed.
     /// This records an explicit recovery event; it does not claim that work was resumed.
     pub fn recover_interrupted(&self) -> Result<Vec<ExperimentRecord>, StoreError> {
@@ -888,6 +901,7 @@ mod tests {
             )
             .expect("start run");
         assert_eq!(store.list_incomplete().expect("incomplete").len(), 1);
+        assert_eq!(store.list_all().expect("history").len(), 1);
         store
             .transition(
                 "run-1",
@@ -896,6 +910,9 @@ mod tests {
             )
             .expect("complete run");
         assert!(store.list_incomplete().expect("incomplete").is_empty());
+        let history = store.list_all().expect("history");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].status, ExperimentStatus::Succeeded);
         assert_eq!(store.events("run-1").expect("events").len(), 3);
         drop(store);
         let _ = std::fs::remove_file(path);
