@@ -6,9 +6,9 @@ use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     process::Stdio,
-    time::Duration,
+    time::{Duration, Instant},
 };
-use tauri::{Manager, State};
+use tauri::{Emitter, Manager, State};
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
@@ -34,7 +34,15 @@ struct OptimizationRequest {
     max_candidates: u8,
     max_accuracy_loss: String,
     max_size: String,
+    time_budget: String,
+    candidate_timeout: String,
     autopilot: bool,
+}
+
+#[derive(Clone, serde::Serialize)]
+struct OptimizationProgress {
+    status: &'static str,
+    elapsed_ms: u64,
 }
 
 fn canonical_file(path: &str, label: &str) -> Result<PathBuf, String> {
@@ -274,6 +282,10 @@ async fn run_optimization(
             &request.max_size,
             "--max-accuracy-loss",
             &request.max_accuracy_loss,
+            "--time-budget",
+            &request.time_budget,
+            "--candidate-timeout",
+            &request.candidate_timeout,
             "--output",
         ])
         .arg(output)
@@ -307,6 +319,7 @@ async fn run_optimization(
     });
     *state.active.lock().await = Some(child);
     *state.cancel_marker.lock().await = Some(cancel_marker.clone());
+    let started = Instant::now();
     let status = loop {
         let status = {
             let mut active = state.active.lock().await;
@@ -320,7 +333,12 @@ async fn run_optimization(
         if let Some(status) = status {
             break status;
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        let progress = OptimizationProgress {
+            status: "running",
+            elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        };
+        let _ = app.emit("optimization-progress", progress);
+        tokio::time::sleep(Duration::from_millis(500)).await;
     };
     state.active.lock().await.take();
     state.cancel_marker.lock().await.take();
