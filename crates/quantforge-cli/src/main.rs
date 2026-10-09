@@ -115,6 +115,7 @@ Usage:
   quantforge quantize dynamic --model PATH --output DIR [--worker PATH] [--per-channel] [--reduce-range] [--op-type NAME] [--exclude-node NAME] [--json]
   quantforge quantize static --model PATH --calibration-contract PATH --validation-manifest PATH --output DIR [--worker PATH] [--format QDQ|QOperator] [--method MinMax|Entropy|Percentile] [--per-channel] [--reduce-range] [--op-type NAME] [--json]
   quantforge optimize --model PATH --dataset CSV --calibration CONTRACT --validation MANIFEST --preprocess PATH --metric top1-accuracy --output DIR [OPTIONS]
+  quantforge autopilot --model PATH --dataset CSV --calibration CONTRACT --validation MANIFEST --preprocess PATH --metric top1-accuracy --output DIR [OPTIONS]
 
 Optimize options:
   --max-size SIZE            Default 256MiB; units B, KiB, MiB
@@ -207,6 +208,16 @@ Optimize options:
                 }
             }
         }
+        Some("autopilot") => {
+            let options: Vec<String> = arguments.collect();
+            match autopilot_command(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    ExitCode::from(code)
+                }
+            }
+        }
         Some(argument) => {
             eprintln!("unknown argument: {argument}\ntry 'quantforge --help'");
             ExitCode::from(2)
@@ -215,6 +226,14 @@ Optimize options:
 }
 
 fn optimize_command(options: &[String]) -> Result<(), (u8, String)> {
+    optimization_command(options, "optimize-v1")
+}
+
+fn autopilot_command(options: &[String]) -> Result<(), (u8, String)> {
+    optimization_command(options, "autopilot-v1")
+}
+
+fn optimization_command(options: &[String], workflow: &str) -> Result<(), (u8, String)> {
     let mut config_args = Vec::new();
     let mut worker_override = None;
     let mut json_output = false;
@@ -251,7 +270,13 @@ fn optimize_command(options: &[String]) -> Result<(), (u8, String)> {
         .map_err(|error| (2, format!("invalid optimize configuration: {error}")))?;
     let cancellation = quantforge_core::worker::CancellationToken::default();
     install_optimize_cancellation_handler(cancellation.clone()).map_err(|error| (3, error))?;
-    execute_optimization(&config, worker_override, json_output, &cancellation)
+    execute_optimization(
+        &config,
+        worker_override,
+        json_output,
+        &cancellation,
+        workflow,
+    )
 }
 
 fn execute_optimization(
@@ -259,6 +284,7 @@ fn execute_optimization(
     quantization_worker_override: Option<PathBuf>,
     json_output: bool,
     cancellation: &quantforge_core::worker::CancellationToken,
+    workflow: &str,
 ) -> Result<(), (u8, String)> {
     // This command intentionally dispatches through the established Rust worker,
     // evaluation, artifact-store and comparison APIs; it does not run inference itself.
@@ -267,6 +293,7 @@ fn execute_optimization(
         quantization_worker_override,
         json_output,
         cancellation,
+        workflow,
     )
 }
 
@@ -275,6 +302,7 @@ fn optimization_pipeline(
     quantization_worker_override: Option<PathBuf>,
     json_output: bool,
     cancellation: &quantforge_core::worker::CancellationToken,
+    workflow: &str,
 ) -> Result<(), (u8, String)> {
     use quantforge_autopilot::comparison::{
         compare_candidates, persist_candidate_records, BenchmarkConfiguration, CandidateRecord,
@@ -366,7 +394,7 @@ fn optimization_pipeline(
     );
     let experiment = store.create(&ExperimentSpec {
         id: experiment_id.clone(),
-        configuration: serde_json::json!({"workflow":"optimize-v1","objective":"p50-latency","candidate_families":config.candidate_families,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
+        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-family-order-v1","candidate_families":config.candidate_families,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
         source_model_sha256: source_artifact.sha256.clone(), validation_manifest_sha256: validation_hash.clone(), calibration_manifest_sha256: Some(calibration_hash.clone()),
     }).map_err(|error| (3, format!("could not create experiment: {error}")))?;
     store
@@ -1042,7 +1070,7 @@ fn optimization_pipeline(
         persist_candidate_records(&store, &experiment.id, &records)
             .map_err(|error| (3, error.to_string()))?;
         Ok(
-            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
+            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"workflow":workflow,"search_strategy":"deterministic-family-order-v1","candidate_families":config.candidate_families,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
         )
     })();
     if started.elapsed() >= Duration::from_secs(config.time_budget_seconds) {

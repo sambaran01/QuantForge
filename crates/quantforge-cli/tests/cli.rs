@@ -130,6 +130,34 @@ fn optimize_enters_the_execution_path_after_validating_config() {
 }
 
 #[test]
+fn autopilot_uses_the_shared_optimization_pipeline() {
+    let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args([
+            "autopilot",
+            "--model",
+            "model.onnx",
+            "--dataset",
+            "heldout.csv",
+            "--calibration",
+            "calibration.json",
+            "--validation",
+            "validation.json",
+            "--preprocess",
+            "preprocess.json",
+            "--metric",
+            "top1-accuracy",
+            "--output",
+            "run",
+        ])
+        .output()
+        .expect("CLI binary should launch");
+
+    assert_eq!(output.status.code(), Some(3));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("unknown argument"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("not implemented"));
+}
+
+#[test]
 fn optimize_reports_ambiguous_size_units_as_invalid_config() {
     let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
         .args([
