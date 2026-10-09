@@ -127,6 +127,7 @@ Optimize options:
   --candidate-timeout DURATION Default 10m per candidate worker stage
   --intra-op-threads COUNT   Default 1; cannot exceed detected logical processors
   --thread-counts LIST       Serial sweep, for example 1,2,4; sorted and deduplicated
+                              Autopilot defaults to 1 and bounded CPU profiles
   --graph-optimization-level LEVEL  Single graph level; compatibility option
   --graph-optimization-levels LIST  Deterministic search, for example disable,basic,extended,all
   --seed INTEGER             Default 42");
@@ -273,8 +274,9 @@ fn optimization_command(options: &[String], workflow: &str) -> Result<(), (u8, S
     let mut config = quantforge_autopilot::config::OptimizationConfig::parse_args(&config_args)
         .map_err(|error| (2, format!("invalid optimize configuration: {error}")))?;
     if workflow == "autopilot-v1" {
+        let host = quantforge_core::hardware::detect();
         config
-            .apply_autopilot_defaults()
+            .apply_autopilot_defaults(host.physical_cores, host.logical_processors)
             .map_err(|error| (2, format!("invalid Autopilot configuration: {error}")))?;
     }
     let cancellation = quantforge_core::worker::CancellationToken::default();
