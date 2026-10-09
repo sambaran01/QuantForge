@@ -2,8 +2,8 @@
 
 **Last reviewed:** 2026-10-09
 **Phase:** 2 — quantization
-**Overall status:** M0 Windows foundation acceptance is locally verified. M1 baseline inference, benchmarking, persistence, artifact indexing/recovery, and pinned-adapter baseline/candidate evaluation work for the explicitly supported model/dataset contract. Candidate reports now use bounded Rust ONNX protobuf scanning for complete external-tensor footprint accounting. Dynamic INT8 and a first static INT8 calibration pipeline are implemented with Rust supervision and CLI entry points; the static path is limited to fixed-shape float32 inputs and the pinned ONNX Runtime 1.30.0 calibration methods/formats. A deterministic Rust comparison engine classifies complete candidate evidence, enforces hard constraints, ranks feasible records, and requests finalist remeasurement for near ties, but persistence and search integration remain incomplete. The standalone Windows worker package embeds Python and ONNX dependencies and passes offline smoke conversion for both quantization paths. Hardware-adaptive optimization, desktop, and distributable application packages remain incomplete.
-**Latest verified implementation commit:** `7798223` — `feat(core): account for ONNX external tensor data`.
+**Overall status:** M0 Windows foundation acceptance is locally verified. M1 baseline inference, benchmarking, persistence, artifact indexing/recovery, and pinned-adapter baseline/candidate evaluation work for the explicitly supported model/dataset contract. Candidate reports use bounded Rust ONNX protobuf scanning for complete external-tensor footprint accounting. Dynamic INT8 and a first static INT8 calibration pipeline are implemented with Rust supervision and CLI entry points; the static path is limited to fixed-shape float32 inputs and the pinned ONNX Runtime 1.30.0 calibration methods/formats. A deterministic Rust comparison engine classifies complete candidate evidence, enforces hard constraints, ranks feasible records, requests finalist remeasurement for near ties, and persists current candidate snapshots in SQLite; candidate generation/evaluation/benchmark orchestration and search remain incomplete. The standalone Windows worker package embeds Python and ONNX dependencies and passes offline smoke conversion for both quantization paths. Hardware-adaptive optimization, desktop, and distributable application packages remain incomplete.
+**Latest verified implementation commit:** `f55ec90` — `feat(autopilot): persist candidate comparison records`.
 
 ## Verified implementation and checks
 
@@ -73,6 +73,7 @@
 - [x] Deterministic comparison engine requires complete artifact, full accuracy, CPU hardware/runtime, benchmark configuration and latency evidence; hard constraints gate feasibility, ordering is median latency/size/ID, and near-tied candidates are returned for rebenchmark without selecting a winner. Four focused tests cover missing evidence, infeasible accuracy, stable tie ordering, near-tie finalist handling and terminal states.
 - [x] Rust ONNX footprint scanner accounts for unique external tensor files, hashes their bytes, safely resolves references under the canonical model directory, validates offset/length ranges, and rejects malformed, missing, traversal, and oversized data. Candidate reports include relative locations, byte counts, hashes and size method without exporting absolute paths; candidate evaluation uses the complete total.
 - [x] External-data proof on Windows: workspace format and warning-free Clippy passed; all 72 Rust tests passed and locked offline release build passed. Baseline CLI reported the pinned model at 26,143 ONNX bytes plus zero external bytes. A real externalized version of that classifier loaded in the native worker and evaluated the same 1,797 held-out rows; report counted the 2,467-byte ONNX protobuf plus one 23,840-byte `weights.bin`, recorded its SHA-256, and reproduced the same 0.6093489 empirical score.
+- [x] SQLite schema v3 persists validated candidate evidence snapshots by experiment and candidate ID; Rust comparison records serialize/deserialize and can be listed in stable order after reopening the journal. Repeated saves upsert the snapshot, unknown experiments and mismatched IDs/states are rejected.
 
 ## Not yet implemented
 
@@ -80,7 +81,7 @@
 - [ ] Connect general dataset manifests/adapters to evaluation and quantization (UCI baseline adapter still reads only the official test CSV file).
 - [ ] Generalized static calibration dataset adapters and held-out accuracy integration; the current static input contract accepts fixed-shape float32 tensor files, and conversion alone does not establish candidate feasibility.
 - [x] Explicit CLI recovery action marks interrupted journal entries; age-gated digest-object sweep removes unindexed objects under a SQLite write transaction. Stale incoming files are intentionally preserved.
-- [ ] Baseline evaluator support for generic tasks and model formats, accuracy uncertainty reporting, comparison persistence and Autopilot search (pinned-adapter candidate evaluation and external-data accounting exist; comparison persistence and orchestration remain).
+- [ ] Baseline evaluator support for generic tasks and model formats, accuracy uncertainty reporting, candidate generation/evaluation/benchmark orchestration and Autopilot search (pinned-adapter candidate evaluation and comparison snapshot persistence exist).
 - [ ] Desktop UI and reports, installers and clean-machine release smoke tests.
 
 ## Windows foundation verification status
@@ -89,7 +90,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 
 ## Immediate next task
 
-**Next:** Persist candidate comparison records and connect dynamic/static candidate generation to the same held-out evaluator and serial benchmark. Then implement deterministic Autopilot scheduling and hardware-profile collection.
+**Next:** Connect dynamic/static candidate generation to the same held-out evaluator and serial benchmark, persist each lifecycle update, and expose comparison results through the CLI. Then implement deterministic Autopilot scheduling and hardware-profile collection.
 
 ## Blockers / decisions pending
 
@@ -137,6 +138,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-09 | Static INT8 calibration contract and supervised CLI path | Windows `cargo fmt --check`, warning-free Clippy, all 66 workspace tests and locked offline release build passed; Python worker tests 8/8 passed; rebuilt standalone package passed dynamic and static QDQ smoke conversions; release CLI quantized a real MatMul fixture (3 calibration rows, 1,060-byte QDQ ONNX, SHA-256 checked), while a deliberate sample-ID overlap was refused before conversion. This proves conversion/runtime integration, not held-out accuracy feasibility or latency improvement. |
 | 2026-10-09 | Deterministic candidate evidence comparison engine | Windows format check, warning-free workspace Clippy, all 70 Rust workspace tests and locked offline release build passed. Four focused tests cover feasible-only ranking, missing artifact size rejection, near-tie rebenchmark requirements, and exclusion of pending/failed/cancelled states. In-memory decision engine only; no candidate persistence or CLI search integration yet. |
 | 2026-10-09 | ONNX external tensor data accounting | Commit `7798223`; Windows format, warning-free Clippy, all 72 Rust workspace tests and locked offline release build passed. Scanner regression tests cover external references, deduplication, malformed/missing data, traversal, and offsets. Baseline and actual externalized classifier evaluations through the native worker both covered the same 1,797 held-out rows; the external report counted 2,467 model bytes plus a hashed 23,840-byte `weights.bin`. |
+| 2026-10-09 | Candidate comparison snapshot persistence | Commit `f55ec90`; Windows format, warning-free Clippy, all 74 Rust workspace tests and locked offline release build passed. SQLite schema-v3 snapshots roundtrip across reopen, upsert deterministically by candidate ID, and comparison records serialize back to the typed Rust evidence model; no candidate generation workflow invokes this persistence yet. |
 
 ## Updating this file
 
