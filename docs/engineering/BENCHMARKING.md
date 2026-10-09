@@ -1,0 +1,25 @@
+# Native CPU benchmarking protocol
+
+## Primary metric
+
+Median (P50) **steady-state inference latency**, measured per invocation at fixed batch size, input shape and thread configuration. Also record P95/P99, throughput, session startup time and peak RSS separately. Throughput is not interchangeable with latency.
+
+## Protocol
+
+1. Record CPU vendor/model, logical/physical cores, instruction-set flags, OS/kernel, power mode where available, ONNX Runtime build/provider, process affinity (if used), thread settings and input tensor specifications.
+2. Load model outside timed region. Use representative, fixed inputs with documented generation/selection method.
+3. Warm up (default 50 runs, configurable) before timing.
+4. Measure multiple rounds (default 5) with enough invocations per round to exceed timer noise; retain raw samples.
+5. Use `std::chrono::steady_clock` in C++; avoid console I/O, file I/O, model loading or tensor construction inside timed inference if not part of the stated workload.
+6. Run only one benchmark worker at a time; record background-load and thermal caveats.
+7. Rebenchmark finalists with alternating run order to reduce temporal bias.
+8. Summarize distributions and uncertainty; if close, report inconclusive rather than false precision.
+
+## Reporting
+
+Include sample count, per-round distributions, P50/P95/P99, units, CPU environment, warmup count, threads, batch size and ONNX Runtime version. Report speedup as baseline median / candidate median **only when measurements are comparable**. Do not present illustrative numbers as measured outcomes.
+
+
+## Anti-patterns
+
+No parallel competing CPU benchmarks, no comparing different hardware without labeling, no GPU-vs-CPU apples-to-oranges comparisons, no benchmarking only one run, no hidden preprocessing differences, no claiming FP16 universally speeds up CPUs.
