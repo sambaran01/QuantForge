@@ -27,6 +27,7 @@ constexpr std::size_t kMaximumTensorElements = 1U * 1024U * 1024U;
 constexpr std::size_t kMaximumReturnedTensorElements = 50U * 1024U;
 constexpr std::uint64_t kMaximumBenchmarkSamples = 10'000;
 constexpr std::uint64_t kMaximumEvaluationSamples = 100'000;
+constexpr std::uint64_t kMaximumEvaluationTensorBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr std::uint32_t kProtocolVersion = 1;
 
 class RequestError final : public std::runtime_error {
@@ -400,9 +401,17 @@ Json evaluate_top1_model(const Json& request) {
         throw RequestError("sample_count must be in 1..=100000");
     }
     const auto sample_count = sample_count_json.get<std::uint64_t>();
-    if (read_shape(inputs.at("sample_shape")) != std::vector<std::int64_t>{1, 1, 28, 28}) {
-        throw RequestError("this evaluation operation requires sample_shape [1,1,28,28]");
+    const auto input_shape = read_shape(inputs.at("sample_shape"));
+    if (input_shape.size() < 2 || input_shape.front() != 1) {
+        throw RequestError("top-1 evaluation requires a single-sample shape with a leading batch dimension of 1");
     }
+    const auto values_per_sample = std::accumulate(input_shape.begin(), input_shape.end(), std::uint64_t{1},
+        [](std::uint64_t value, std::int64_t dimension) {
+            if (value > std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(dimension)) {
+                throw RequestError("input tensor shape is too large");
+            }
+            return value * static_cast<std::uint64_t>(dimension);
+        });
     const auto to_path = [](const std::string& text) {
         std::u8string utf8;
         utf8.reserve(text.size());
@@ -421,7 +430,13 @@ Json evaluate_top1_model(const Json& request) {
     if (!std::filesystem::is_regular_file(tensor_path, filesystem_error) || filesystem_error) {
         throw RequestError("input_file_path must identify an existing regular file");
     }
-    const auto expected_bytes = sample_count * 28U * 28U * sizeof(float);
+    if (sample_count > std::numeric_limits<std::uint64_t>::max() / values_per_sample / sizeof(float)) {
+        throw RequestError("evaluation tensor byte size overflows");
+    }
+    const auto expected_bytes = sample_count * values_per_sample * sizeof(float);
+    if (expected_bytes > kMaximumEvaluationTensorBytes) {
+        throw RequestError("evaluation tensor dataset exceeds the 512 MiB worker limit");
+    }
     if (std::filesystem::file_size(tensor_path, filesystem_error) != expected_bytes || filesystem_error) {
         throw RequestError("input tensor file size does not match sample_count and sample_shape");
     }
@@ -446,14 +461,16 @@ Json evaluate_top1_model(const Json& request) {
     }
     const auto input_type = session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo();
     if (input_type.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-        input_type.GetShape() != std::vector<std::int64_t>{1, 1, 28, 28}) {
-        throw RequestError("top-1 evaluation requires float32 model input shape [1,1,28,28]");
+        input_type.GetShape() != input_shape) {
+        throw RequestError("sample_shape must exactly match the float32 model input shape");
     }
     const auto output_type = session.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo();
-    if (output_type.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-        output_type.GetShape() != std::vector<std::int64_t>{1, 10}) {
-        throw RequestError("top-1 evaluation requires float32 model output shape [1,10]");
+    const auto output_shape = output_type.GetShape();
+    if (output_type.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || output_shape.size() != 2 ||
+        output_shape[0] != 1 || output_shape[1] < 2) {
+        throw RequestError("top-1 evaluation requires float32 classifier output shape [1,classes]");
     }
+    const auto class_count = static_cast<std::size_t>(output_shape[1]);
     auto output_name_owner = session.GetOutputNameAllocated(0, allocator);
     const char* input_names[] = {actual_input_name.get()};
     const char* output_names[] = {output_name_owner.get()};
@@ -463,7 +480,7 @@ Json evaluate_top1_model(const Json& request) {
     if (!tensor_file) {
         throw RequestError("could not open input tensor file");
     }
-    std::vector<float> tensor(28U * 28U);
+    std::vector<float> tensor(static_cast<std::size_t>(values_per_sample));
     Json predictions = Json::array();
     predictions.get_ref<Json::array_t&>().reserve(static_cast<std::size_t>(sample_count));
     for (std::uint64_t sample = 0; sample < sample_count; ++sample) {
@@ -472,30 +489,28 @@ Json evaluate_top1_model(const Json& request) {
         if (!tensor_file) {
             throw RequestError("input tensor file ended before the declared sample_count");
         }
-        if (std::any_of(tensor.begin(), tensor.end(), [](float value) {
-                return !std::isfinite(value) || value < 0.0F || value > 1.0F;
-            })) {
-            throw RequestError("evaluation inputs must contain finite normalized values in [0,1]");
+        if (std::any_of(tensor.begin(), tensor.end(), [](float value) { return !std::isfinite(value); })) {
+            throw RequestError("evaluation inputs must contain finite float32 values");
         }
-        const std::int64_t shape[] = {1, 1, 28, 28};
-        auto input = Ort::Value::CreateTensor<float>(memory_info, tensor.data(), tensor.size(), shape, 4);
+        auto input = Ort::Value::CreateTensor<float>(memory_info, tensor.data(), tensor.size(), input_shape.data(), input_shape.size());
         auto outputs = session.Run(run_options, input_names, &input, 1, output_names, 1);
         if (outputs.size() != 1 || !outputs.front().IsTensor() ||
             outputs.front().GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-            outputs.front().GetTensorTypeAndShapeInfo().GetShape() != std::vector<std::int64_t>{1, 10}) {
+            outputs.front().GetTensorTypeAndShapeInfo().GetShape() != output_shape) {
             throw RequestError("model produced an invalid classifier output");
         }
         const auto* scores = outputs.front().GetTensorData<float>();
-        if (std::any_of(scores, scores + 10, [](float score) { return !std::isfinite(score); })) {
+        if (std::any_of(scores, scores + class_count, [](float score) { return !std::isfinite(score); })) {
             throw RequestError("model produced NaN or infinity scores");
         }
-        const auto best = std::max_element(scores, scores + 10);
+        const auto best = std::max_element(scores, scores + class_count);
         predictions.push_back(static_cast<std::uint64_t>(std::distance(scores, best)));
     }
     return Json{{"runtime_version", Ort::GetVersionString()},
                 {"execution_provider", "CPUExecutionProvider"},
                 {"input_name", input_name},
                 {"sample_count", sample_count},
+                {"class_count", class_count},
                 {"load_duration_ms", load_duration_ms},
                 {"predictions", std::move(predictions)}};
 }
@@ -509,12 +524,25 @@ Json benchmark_evaluation_file(const Json& request) {
     const auto tensor_text = required_string(inputs, "input_file_path");
     const auto input_name = required_string(inputs, "input_name");
     const auto count_json = inputs.at("sample_count");
+    const auto input_shape = read_shape(inputs.at("sample_shape"));
     if (!count_json.is_number_unsigned() || count_json.get<std::uint64_t>() == 0 ||
-        count_json.get<std::uint64_t>() > kMaximumEvaluationSamples ||
-        read_shape(inputs.at("sample_shape")) != std::vector<std::int64_t>{1, 1, 28, 28}) {
-        throw RequestError("benchmark inputs require 1..=100000 samples with shape [1,1,28,28]");
+        count_json.get<std::uint64_t>() > kMaximumEvaluationSamples || input_shape.size() < 2 || input_shape.front() != 1) {
+        throw RequestError("benchmark inputs require 1..=100000 samples and a single-sample shape");
     }
     const auto workload_samples = count_json.get<std::uint64_t>();
+    const auto values_per_sample = std::accumulate(input_shape.begin(), input_shape.end(), std::uint64_t{1},
+        [](std::uint64_t value, std::int64_t dimension) {
+            if (value > std::numeric_limits<std::uint64_t>::max() / static_cast<std::uint64_t>(dimension)) {
+                throw RequestError("input tensor shape is too large");
+            }
+            return value * static_cast<std::uint64_t>(dimension);
+        });
+    if (workload_samples > std::numeric_limits<std::uint64_t>::max() / values_per_sample / sizeof(float)) {
+        throw RequestError("benchmark tensor byte size overflows");
+    }
+    if (workload_samples * values_per_sample * sizeof(float) > kMaximumEvaluationTensorBytes) {
+        throw RequestError("benchmark tensor dataset exceeds the 512 MiB worker limit");
+    }
     const auto to_path = [](const std::string& text) {
         std::u8string utf8;
         utf8.reserve(text.size());
@@ -533,7 +561,7 @@ Json benchmark_evaluation_file(const Json& request) {
     if (!std::filesystem::is_regular_file(tensor_path, filesystem_error) || filesystem_error) {
         throw RequestError("input_file_path must identify an existing regular file");
     }
-    if (std::filesystem::file_size(tensor_path, filesystem_error) != workload_samples * 28U * 28U * sizeof(float) || filesystem_error) {
+    if (std::filesystem::file_size(tensor_path, filesystem_error) != workload_samples * values_per_sample * sizeof(float) || filesystem_error) {
         throw RequestError("input tensor file size does not match sample_count and sample_shape");
     }
 
@@ -568,13 +596,16 @@ Json benchmark_evaluation_file(const Json& request) {
     }
     Ort::AllocatorWithDefaultOptions allocator;
     auto actual_input_name = session.GetInputNameAllocated(0, allocator);
+    const auto output_info = session.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo();
+    const auto output_shape = output_info.GetShape();
     if (input_name != actual_input_name.get() ||
         session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-        session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != std::vector<std::int64_t>{1, 1, 28, 28} ||
-        session.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-        session.GetOutputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != std::vector<std::int64_t>{1, 10}) {
-        throw RequestError("file benchmark requires float32 model shapes [1,1,28,28] -> [1,10]");
+        session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo().GetShape() != input_shape ||
+        output_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || output_shape.size() != 2 ||
+        output_shape[0] != 1 || output_shape[1] < 2) {
+        throw RequestError("file benchmark requires matching float32 input and classifier output shapes");
     }
+    const auto class_count = static_cast<std::size_t>(output_shape[1]);
     auto output_name_owner = session.GetOutputNameAllocated(0, allocator);
     const char* input_names[] = {actual_input_name.get()};
     const char* output_names[] = {output_name_owner.get()};
@@ -584,31 +615,28 @@ Json benchmark_evaluation_file(const Json& request) {
     if (!input_file) {
         throw RequestError("could not open benchmark tensor file");
     }
-    std::vector<float> tensor(28U * 28U);
+    std::vector<float> tensor(static_cast<std::size_t>(values_per_sample));
     std::uint64_t invocation = 0;
     const auto prepare_input = [&](std::vector<float>& values) {
         const auto sample_index = invocation++ % workload_samples;
         input_file.clear();
         input_file.seekg(static_cast<std::streamoff>(sample_index * tensor.size() * sizeof(float)));
         input_file.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(values.size() * sizeof(float)));
-        if (!input_file || std::any_of(values.begin(), values.end(), [](float value) {
-                return !std::isfinite(value) || value < 0.0F || value > 1.0F;
-            })) {
-            throw RequestError("benchmark tensor file contains truncated, non-finite, or unnormalized values");
+        if (!input_file || std::any_of(values.begin(), values.end(), [](float value) { return !std::isfinite(value); })) {
+            throw RequestError("benchmark tensor file contains truncated or non-finite values");
         }
     };
     const auto run_once = [&]() {
         prepare_input(tensor);
-        const std::int64_t shape[] = {1, 1, 28, 28};
-        auto input = Ort::Value::CreateTensor<float>(memory_info, tensor.data(), tensor.size(), shape, 4);
+        auto input = Ort::Value::CreateTensor<float>(memory_info, tensor.data(), tensor.size(), input_shape.data(), input_shape.size());
         auto outputs = session.Run(run_options, input_names, &input, 1, output_names, 1);
         if (outputs.size() != 1 || !outputs.front().IsTensor() ||
             outputs.front().GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-            outputs.front().GetTensorTypeAndShapeInfo().GetShape() != std::vector<std::int64_t>{1, 10}) {
+            outputs.front().GetTensorTypeAndShapeInfo().GetShape() != output_shape) {
             throw RequestError("model produced an invalid benchmark output");
         }
         const auto* scores = outputs.front().GetTensorData<float>();
-        if (std::any_of(scores, scores + 10, [](float score) { return !std::isfinite(score); })) {
+        if (std::any_of(scores, scores + class_count, [](float score) { return !std::isfinite(score); })) {
             throw RequestError("model produced NaN or infinity scores");
         }
     };
@@ -622,19 +650,18 @@ Json benchmark_evaluation_file(const Json& request) {
         Json values = Json::array();
         for (std::uint64_t run = 0; run < runs_per_round; ++run) {
             prepare_input(tensor);
-            const std::int64_t shape[] = {1, 1, 28, 28};
-            auto input = Ort::Value::CreateTensor<float>(memory_info, tensor.data(), tensor.size(), shape, 4);
+            auto input = Ort::Value::CreateTensor<float>(memory_info, tensor.data(), tensor.size(), input_shape.data(), input_shape.size());
             const auto start = std::chrono::steady_clock::now();
             auto outputs = session.Run(run_options, input_names, &input, 1, output_names, 1);
             const auto elapsed = std::chrono::duration<double, std::milli>(
                 std::chrono::steady_clock::now() - start).count();
             if (outputs.size() != 1 || !outputs.front().IsTensor() ||
                 outputs.front().GetTensorTypeAndShapeInfo().GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
-                outputs.front().GetTensorTypeAndShapeInfo().GetShape() != std::vector<std::int64_t>{1, 10}) {
+                outputs.front().GetTensorTypeAndShapeInfo().GetShape() != output_shape) {
                 throw RequestError("model produced an invalid benchmark output");
             }
             const auto* scores = outputs.front().GetTensorData<float>();
-            if (std::any_of(scores, scores + 10, [](float score) { return !std::isfinite(score); })) {
+            if (std::any_of(scores, scores + class_count, [](float score) { return !std::isfinite(score); })) {
                 throw RequestError("model produced NaN or infinity scores");
             }
             samples_ms.push_back(elapsed);

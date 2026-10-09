@@ -111,4 +111,9 @@ if(BUILD_TESTING)
             "-DTENSOR_PATH=${CMAKE_CURRENT_BINARY_DIR}/one-byte-benchmark-tensor.bin"
             "-DEXPECTED_CODE=INVALID_INPUT"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_evaluates_and_benchmarks_generic_tensor_shape
+        COMMAND powershell.exe -NoProfile -ExecutionPolicy Bypass
+            -File "${CMAKE_CURRENT_SOURCE_DIR}/tests/file_tensor_classifier_test.ps1"
+            -Worker "$<TARGET_FILE:quantforge-benchmark-worker>"
+            -Model "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/tiny-classifier-1x3.onnx")
 endif()
