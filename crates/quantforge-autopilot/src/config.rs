@@ -34,6 +34,7 @@ pub struct OptimizationConfig {
     /// Requested candidate families in canonical execution order; baseline is implicit.
     pub candidate_families: Vec<String>,
     pub time_budget_seconds: u64,
+    pub candidate_timeout_seconds: u64,
     pub seed: u64,
 }
 
@@ -83,6 +84,7 @@ impl OptimizationConfig {
             "--max-candidates",
             "--candidates",
             "--time-budget",
+            "--candidate-timeout",
             "--seed",
         ]
         .into_iter()
@@ -146,6 +148,9 @@ impl OptimizationConfig {
             time_budget_seconds: values
                 .get("--time-budget")
                 .map_or(Ok(1_800), |value| parse_duration(value))?,
+            candidate_timeout_seconds: values
+                .get("--candidate-timeout")
+                .map_or(Ok(600), |value| parse_duration(value))?,
             seed: values
                 .get("--seed")
                 .map_or(Ok(42), |value| parse_integer(value, "seed"))?,
@@ -393,6 +398,7 @@ mod tests {
             ["baseline", "static-int8", "dynamic-int8"]
         );
         assert_eq!(config.time_budget_seconds, 1_800);
+        assert_eq!(config.candidate_timeout_seconds, 600);
         assert_eq!(config.seed, 42);
     }
 
@@ -403,6 +409,7 @@ mod tests {
         set_option(&mut args, "--max-accuracy-loss", "0.5pp");
         set_option(&mut args, "--max-candidates", "12");
         set_option(&mut args, "--time-budget", "2h");
+        set_option(&mut args, "--candidate-timeout", "15m");
         set_option(&mut args, "--seed", "7");
 
         let config = OptimizationConfig::parse_args(&args).expect("valid config");
@@ -410,6 +417,7 @@ mod tests {
         assert_eq!(config.max_accuracy_loss_basis_points, 50);
         assert_eq!(config.max_candidates, 12);
         assert_eq!(config.time_budget_seconds, 7_200);
+        assert_eq!(config.candidate_timeout_seconds, 900);
         assert_eq!(config.seed, 7);
     }
 

@@ -1,7 +1,98 @@
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+static OPTIMIZE_CANCELLATION: OnceLock<quantforge_core::worker::CancellationToken> =
+    OnceLock::new();
+
+// Windows control-handler ABI boundary. The callback only performs an atomic signal.
+#[allow(unsafe_code)]
+mod windows_console_control {
+    use super::OPTIMIZE_CANCELLATION;
+
+    #[cfg(windows)]
+    unsafe extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+
+    #[cfg(windows)]
+    unsafe extern "system" fn optimize_console_handler(event: u32) -> i32 {
+        if matches!(event, 0 | 1) {
+            if let Some(token) = OPTIMIZE_CANCELLATION.get() {
+                token.cancel();
+                return 1;
+            }
+        }
+        0
+    }
+
+    #[cfg(windows)]
+    pub(super) fn register() -> bool {
+        // SAFETY: the callback has the required Win32 ABI and does not retain pointers.
+        unsafe { SetConsoleCtrlHandler(Some(optimize_console_handler), 1) != 0 }
+    }
+
+    #[cfg(not(windows))]
+    pub(super) fn register() -> bool {
+        true
+    }
+}
+
+fn install_optimize_cancellation_handler(
+    token: quantforge_core::worker::CancellationToken,
+) -> Result<(), String> {
+    OPTIMIZE_CANCELLATION
+        .set(token)
+        .map_err(|_| "optimization cancellation handler is already installed".to_owned())?;
+    // The handler only flips an atomic cancellation signal; worker cleanup runs
+    // on the orchestration thread after the subprocess supervisor observes it.
+    if !windows_console_control::register() {
+        return Err("could not register the Windows Ctrl+C handler".to_owned());
+    }
+    Ok(())
+}
+
+struct ExperimentDeadline {
+    stop: Arc<AtomicBool>,
+    watcher: Option<JoinHandle<()>>,
+}
+
+impl ExperimentDeadline {
+    fn start(token: quantforge_core::worker::CancellationToken, budget: Duration) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let watcher_stop = Arc::clone(&stop);
+        let watcher = thread::spawn(move || {
+            let started = Instant::now();
+            while !watcher_stop.load(Ordering::Acquire) {
+                if started.elapsed() >= budget {
+                    token.expire_deadline();
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+        Self {
+            stop,
+            watcher: Some(watcher),
+        }
+    }
+}
+
+impl Drop for ExperimentDeadline {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(watcher) = self.watcher.take() {
+            let _ = watcher.join();
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let mut arguments = env::args().skip(1);
@@ -32,6 +123,7 @@ Optimize options:
   --candidates LIST          baseline,static-int8,dynamic-int8 (default: all)
   --max-candidates COUNT     Default 40
   --time-budget DURATION     Default 30m; units s, m, h
+  --candidate-timeout DURATION Default 10m per candidate worker stage
   --seed INTEGER             Default 42");
             ExitCode::SUCCESS
         }
@@ -157,23 +249,32 @@ fn optimize_command(options: &[String]) -> Result<(), (u8, String)> {
     }
     let config = quantforge_autopilot::config::OptimizationConfig::parse_args(&config_args)
         .map_err(|error| (2, format!("invalid optimize configuration: {error}")))?;
-    execute_optimization(&config, worker_override, json_output)
+    let cancellation = quantforge_core::worker::CancellationToken::default();
+    install_optimize_cancellation_handler(cancellation.clone()).map_err(|error| (3, error))?;
+    execute_optimization(&config, worker_override, json_output, &cancellation)
 }
 
 fn execute_optimization(
     config: &quantforge_autopilot::config::OptimizationConfig,
     quantization_worker_override: Option<PathBuf>,
     json_output: bool,
+    cancellation: &quantforge_core::worker::CancellationToken,
 ) -> Result<(), (u8, String)> {
     // This command intentionally dispatches through the established Rust worker,
     // evaluation, artifact-store and comparison APIs; it does not run inference itself.
-    optimization_pipeline(config, quantization_worker_override, json_output)
+    optimization_pipeline(
+        config,
+        quantization_worker_override,
+        json_output,
+        cancellation,
+    )
 }
 
 fn optimization_pipeline(
     config: &quantforge_autopilot::config::OptimizationConfig,
     quantization_worker_override: Option<PathBuf>,
     json_output: bool,
+    cancellation: &quantforge_core::worker::CancellationToken,
 ) -> Result<(), (u8, String)> {
     use quantforge_autopilot::comparison::{
         compare_candidates, persist_candidate_records, BenchmarkConfiguration, CandidateRecord,
@@ -265,7 +366,7 @@ fn optimization_pipeline(
     );
     let experiment = store.create(&ExperimentSpec {
         id: experiment_id.clone(),
-        configuration: serde_json::json!({"workflow":"optimize-v1","objective":"p50-latency","candidate_families":config.candidate_families,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds}),
+        configuration: serde_json::json!({"workflow":"optimize-v1","objective":"p50-latency","candidate_families":config.candidate_families,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
         source_model_sha256: source_artifact.sha256.clone(), validation_manifest_sha256: validation_hash.clone(), calibration_manifest_sha256: Some(calibration_hash.clone()),
     }).map_err(|error| (3, format!("could not create experiment: {error}")))?;
     store
@@ -278,14 +379,23 @@ fn optimization_pipeline(
             &serde_json::json!({"stage":"baseline"}),
         )
         .map_err(|error| (3, error.to_string()))?;
+    let started = Instant::now();
+    let deadline = ExperimentDeadline::start(
+        cancellation.clone(),
+        Duration::from_secs(config.time_budget_seconds),
+    );
     let run = (|| -> Result<serde_json::Value, (u8, String)> {
-        let started = std::time::Instant::now();
-        let baseline = quantforge_core::evaluation::evaluate_uci_optdigits_top1(
+        let baseline_timeout = remaining_duration(started, config.time_budget_seconds);
+        let baseline = quantforge_core::evaluation::evaluate_uci_optdigits_top1_controlled(
             &model,
             &dataset,
             &preprocessing,
             &native,
             &cwd,
+            quantforge_core::evaluation::EvaluationControl {
+                cancellation,
+                timeout: baseline_timeout,
+            },
         )
         .map_err(|error| (3, format!("baseline evaluation failed: {error}")))?;
         if baseline.dataset_id != manifest.dataset_id
@@ -356,6 +466,7 @@ fn optimization_pipeline(
             .iter()
             .any(|family| family == "static-int8")
         {
+            let candidate_started = Instant::now();
             let candidate_id = "static-int8-qdq-minmax".to_owned();
             let mut transformation = serde_json::json!({"method":"static_int8","quant_format":"QDQ","calibration_method":"MinMax","per_channel":false,"reduce_range":false,"op_types_to_quantize":["MatMul","Gemm"]});
             let mut candidate = CandidateRecord {
@@ -404,21 +515,29 @@ fn optimization_pipeline(
                     &serde_json::json!({"candidate_id":candidate_id,"stage":"quantizing"}),
                 )
                 .map_err(|error| (3, error.to_string()))?;
-            if started.elapsed().as_secs() >= config.time_budget_seconds {
-                candidate.state = CandidateState::Cancelled;
+            if cancellation.is_cancelled() {
+                candidate.state = interrupted_candidate_state(cancellation);
+                candidate
+                    .rejection_reasons
+                    .push(interruption_reason(cancellation));
+            } else if started.elapsed().as_secs() >= config.time_budget_seconds {
+                cancellation.expire_deadline();
+                candidate.state = CandidateState::TimedOut;
                 candidate
                     .rejection_reasons
                     .push("time budget expired before candidate generation".into());
             } else {
-                let remaining_seconds = config
-                    .time_budget_seconds
-                    .saturating_sub(started.elapsed().as_secs())
-                    .max(1);
+                let worker_timeout = remaining_candidate_duration(
+                    candidate_started,
+                    started,
+                    config.time_budget_seconds,
+                    config.candidate_timeout_seconds,
+                );
                 let quantizer = quantforge_core::worker::WorkerSpec::new(quantizer.clone(), &cwd)
-                    .timeout(Duration::from_secs(remaining_seconds));
+                    .timeout(worker_timeout);
                 let conversion = quantforge_core::quantization::run_static_quantization(
                     &quantizer,
-                    &quantforge_core::worker::CancellationToken::default(),
+                    cancellation,
                     &model,
                     &calibration,
                     &validation,
@@ -462,13 +581,22 @@ fn optimization_pipeline(
                             )
                             .map_err(|error| (3, error.to_string()))?;
                         store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":"validating","quantized_node_types":result.quantized_node_types})).map_err(|error| (3, error.to_string()))?;
-                        match quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
+                        match quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
                             &result.model_path,
                             &model,
                             &dataset,
                             &preprocessing,
                             &native,
                             &cwd,
+                            quantforge_core::evaluation::EvaluationControl {
+                                cancellation,
+                                timeout: remaining_candidate_duration(
+                                    candidate_started,
+                                    started,
+                                    config.time_budget_seconds,
+                                    config.candidate_timeout_seconds,
+                                ),
+                            },
                         ) {
                             Ok(report) => {
                                 candidate.artifact_sha256 = Some(report.model_sha256.clone());
@@ -529,7 +657,17 @@ fn optimization_pipeline(
                                 store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":"evaluated_and_benchmarked","accuracy":report.top1_accuracy,"sample_count":report.sample_count})).map_err(|error| (3, error.to_string()))?;
                             }
                             Err(error) => {
-                                candidate.state = CandidateState::Failed;
+                            candidate.state = classify_candidate_error(
+                                cancellation,
+                                matches!(
+                                    error,
+                                    quantforge_core::evaluation::EvaluationError::Worker(
+                                        quantforge_core::worker::ProtocolWorkerError::Terminated(
+                                            quantforge_core::worker::WorkerTermination::TimedOut
+                                        )
+                                    )
+                                ),
+                            );
                                 candidate
                                     .rejection_reasons
                                     .push(format!("evaluation failed: {error}"));
@@ -537,7 +675,17 @@ fn optimization_pipeline(
                         }
                     }
                     Err(error) => {
-                        candidate.state = CandidateState::Failed;
+                        candidate.state = classify_candidate_error(
+                            cancellation,
+                            matches!(
+                                error,
+                                quantforge_core::quantization::QuantizationError::Worker(
+                                    quantforge_core::worker::ProtocolWorkerError::Terminated(
+                                        quantforge_core::worker::WorkerTermination::TimedOut
+                                    )
+                                )
+                            ),
+                        );
                         candidate
                             .rejection_reasons
                             .push(format!("quantization failed: {error}"));
@@ -557,6 +705,7 @@ fn optimization_pipeline(
             .iter()
             .any(|family| family == "dynamic-int8")
         {
+            let candidate_started = Instant::now();
             let dynamic_id = "dynamic-int8-matmul-gemm".to_owned();
             let dynamic_dir = output.join("candidates").join("dynamic-int8");
             std::fs::create_dir_all(&dynamic_dir).map_err(|error| (3, error.to_string()))?;
@@ -604,21 +753,29 @@ fn optimization_pipeline(
                     &serde_json::json!({"candidate_id":dynamic_id,"stage":"quantizing"}),
                 )
                 .map_err(|error| (3, error.to_string()))?;
-            if started.elapsed().as_secs() >= config.time_budget_seconds {
-                dynamic_candidate.state = CandidateState::Cancelled;
+            if cancellation.is_cancelled() {
+                dynamic_candidate.state = interrupted_candidate_state(cancellation);
+                dynamic_candidate
+                    .rejection_reasons
+                    .push(interruption_reason(cancellation));
+            } else if started.elapsed().as_secs() >= config.time_budget_seconds {
+                cancellation.expire_deadline();
+                dynamic_candidate.state = CandidateState::TimedOut;
                 dynamic_candidate
                     .rejection_reasons
                     .push("time budget expired before dynamic quantization".into());
             } else {
-                let remaining_seconds = config
-                    .time_budget_seconds
-                    .saturating_sub(started.elapsed().as_secs())
-                    .max(1);
+                let worker_timeout = remaining_candidate_duration(
+                    candidate_started,
+                    started,
+                    config.time_budget_seconds,
+                    config.candidate_timeout_seconds,
+                );
                 let dynamic_worker = quantforge_core::worker::WorkerSpec::new(quantizer, &cwd)
-                    .timeout(Duration::from_secs(remaining_seconds));
+                    .timeout(worker_timeout);
                 let dynamic_result = quantforge_core::quantization::run_dynamic_quantization(
                     &dynamic_worker,
-                    &quantforge_core::worker::CancellationToken::default(),
+                    cancellation,
                     &model,
                     &dynamic_dir,
                     &quantforge_core::quantization::DynamicQuantizationSettings::default(),
@@ -637,13 +794,22 @@ fn optimization_pipeline(
                         dynamic_candidate.artifact_size_complete = true;
                         store.record_event(&experiment.id, &serde_json::json!({"candidate_id":dynamic_id,"stage":"validating","quantized_node_types":result.quantized_node_types}))
                         .map_err(|error| (3, error.to_string()))?;
-                        match quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
+                        match quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
                             &result.model_path,
                             &model,
                             &dataset,
                             &preprocessing,
                             &native,
                             &cwd,
+                            quantforge_core::evaluation::EvaluationControl {
+                                cancellation,
+                                timeout: remaining_candidate_duration(
+                                    candidate_started,
+                                    started,
+                                    config.time_budget_seconds,
+                                    config.candidate_timeout_seconds,
+                                ),
+                            },
                         ) {
                             Ok(report) => {
                                 dynamic_candidate.artifact_sha256 =
@@ -699,7 +865,17 @@ fn optimization_pipeline(
                                 .map_err(|error| (3, error.to_string()))?;
                             }
                             Err(error) => {
-                                dynamic_candidate.state = CandidateState::Failed;
+                                dynamic_candidate.state = classify_candidate_error(
+                                    cancellation,
+                                    matches!(
+                                        error,
+                                        quantforge_core::evaluation::EvaluationError::Worker(
+                                            quantforge_core::worker::ProtocolWorkerError::Terminated(
+                                                quantforge_core::worker::WorkerTermination::TimedOut
+                                            )
+                                        )
+                                    ),
+                                );
                                 dynamic_candidate
                                     .rejection_reasons
                                     .push(format!("evaluation failed: {error}"));
@@ -721,7 +897,17 @@ fn optimization_pipeline(
                             .push(format!("{code:?}: {message}"));
                     }
                     Err(error) => {
-                        dynamic_candidate.state = CandidateState::Failed;
+                        dynamic_candidate.state = classify_candidate_error(
+                            cancellation,
+                            matches!(
+                                error,
+                                quantforge_core::quantization::QuantizationError::Worker(
+                                    quantforge_core::worker::ProtocolWorkerError::Terminated(
+                                        quantforge_core::worker::WorkerTermination::TimedOut
+                                    )
+                                )
+                            ),
+                        );
                         dynamic_candidate
                             .rejection_reasons
                             .push(format!("dynamic quantization failed: {error}"));
@@ -738,6 +924,9 @@ fn optimization_pipeline(
         if !comparison.finalists_requiring_rebenchmark.is_empty() {
             let finalists = comparison.finalists_requiring_rebenchmark.clone();
             for finalist_id in finalists {
+                if cancellation.is_cancelled() {
+                    break;
+                }
                 let Some(record_index) = records
                     .iter()
                     .position(|record| record.candidate_id == finalist_id)
@@ -749,24 +938,38 @@ fn optimization_pipeline(
                 let mut extra_samples = 0_usize;
                 let mut extra_rounds = 0_u32;
                 let mut remeasurement_error = None;
+                let candidate_started = Instant::now();
                 for _ in 0..3 {
                     let measured = if finalist_id == "baseline" {
-                        quantforge_core::evaluation::evaluate_uci_optdigits_top1(
+                        quantforge_core::evaluation::evaluate_uci_optdigits_top1_controlled(
                             &model,
                             &dataset,
                             &preprocessing,
                             &native,
                             &cwd,
+                            quantforge_core::evaluation::EvaluationControl {
+                                cancellation,
+                                timeout: remaining_duration(started, config.time_budget_seconds),
+                            },
                         )
                     } else if finalist_id == "static-int8-qdq-minmax" {
                         if let Some(candidate_model) = &candidate_model_path {
-                            quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
+                            quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
                                 candidate_model,
                                 &model,
                                 &dataset,
                                 &preprocessing,
                                 &native,
                                 &cwd,
+                                quantforge_core::evaluation::EvaluationControl {
+                                    cancellation,
+                                    timeout: remaining_candidate_duration(
+                                        candidate_started,
+                                        started,
+                                        config.time_budget_seconds,
+                                        config.candidate_timeout_seconds,
+                                    ),
+                                },
                             )
                         } else {
                             remeasurement_error =
@@ -774,13 +977,22 @@ fn optimization_pipeline(
                             break;
                         }
                     } else if let Some(candidate_model) = &dynamic_candidate_model_path {
-                        quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
+                        quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
                             candidate_model,
                             &model,
                             &dataset,
                             &preprocessing,
                             &native,
                             &cwd,
+                            quantforge_core::evaluation::EvaluationControl {
+                                cancellation,
+                                timeout: remaining_candidate_duration(
+                                    candidate_started,
+                                    started,
+                                    config.time_budget_seconds,
+                                    config.candidate_timeout_seconds,
+                                ),
+                            },
                         )
                     } else {
                         remeasurement_error =
@@ -833,18 +1045,38 @@ fn optimization_pipeline(
             serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
         )
     })();
+    if started.elapsed() >= Duration::from_secs(config.time_budget_seconds) {
+        cancellation.expire_deadline();
+    }
+    drop(deadline);
     match run {
-        Ok(report) => {
-            let selected = report["comparison"]["selected_candidate_id"].as_str();
+        Ok(mut report) => {
+            let selected = report["comparison"]["selected_candidate_id"]
+                .as_str()
+                .map(str::to_owned);
+            let interrupted = cancellation.is_cancelled();
+            report["experiment_status"] = serde_json::json!(if interrupted {
+                if cancellation.is_deadline_expired() {
+                    "timed_out"
+                } else {
+                    "cancelled"
+                }
+            } else if selected.is_some() {
+                "succeeded"
+            } else {
+                "infeasible"
+            });
             store
                 .transition(
                     &experiment.id,
-                    if selected.is_some() {
+                    if interrupted {
+                        ExperimentStatus::Cancelled
+                    } else if selected.is_some() {
                         ExperimentStatus::Succeeded
                     } else {
                         ExperimentStatus::Infeasible
                     },
-                    &serde_json::json!({"selected_candidate_id":selected}),
+                    &serde_json::json!({"selected_candidate_id":selected,"termination":if cancellation.is_deadline_expired(){"time_budget_expired"}else if interrupted{"user_cancelled"}else{"completed"}}),
                 )
                 .map_err(|error| (3, error.to_string()))?;
             let report_path = output.join("optimization.json");
@@ -880,16 +1112,94 @@ fn optimization_pipeline(
                 );
                 println!("Report: {}", report_path.display());
             }
-            Ok(())
+            if interrupted {
+                Err((
+                    4,
+                    if cancellation.is_deadline_expired() {
+                        "optimization time budget expired; completed evidence was saved".into()
+                    } else {
+                        "optimization cancelled; completed evidence was saved".into()
+                    },
+                ))
+            } else {
+                Ok(())
+            }
         }
         Err(error) => {
+            let interrupted = cancellation.is_cancelled();
             let _ = store.transition(
                 &experiment.id,
-                ExperimentStatus::Failed,
-                &serde_json::json!({"error":error.1}),
+                if interrupted {
+                    ExperimentStatus::Cancelled
+                } else {
+                    ExperimentStatus::Failed
+                },
+                &serde_json::json!({"error":error.1,"termination":if cancellation.is_deadline_expired(){"time_budget_expired"}else if interrupted{"user_cancelled"}else{"failed"}}),
             );
-            Err(error)
+            if interrupted {
+                Err((
+                    4,
+                    if cancellation.is_deadline_expired() {
+                        format!("optimization time budget expired: {}", error.1)
+                    } else {
+                        format!("optimization cancelled: {}", error.1)
+                    },
+                ))
+            } else {
+                Err(error)
+            }
         }
+    }
+}
+
+fn remaining_duration(started: Instant, budget_seconds: u64) -> Duration {
+    Duration::from_secs(
+        budget_seconds
+            .saturating_sub(started.elapsed().as_secs())
+            .max(1),
+    )
+}
+
+fn remaining_candidate_duration(
+    candidate_started: Instant,
+    experiment_started: Instant,
+    experiment_budget_seconds: u64,
+    candidate_budget_seconds: u64,
+) -> Duration {
+    remaining_duration(experiment_started, experiment_budget_seconds).min(remaining_duration(
+        candidate_started,
+        candidate_budget_seconds,
+    ))
+}
+
+fn interrupted_candidate_state(
+    cancellation: &quantforge_core::worker::CancellationToken,
+) -> quantforge_autopilot::comparison::CandidateState {
+    if cancellation.is_deadline_expired() {
+        quantforge_autopilot::comparison::CandidateState::TimedOut
+    } else {
+        quantforge_autopilot::comparison::CandidateState::Cancelled
+    }
+}
+
+fn classify_candidate_error(
+    cancellation: &quantforge_core::worker::CancellationToken,
+    worker_timed_out: bool,
+) -> quantforge_autopilot::comparison::CandidateState {
+    if cancellation.is_deadline_expired() || worker_timed_out {
+        quantforge_autopilot::comparison::CandidateState::TimedOut
+    } else if cancellation.is_cancelled() {
+        quantforge_autopilot::comparison::CandidateState::Cancelled
+    } else {
+        quantforge_autopilot::comparison::CandidateState::Failed
+    }
+}
+
+fn interruption_reason(cancellation: &quantforge_core::worker::CancellationToken) -> String {
+    if cancellation.is_deadline_expired() {
+        "experiment time budget expired".into()
+    } else {
+        "user cancellation requested".into()
     }
 }
 
@@ -1889,4 +2199,22 @@ fn inspect_command(options: &[String]) -> Result<(), (u8, String)> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod optimize_deadline_tests {
+    use super::ExperimentDeadline;
+    use quantforge_core::worker::CancellationToken;
+    use std::thread;
+    use std::time::Duration;
+
+    #[test]
+    fn experiment_deadline_propagates_timeout_to_shared_worker_token() {
+        let token = CancellationToken::default();
+        let deadline = ExperimentDeadline::start(token.clone(), Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(60));
+        assert!(token.is_cancelled());
+        assert!(token.is_deadline_expired());
+        drop(deadline);
+    }
 }

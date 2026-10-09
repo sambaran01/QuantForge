@@ -65,6 +65,13 @@ pub struct BenchmarkSummary {
     pub round_latencies_ms: Vec<Vec<f64>>,
 }
 
+/// Cancellation and wall-clock worker bound for one evaluation-plus-benchmark run.
+#[derive(Clone, Copy, Debug)]
+pub struct EvaluationControl<'a> {
+    pub cancellation: &'a CancellationToken,
+    pub timeout: Duration,
+}
+
 /// Evaluates UCI Optical Digits test CSV rows against a single-input float32 classifier.
 /// This is a named cross-domain adapter, not the ONNX Zoo model's MNIST validation result.
 pub fn evaluate_uci_optdigits_top1(
@@ -74,6 +81,28 @@ pub fn evaluate_uci_optdigits_top1(
     worker: &Path,
     working_directory: &Path,
 ) -> Result<Top1Report, EvaluationError> {
+    evaluate_uci_optdigits_top1_controlled(
+        model,
+        dataset,
+        preprocessing,
+        worker,
+        working_directory,
+        EvaluationControl {
+            cancellation: &CancellationToken::default(),
+            timeout: Duration::from_secs(300),
+        },
+    )
+}
+
+/// Runs the baseline evaluation and benchmark under the caller's cancellation token and limit.
+pub fn evaluate_uci_optdigits_top1_controlled(
+    model: &Path,
+    dataset: &Path,
+    preprocessing: &Path,
+    worker: &Path,
+    working_directory: &Path,
+    control: EvaluationControl<'_>,
+) -> Result<Top1Report, EvaluationError> {
     evaluate_uci_optdigits_top1_internal(
         model,
         dataset,
@@ -81,6 +110,7 @@ pub fn evaluate_uci_optdigits_top1(
         worker,
         working_directory,
         None,
+        control,
     )
 }
 
@@ -125,6 +155,30 @@ pub fn evaluate_uci_optdigits_candidate_top1(
     worker: &Path,
     working_directory: &Path,
 ) -> Result<Top1Report, EvaluationError> {
+    evaluate_uci_optdigits_candidate_top1_controlled(
+        candidate_model,
+        baseline_model,
+        dataset,
+        preprocessing,
+        worker,
+        working_directory,
+        EvaluationControl {
+            cancellation: &CancellationToken::default(),
+            timeout: Duration::from_secs(300),
+        },
+    )
+}
+
+/// Runs candidate evaluation and benchmarking with shared cancellation and a worker time cap.
+pub fn evaluate_uci_optdigits_candidate_top1_controlled(
+    candidate_model: &Path,
+    baseline_model: &Path,
+    dataset: &Path,
+    preprocessing: &Path,
+    worker: &Path,
+    working_directory: &Path,
+    control: EvaluationControl<'_>,
+) -> Result<Top1Report, EvaluationError> {
     let baseline_model = baseline_model.canonicalize().map_err(EvaluationError::Io)?;
     let baseline_sha256 = hash_file(&baseline_model)?;
     evaluate_uci_optdigits_top1_internal(
@@ -134,6 +188,7 @@ pub fn evaluate_uci_optdigits_candidate_top1(
         worker,
         working_directory,
         Some(&baseline_sha256),
+        control,
     )
 }
 
@@ -144,6 +199,7 @@ fn evaluate_uci_optdigits_top1_internal(
     worker: &Path,
     working_directory: &Path,
     baseline_model_sha256: Option<&str>,
+    control: EvaluationControl<'_>,
 ) -> Result<Top1Report, EvaluationError> {
     let preprocessing_bytes = read_limited(preprocessing, 64 * 1024)?;
     let spec: PreprocessingSpec = serde_json::from_slice(&preprocessing_bytes)
@@ -209,18 +265,18 @@ fn evaluate_uci_optdigits_top1_internal(
         ("sample_count".to_owned(), samples.len().into()),
         ("sample_shape".to_owned(), serde_json::json!([1, 1, 28, 28])),
     ]);
+    let worker_timeout_seconds = control.timeout.as_secs().max(1);
     let request = WorkerRequest::new(
         format!("evaluate-{}", std::process::id()),
         "evaluate_top1",
         inputs.clone(),
         JsonObject::new(),
-        300,
+        worker_timeout_seconds,
         "runs/baseline",
     )
     .map_err(EvaluationError::Protocol)?;
-    let specification =
-        WorkerSpec::new(worker, working_directory).timeout(Duration::from_secs(300));
-    let output = run_protocol_worker(&specification, &request, &CancellationToken::default())
+    let specification = WorkerSpec::new(worker, working_directory).timeout(control.timeout);
+    let output = run_protocol_worker(&specification, &request, control.cancellation)
         .map_err(EvaluationError::Worker)?;
     let benchmark_request = WorkerRequest::new(
         format!("benchmark-{}", std::process::id()),
@@ -232,16 +288,13 @@ fn evaluate_uci_optdigits_top1_internal(
             ("runs_per_round".to_owned(), 100.into()),
             ("intra_op_threads".to_owned(), 1.into()),
         ]),
-        300,
+        worker_timeout_seconds,
         "runs/baseline",
     )
     .map_err(EvaluationError::Protocol)?;
-    let benchmark_output = run_protocol_worker(
-        &specification,
-        &benchmark_request,
-        &CancellationToken::default(),
-    )
-    .map_err(EvaluationError::Worker)?;
+    let benchmark_output =
+        run_protocol_worker(&specification, &benchmark_request, control.cancellation)
+            .map_err(EvaluationError::Worker)?;
     let benchmark_value = match benchmark_output.response {
         WorkerResponse::Ok { result, .. } => {
             serde_json::to_value(result).map_err(|_| EvaluationError::InvalidWorkerResponse)?

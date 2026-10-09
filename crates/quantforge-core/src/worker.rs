@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -21,17 +21,31 @@ type ReaderTask = JoinHandle<io::Result<CapturedOutput>>;
 
 /// A cloneable cancellation signal shared with a running worker.
 #[derive(Clone, Debug, Default)]
-pub struct CancellationToken(Arc<AtomicBool>);
+pub struct CancellationToken(Arc<AtomicU8>);
 
 impl CancellationToken {
     /// Requests cancellation. The worker runner observes this and terminates the worker.
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        let _ = self
+            .0
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// Requests a deadline expiration distinct from user cancellation.
+    pub fn expire_deadline(&self) {
+        let _ = self
+            .0
+            .compare_exchange(0, 2, Ordering::AcqRel, Ordering::Acquire);
     }
 
     /// Returns true after cancellation has been requested.
     pub fn is_cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) != 0
+    }
+
+    /// Returns true when an experiment or candidate deadline expired.
+    pub fn is_deadline_expired(&self) -> bool {
+        self.0.load(Ordering::Acquire) == 2
     }
 }
 
@@ -317,6 +331,10 @@ pub fn run_worker(
                 WorkerTermination::OutputLimitExceeded(stream),
                 child.wait()?,
             );
+        }
+        if cancellation.is_deadline_expired() {
+            terminate_process_tree(&mut child);
+            break (WorkerTermination::TimedOut, child.wait()?);
         }
         if cancellation.is_cancelled() {
             terminate_process_tree(&mut child);
@@ -607,6 +625,31 @@ mod tests {
         )?;
         canceller.join().expect("cancellation helper thread");
         assert_eq!(cancelled.termination, WorkerTermination::Cancelled);
+
+        let deadline = CancellationToken::default();
+        let expire_signal = deadline.clone();
+        let expirer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            expire_signal.expire_deadline();
+        });
+        let expired = run_worker(
+            &fixture("sleep", Duration::from_secs(5), 1024),
+            b"{}\n",
+            &deadline,
+        )?;
+        expirer.join().expect("deadline helper thread");
+        assert_eq!(expired.termination, WorkerTermination::TimedOut);
+
+        let user_cancel = CancellationToken::default();
+        user_cancel.cancel();
+        user_cancel.expire_deadline();
+        assert!(user_cancel.is_cancelled());
+        assert!(!user_cancel.is_deadline_expired());
+        let deadline_cancel = CancellationToken::default();
+        deadline_cancel.expire_deadline();
+        deadline_cancel.cancel();
+        assert!(deadline_cancel.is_cancelled());
+        assert!(deadline_cancel.is_deadline_expired());
         Ok(())
     }
 

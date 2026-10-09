@@ -18,6 +18,7 @@ pub enum CandidateState {
     Unsupported,
     Failed,
     Cancelled,
+    TimedOut,
 }
 
 /// Hardware identity captured alongside a benchmark; performance is machine-specific.
@@ -428,15 +429,18 @@ mod tests {
             candidate("failed", 2.0, 1),
             candidate("cancelled", 3.0, 1),
             candidate("unsupported", 4.0, 1),
+            candidate("timed-out", 5.0, 1),
         ];
         values[1].state = CandidateState::Pending;
         values[2].state = CandidateState::Failed;
         values[3].state = CandidateState::Cancelled;
         values[4].state = CandidateState::Unsupported;
+        values[5].state = CandidateState::TimedOut;
         let report = compare_candidates(&mut values, Constraints::default(), 0.0);
         assert_eq!(report.selected_candidate_id.as_deref(), Some("feasible"));
         assert_eq!(report.ranked_candidate_ids, ["feasible"]);
         assert_eq!(values[4].state, CandidateState::Unsupported);
+        assert_eq!(values[5].state, CandidateState::TimedOut);
     }
 
     #[test]

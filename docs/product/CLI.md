@@ -19,7 +19,7 @@ quantforge compare --output runs/experiment --experiment experiment-id [--json]
 quantforge recover --output runs/base [--json]
 quantforge gc --output runs/base [--minimum-age-hours 24] [--json]
 quantforge quantize dynamic --model model.onnx --output runs/dynamic-int8 [--worker path] [--per-channel] [--reduce-range] [--op-type MatMul] [--exclude-node node-name] [--json]
-quantforge optimize --model model.onnx --dataset heldout.csv --calibration calibration.json --validation validation.json --preprocess preprocess.json --metric top1-accuracy --candidates baseline,static-int8,dynamic-int8 --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --max-candidates 40 --time-budget 30m --seed 42 --output runs/exp1
+quantforge optimize --model model.onnx --dataset heldout.csv --calibration calibration.json --validation validation.json --preprocess preprocess.json --metric top1-accuracy --candidates baseline,static-int8,dynamic-int8 --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --max-candidates 40 --time-budget 30m --candidate-timeout 10m --seed 42 --output runs/exp1
 quantforge report --run runs/exp1 --format html
 ```
 
@@ -31,12 +31,12 @@ On Windows, `inspect` and `baseline` run adjacent `quantforge-benchmark-worker.e
 - `1pp` = absolute accuracy fraction 0.01, not relative 1%. Accuracy loss accepts percentage-point values such as `1pp` and `0.5pp`.
 - `--objective p50-latency` measures CPU steady-state inference under a recorded workload.
 - Calibration and validation manifests must refer to non-overlapping samples.
-- `optimize` currently supports only `top1-accuracy` on the pinned UCI Optdigits adapter and the baseline, static QDQ, and dynamic INT8 families. A feasible candidate is not automatically an improvement; the measured baseline may win. Full Autopilot budgets, cancellation, and hardware-aware search are not implemented.
+- `optimize` currently supports only `top1-accuracy` on the pinned UCI Optdigits adapter and the baseline, static QDQ, and dynamic INT8 families. A feasible candidate is not automatically an improvement; the measured baseline may win. `--candidate-timeout` bounds each candidate worker stage (default 10 minutes); `--time-budget` bounds the whole experiment (default 30 minutes). The experiment deadline is enforced while worker calls are blocked. On Windows, Ctrl+C requests cancellation and the active worker process tree is terminated. Completed candidate evidence is retained. The journal uses its existing `cancelled` terminal state for user cancellation and experiment-budget expiry; `optimization.json` distinguishes `cancelled` from `timed_out`. Candidate snapshots use `timed_out` for candidate deadlines. Full deterministic Autopilot and hardware-aware search are not implemented.
 - `workers/quantization/tests/fixtures/dynamic-classifier.onnx` is a small supported MatMul fixture with a matching preprocessing specification. It can be used with `--candidates baseline,dynamic-int8` and the existing held-out Optdigits CSV/manifest to exercise successful dynamic candidate inference and comparison. Fixture results are not performance claims.
 
 ## Exit codes (current subset)
 
-`0` help/version/inspect/baseline/quantize/optimize/compare success; `2` invalid arguments/configuration; `3` worker, evaluation or persistence failure/infeasible run. Other planned result codes remain undefined until corresponding behavior exists and is tested.
+`0` help/version/inspect/baseline/quantize/optimize/compare success; `2` invalid arguments/configuration; `3` worker, evaluation or persistence failure/infeasible run; `4` optimize cancellation or experiment time-budget expiry. Other planned result codes remain undefined until corresponding behavior exists and is tested.
 
 ## Output contract
 

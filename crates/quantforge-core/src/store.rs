@@ -371,6 +371,7 @@ impl ExperimentStore {
                             | "unsupported"
                             | "failed"
                             | "cancelled"
+                            | "timed_out"
                     )
                 })
         {
@@ -962,9 +963,13 @@ mod tests {
         store
             .save_candidate_record("run-candidates", "unsupported-3", &unsupported)
             .expect("save unsupported outcome");
+        let timed_out = json!({"candidate_id":"timed-out-4","state":"timed_out"});
+        store
+            .save_candidate_record("run-candidates", "timed-out-4", &timed_out)
+            .expect("save timed out outcome");
         assert_eq!(
             store.candidate_records("run-candidates").expect("load"),
-            vec![updated, second, unsupported]
+            vec![updated, second, timed_out, unsupported]
         );
         assert!(matches!(
             store.save_candidate_record(
@@ -985,7 +990,7 @@ mod tests {
                 .candidate_records("run-candidates")
                 .expect("persisted")
                 .len(),
-            3
+            4
         );
         drop(reopened);
         let _ = std::fs::remove_file(path);
