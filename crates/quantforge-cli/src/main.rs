@@ -443,14 +443,26 @@ fn optimization_pipeline(
             runs_per_round: report.benchmark.runs_per_round as u32,
             input_workload_sha256: report.dataset_sha256.clone(),
         };
-        let hardware = |report: &quantforge_core::evaluation::Top1Report| HardwareProfile {
-            cpu_vendor: "not reported by native worker".into(),
-            cpu_model: report.benchmark.cpu.clone(),
-            logical_processors: report.benchmark.logical_processors,
-            instruction_sets: Vec::new(),
-            operating_system: report.benchmark.os.clone(),
-            onnxruntime_version: report.benchmark.runtime_version.clone(),
-            execution_provider: report.benchmark.execution_provider.clone(),
+        let hardware = |report: &quantforge_core::evaluation::Top1Report| {
+            let detected = quantforge_core::hardware::detect();
+            HardwareProfile {
+                cpu_vendor: detected.cpu_vendor.unwrap_or_else(|| "unknown".into()),
+                cpu_model: detected
+                    .cpu_model
+                    .unwrap_or_else(|| report.benchmark.cpu.clone()),
+                logical_processors: detected.logical_processors,
+                instruction_sets: detected.instruction_sets,
+                operating_system: report.benchmark.os.clone(),
+                onnxruntime_version: report.benchmark.runtime_version.clone(),
+                execution_provider: report.benchmark.execution_provider.clone(),
+                physical_cores: detected.physical_cores,
+                installed_memory_bytes: detected.installed_memory_bytes,
+                available_memory_bytes: detected.available_memory_bytes,
+                windows_version: detected.windows_version,
+                avx2: detected.avx2,
+                avx512: detected.avx512,
+                vnni: detected.vnni,
+            }
         };
         let mut records = vec![CandidateRecord {
             candidate_id: "baseline".into(),

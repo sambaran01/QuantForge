@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 pub mod artifacts;
 pub mod dataset;
 pub mod evaluation;
+pub mod hardware;
 pub mod input_contract;
 pub mod onnx_artifact;
 pub mod protocol;

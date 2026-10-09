@@ -32,6 +32,21 @@ pub struct HardwareProfile {
     pub operating_system: String,
     pub onnxruntime_version: String,
     pub execution_provider: String,
+    /// Additive host details; defaults keep earlier snapshots readable.
+    #[serde(default)]
+    pub physical_cores: Option<u32>,
+    #[serde(default)]
+    pub installed_memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub available_memory_bytes: Option<u64>,
+    #[serde(default)]
+    pub windows_version: Option<String>,
+    #[serde(default)]
+    pub avx2: bool,
+    #[serde(default)]
+    pub avx512: Vec<String>,
+    #[serde(default)]
+    pub vnni: Vec<String>,
 }
 
 /// Reproducible settings under which the serial benchmark ran.
@@ -338,6 +353,13 @@ mod tests {
                 operating_system: "Windows 11 x64".into(),
                 onnxruntime_version: "1.30.0".into(),
                 execution_provider: "CPUExecutionProvider".into(),
+                physical_cores: Some(4),
+                installed_memory_bytes: None,
+                available_memory_bytes: None,
+                windows_version: Some("Windows fixture".into()),
+                avx2: true,
+                avx512: Vec::new(),
+                vnni: Vec::new(),
             }),
             constraint_outcomes: Vec::new(),
             rejection_reasons: Vec::new(),
@@ -419,6 +441,24 @@ mod tests {
         );
         assert!(report.finalists_requiring_rebenchmark.is_empty());
         assert_eq!(report.selected_candidate_id.as_deref(), Some("only"));
+    }
+
+    #[test]
+    fn hardware_profile_reads_snapshots_without_additive_host_fields() {
+        let profile: HardwareProfile = serde_json::from_value(serde_json::json!({
+            "cpu_vendor":"GenuineIntel",
+            "cpu_model":"older CPU",
+            "logical_processors":8,
+            "instruction_sets":[],
+            "operating_system":"Windows x64",
+            "onnxruntime_version":"1.30.0",
+            "execution_provider":"CPUExecutionProvider"
+        }))
+        .expect("legacy snapshot remains readable");
+        assert_eq!(profile.physical_cores, None);
+        assert_eq!(profile.installed_memory_bytes, None);
+        assert!(!profile.avx2);
+        assert!(profile.avx512.is_empty());
     }
 
     #[test]
