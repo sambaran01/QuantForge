@@ -27,6 +27,8 @@ The Rust `quantforge-autopilot::lifecycle` module enforces these stage transitio
 
 The `scheduler` module orders candidate families deterministically and suppresses duplicate `CandidateFingerprint` values for the whole run, including after a queued candidate has been popped. `CandidateFingerprint::from_components` computes SHA-256 for the source model, transform recipe, optional calibration identifiers, toolchain, and settings as independent components. Callers must serialize structured recipe, calibration, toolchain, and setting inputs canonically and version those encodings. `Sha256Digest::hash_reader` hashes large artifacts incrementally with bounded memory. This identifies exact component bytes; it does not establish semantic equivalence between different serializations.
 
+The `comparison` module records candidate state and required evidence, rejects incomplete size, full-accuracy, hardware, runtime, benchmark-configuration or hash data, and uses the common hard-constraint evaluator before ranking. Feasible results sort by median latency, then artifact bytes, then candidate ID. Within the configured near-tie fraction (default policy: 2%), the report withholds winner selection and returns the finalists for additional serial benchmark rounds. The module is a domain decision engine; persistence and CLI/Autopilot orchestration are not yet connected.
+
 - Validate artifact parseability, inputs/outputs, numeric finiteness and shape consistency first.
 - Reject oversize artifacts before expensive evaluation.
 - Use a **conservative** screening subset: only reject clearly bad candidates using a defensible statistical or deterministic bound; uncertain candidates advance.

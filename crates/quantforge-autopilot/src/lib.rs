@@ -1,5 +1,6 @@
 //! Constraint definitions and candidate selection policy for QuantForge.
 
+pub mod comparison;
 pub mod config;
 pub mod lifecycle;
 pub mod scheduler;

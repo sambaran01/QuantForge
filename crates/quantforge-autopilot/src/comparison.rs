@@ -1,0 +1,358 @@
+//! Deterministic candidate evidence validation and latency ranking.
+
+use crate::{ConstraintDecision, Constraints};
+use std::cmp::Ordering;
+
+/// Persisted lifecycle state used by candidate comparison reports.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CandidateState {
+    Pending,
+    Running,
+    Validated,
+    Feasible,
+    Rejected,
+    Failed,
+    Cancelled,
+}
+
+/// Hardware identity captured alongside a benchmark; performance is machine-specific.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HardwareProfile {
+    pub cpu_vendor: String,
+    pub cpu_model: String,
+    pub logical_processors: u32,
+    pub instruction_sets: Vec<String>,
+    pub operating_system: String,
+    pub onnxruntime_version: String,
+    pub execution_provider: String,
+}
+
+/// Reproducible settings under which the serial benchmark ran.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct BenchmarkConfiguration {
+    pub intra_op_threads: u32,
+    pub warmup_count: u32,
+    pub round_count: u32,
+    pub runs_per_round: u32,
+    pub input_workload_sha256: String,
+}
+
+/// Full evaluation record consumed by candidate comparison.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CandidateRecord {
+    pub candidate_id: String,
+    pub parent_model_id: String,
+    pub transformation_configuration: String,
+    pub artifact_sha256: Option<String>,
+    pub artifact_bytes: Option<u64>,
+    pub artifact_size_complete: bool,
+    pub baseline_accuracy: Option<f64>,
+    pub accuracy: Option<f64>,
+    /// Absolute loss in [0,1], computed as baseline minus candidate accuracy.
+    pub accuracy_degradation: Option<f64>,
+    pub median_latency_us: Option<f64>,
+    pub p95_latency_us: Option<f64>,
+    pub benchmark_configuration: Option<BenchmarkConfiguration>,
+    pub hardware_profile: Option<HardwareProfile>,
+    pub constraint_outcomes: Vec<String>,
+    pub rejection_reasons: Vec<String>,
+    pub state: CandidateState,
+}
+
+/// Ranking and required finalist work for one comparison pass.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComparisonReport {
+    /// Feasible candidate IDs ordered by median latency, artifact size, then ID.
+    pub ranked_candidate_ids: Vec<String>,
+    /// Candidate IDs close enough to the fastest result to require more serial rounds.
+    pub finalists_requiring_rebenchmark: Vec<String>,
+    /// Set only when the fastest candidate is outside the configured near-tie band.
+    pub selected_candidate_id: Option<String>,
+}
+
+/// Classifies validated records and deterministically ranks feasible candidates.
+/// Incomplete evidence is rejected conservatively. Near-tied results have no winner
+/// until the caller adds finalist measurements and compares again.
+pub fn compare_candidates(
+    candidates: &mut [CandidateRecord],
+    constraints: Constraints,
+    near_tie_fraction: f64,
+) -> ComparisonReport {
+    let tie_band_valid = near_tie_fraction.is_finite() && (0.0..=1.0).contains(&near_tie_fraction);
+    for candidate in candidates.iter_mut() {
+        if candidate.state != CandidateState::Validated {
+            continue;
+        }
+        candidate.constraint_outcomes.clear();
+        candidate.rejection_reasons.clear();
+        let Some(reason) = incomplete_evidence_reason(candidate, tie_band_valid) else {
+            let baseline = candidate.baseline_accuracy.expect("evidence checked");
+            let accuracy = candidate.accuracy.expect("evidence checked");
+            let bytes = candidate.artifact_bytes.expect("evidence checked");
+            candidate.accuracy_degradation = Some(baseline - accuracy);
+            match constraints.evaluate(Some(baseline), Some(accuracy), bytes) {
+                ConstraintDecision::Feasible => {
+                    candidate.constraint_outcomes.push("feasible".to_owned());
+                    candidate.state = CandidateState::Feasible;
+                }
+                ConstraintDecision::RejectedArtifactSize {
+                    actual_bytes,
+                    maximum_bytes,
+                } => {
+                    candidate
+                        .constraint_outcomes
+                        .push("rejected_artifact_size".to_owned());
+                    candidate.rejection_reasons.push(format!(
+                        "artifact size {actual_bytes} bytes exceeds {maximum_bytes} bytes"
+                    ));
+                    candidate.state = CandidateState::Rejected;
+                }
+                ConstraintDecision::RejectedAccuracy { actual, minimum } => {
+                    candidate
+                        .constraint_outcomes
+                        .push("rejected_accuracy".to_owned());
+                    candidate.rejection_reasons.push(format!(
+                        "accuracy {actual:.8} is below required minimum {minimum:.8}"
+                    ));
+                    candidate.state = CandidateState::Rejected;
+                }
+                ConstraintDecision::InconclusiveAccuracyUnavailable => {
+                    reject_incomplete(candidate, "accuracy measurement is unavailable or invalid")
+                }
+                ConstraintDecision::InconclusiveInvalidConstraints => {
+                    reject_incomplete(candidate, "configured constraints are invalid")
+                }
+            }
+            continue;
+        };
+        reject_incomplete(candidate, reason);
+    }
+
+    let mut feasible: Vec<&CandidateRecord> = candidates
+        .iter()
+        .filter(|candidate| candidate.state == CandidateState::Feasible)
+        .collect();
+    feasible.sort_by(|left, right| compare_rank(left, right));
+    let ranked_candidate_ids = feasible
+        .iter()
+        .map(|candidate| candidate.candidate_id.clone())
+        .collect();
+    let fastest = feasible.first();
+    let finalists_requiring_rebenchmark = match fastest {
+        Some(best) if tie_band_valid => {
+            let best_latency = best
+                .median_latency_us
+                .expect("feasible candidate has latency");
+            feasible
+                .iter()
+                .take_while(|candidate| {
+                    candidate
+                        .median_latency_us
+                        .expect("feasible candidate has latency")
+                        <= best_latency * (1.0 + near_tie_fraction)
+                })
+                .map(|candidate| candidate.candidate_id.clone())
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let selected_candidate_id = if finalists_requiring_rebenchmark.len() == 1 {
+        finalists_requiring_rebenchmark.first().cloned()
+    } else {
+        None
+    };
+    ComparisonReport {
+        ranked_candidate_ids,
+        finalists_requiring_rebenchmark,
+        selected_candidate_id,
+    }
+}
+
+fn reject_incomplete(candidate: &mut CandidateRecord, reason: &str) {
+    candidate
+        .constraint_outcomes
+        .push("rejected_incomplete_evidence".to_owned());
+    candidate.rejection_reasons.push(reason.to_owned());
+    candidate.state = CandidateState::Rejected;
+}
+
+fn incomplete_evidence_reason(
+    candidate: &CandidateRecord,
+    tie_band_valid: bool,
+) -> Option<&'static str> {
+    if candidate.candidate_id.trim().is_empty()
+        || candidate.parent_model_id.trim().is_empty()
+        || candidate.transformation_configuration.trim().is_empty()
+    {
+        return Some("candidate identity or transformation configuration is missing");
+    }
+    if !candidate.artifact_size_complete || candidate.artifact_bytes.is_none() {
+        return Some("complete artifact size is unavailable");
+    }
+    if !candidate.artifact_sha256.as_deref().is_some_and(is_sha256) {
+        return Some("artifact SHA-256 is missing or invalid");
+    }
+    if !candidate.baseline_accuracy.is_some_and(valid_accuracy)
+        || !candidate.accuracy.is_some_and(valid_accuracy)
+    {
+        return Some("full baseline or candidate accuracy is unavailable or invalid");
+    }
+    if !candidate
+        .median_latency_us
+        .is_some_and(|value| value.is_finite() && value > 0.0)
+        || !candidate
+            .p95_latency_us
+            .is_some_and(|value| value.is_finite() && value > 0.0)
+        || candidate.p95_latency_us < candidate.median_latency_us
+    {
+        return Some("median or P95 latency measurement is missing or invalid");
+    }
+    let Some(configuration) = &candidate.benchmark_configuration else {
+        return Some("benchmark configuration is unavailable");
+    };
+    if configuration.intra_op_threads == 0
+        || configuration.round_count == 0
+        || configuration.runs_per_round == 0
+        || !is_sha256(&configuration.input_workload_sha256)
+    {
+        return Some("benchmark configuration is incomplete or invalid");
+    }
+    let Some(hardware) = &candidate.hardware_profile else {
+        return Some("hardware profile is unavailable");
+    };
+    if hardware.cpu_vendor.is_empty()
+        || hardware.cpu_model.is_empty()
+        || hardware.logical_processors == 0
+        || hardware.operating_system.is_empty()
+        || hardware.onnxruntime_version.is_empty()
+        || hardware.execution_provider != "CPUExecutionProvider"
+    {
+        return Some("CPU hardware/runtime profile is incomplete or unsupported");
+    }
+    if !tie_band_valid {
+        return Some("near-tie fraction must be finite and between zero and one");
+    }
+    None
+}
+
+fn valid_accuracy(value: f64) -> bool {
+    value.is_finite() && (0.0..=1.0).contains(&value)
+}
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
+fn compare_rank(left: &CandidateRecord, right: &CandidateRecord) -> Ordering {
+    left.median_latency_us
+        .unwrap()
+        .total_cmp(&right.median_latency_us.unwrap())
+        .then_with(|| left.artifact_bytes.cmp(&right.artifact_bytes))
+        .then_with(|| left.candidate_id.cmp(&right.candidate_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(id: &str, latency: f64, bytes: u64) -> CandidateRecord {
+        CandidateRecord {
+            candidate_id: id.into(),
+            parent_model_id: "baseline".into(),
+            transformation_configuration: "{\"version\":1}".into(),
+            artifact_sha256: Some("a".repeat(64)),
+            artifact_bytes: Some(bytes),
+            artifact_size_complete: true,
+            baseline_accuracy: Some(0.96),
+            accuracy: Some(0.95),
+            accuracy_degradation: None,
+            median_latency_us: Some(latency),
+            p95_latency_us: Some(latency * 1.2),
+            benchmark_configuration: Some(BenchmarkConfiguration {
+                intra_op_threads: 1,
+                warmup_count: 5,
+                round_count: 5,
+                runs_per_round: 100,
+                input_workload_sha256: "b".repeat(64),
+            }),
+            hardware_profile: Some(HardwareProfile {
+                cpu_vendor: "GenuineIntel".into(),
+                cpu_model: "test CPU".into(),
+                logical_processors: 8,
+                instruction_sets: vec!["AVX2".into()],
+                operating_system: "Windows 11 x64".into(),
+                onnxruntime_version: "1.30.0".into(),
+                execution_provider: "CPUExecutionProvider".into(),
+            }),
+            constraint_outcomes: Vec::new(),
+            rejection_reasons: Vec::new(),
+            state: CandidateState::Validated,
+        }
+    }
+
+    #[test]
+    fn ranks_only_feasible_candidates_and_uses_deterministic_ties() {
+        let mut values = vec![
+            candidate("z", 100.0, 900),
+            candidate("b", 100.0, 800),
+            candidate("a", 80.0, 1200),
+        ];
+        values[0].accuracy = Some(0.94);
+        let report = compare_candidates(&mut values, Constraints::default(), 0.0);
+        assert_eq!(values[0].state, CandidateState::Rejected);
+        assert_eq!(report.ranked_candidate_ids, ["a", "b"]);
+        assert_eq!(report.selected_candidate_id.as_deref(), Some("a"));
+        assert_eq!(values[1].accuracy_degradation, Some(0.010000000000000009));
+    }
+
+    #[test]
+    fn missing_size_accuracy_or_benchmark_provenance_cannot_become_feasible() {
+        let mut value = candidate("incomplete", 10.0, 100);
+        value.artifact_size_complete = false;
+        let report = compare_candidates(
+            std::slice::from_mut(&mut value),
+            Constraints::default(),
+            0.02,
+        );
+        assert!(report.ranked_candidate_ids.is_empty());
+        assert_eq!(value.state, CandidateState::Rejected);
+        assert!(value.rejection_reasons[0].contains("artifact size"));
+    }
+
+    #[test]
+    fn near_tied_finalists_withhold_winner_until_rebenchmark() {
+        let mut values = vec![
+            candidate("slightly-faster", 99.0, 900),
+            candidate("smaller", 100.0, 700),
+            candidate("slow", 140.0, 600),
+        ];
+        let report = compare_candidates(&mut values, Constraints::default(), 0.02);
+        assert_eq!(
+            report.finalists_requiring_rebenchmark,
+            ["slightly-faster", "smaller"]
+        );
+        assert_eq!(report.selected_candidate_id, None);
+        assert_eq!(
+            report.ranked_candidate_ids,
+            ["slightly-faster", "smaller", "slow"]
+        );
+    }
+
+    #[test]
+    fn pending_failed_and_cancelled_candidates_are_never_selected() {
+        let mut values = vec![
+            candidate("feasible", 90.0, 900),
+            candidate("pending", 1.0, 1),
+            candidate("failed", 2.0, 1),
+            candidate("cancelled", 3.0, 1),
+        ];
+        values[1].state = CandidateState::Pending;
+        values[2].state = CandidateState::Failed;
+        values[3].state = CandidateState::Cancelled;
+        let report = compare_candidates(&mut values, Constraints::default(), 0.0);
+        assert_eq!(report.selected_candidate_id.as_deref(), Some("feasible"));
+        assert_eq!(report.ranked_candidate_ids, ["feasible"]);
+    }
+}

@@ -2,8 +2,8 @@
 
 **Last reviewed:** 2026-10-09
 **Phase:** 2 — quantization
-**Overall status:** M0 Windows foundation acceptance is locally verified. M1 baseline inference, benchmarking, persistence, artifact indexing/recovery, and pinned-adapter baseline/candidate evaluation work for the explicitly supported model/dataset contract. Dynamic INT8 and a first static INT8 calibration pipeline are implemented with Rust supervision and CLI entry points; the static path is limited to fixed-shape float32 inputs and currently supports the pinned ONNX Runtime 1.30.0 calibration methods/formats. The standalone Windows worker package embeds Python and ONNX dependencies and passes offline smoke conversion for both paths. Automated candidate evaluation integration, comparison/search, generic external-data accounting, hardware-adaptive optimization, desktop, and distributable application packages remain incomplete.
-**Latest verified implementation commit:** `758439b` — `feat(quantization): add static INT8 calibration pipeline`.
+**Overall status:** M0 Windows foundation acceptance is locally verified. M1 baseline inference, benchmarking, persistence, artifact indexing/recovery, and pinned-adapter baseline/candidate evaluation work for the explicitly supported model/dataset contract. Dynamic INT8 and a first static INT8 calibration pipeline are implemented with Rust supervision and CLI entry points; the static path is limited to fixed-shape float32 inputs and currently supports the pinned ONNX Runtime 1.30.0 calibration methods/formats. A deterministic Rust comparison engine now classifies complete candidate evidence, enforces hard constraints, ranks feasible records, and requests finalist remeasurement for near ties, but persistence and search integration remain incomplete. The standalone Windows worker package embeds Python and ONNX dependencies and passes offline smoke conversion for both paths. Generic external-data accounting, hardware-adaptive optimization, desktop, and distributable application packages remain incomplete.
+**Latest verified implementation commit:** `758439b` — `feat(quantization): add static INT8 calibration pipeline`; comparison-engine changes are verified locally and await commit.
 
 ## Verified implementation and checks
 
@@ -70,6 +70,7 @@
 - [x] Static INT8 worker supports ONNX Runtime 1.30.0 QDQ/QOperator formats and MinMax/Entropy/Percentile calibration methods, validates ONNX and CPU session creation, and atomically writes hash-reported candidates. Rust supervises the worker, independently verifies output integrity and requires a disjoint held-out validation manifest.
 - [x] CLI exposes `quantforge quantize static` with explicit calibration contract, validation manifest, format, method, operator, channel and range settings.
 - [x] Windows static conversion proof: three deterministic float32 calibration rows quantized a real MatMul graph into QDQ nodes; candidate loaded and ran on CPU; the release CLI/Rust supervisor completed and verified the candidate. This proves conversion and runtime compatibility, not accuracy feasibility or a speedup.
+- [x] Deterministic comparison engine requires complete artifact, full accuracy, CPU hardware/runtime, benchmark configuration and latency evidence; hard constraints gate feasibility, ordering is median latency/size/ID, and near-tied candidates are returned for rebenchmark without selecting a winner. Four focused tests cover missing evidence, infeasible accuracy, stable tie ordering, near-tie finalist handling and terminal states.
 
 ## Not yet implemented
 
@@ -77,7 +78,7 @@
 - [ ] Connect general dataset manifests/adapters to evaluation and quantization (UCI baseline adapter still reads only the official test CSV file).
 - [ ] Generalized static calibration dataset adapters and held-out accuracy integration; the current static input contract accepts fixed-shape float32 tensor files, and conversion alone does not establish candidate feasibility.
 - [x] Explicit CLI recovery action marks interrupted journal entries; age-gated digest-object sweep removes unindexed objects under a SQLite write transaction. Stale incoming files are intentionally preserved.
-- [ ] Baseline evaluator support for generic tasks and model formats, generic external model data accounting, accuracy uncertainty reporting and candidate comparison/search (pinned-adapter candidate evaluation now exists; comparison and feasibility gating remain).
+- [ ] Baseline evaluator support for generic tasks and model formats, generic external model data accounting, accuracy uncertainty reporting, comparison persistence and Autopilot search (pinned-adapter candidate evaluation and a deterministic in-memory comparison engine exist; orchestration remains).
 - [ ] Desktop UI and reports, installers and clean-machine release smoke tests.
 
 ## Windows foundation verification status
@@ -86,7 +87,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 
 ## Immediate next task
 
-**Next:** Integrate static/dynamic candidate generation with an actual baseline and held-out evaluator using the same samples, then add candidate records/comparison and reasoned feasibility reports. Implement complete external ONNX tensor-data accounting before non-pinned models can satisfy size constraints; then connect deterministic Autopilot search and proceed to the desktop application/package.
+**Next:** Implement safe ONNX external-tensor reference discovery and complete artifact-footprint accounting, then persist candidate comparison records and connect candidate generation to the same held-out evaluator and serial benchmark. Proceed to deterministic Autopilot scheduling after these evidence paths are connected.
 
 ## Blockers / decisions pending
 
@@ -132,6 +133,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-09 | Reasoned candidate constraint evaluator | Windows format/Clippy, all 65 workspace tests, optimized offline release build and diff check passed; tests cover missing accuracy, invalid tolerance, the exact 1 pp boundary, accuracy rejection and oversize rejection |
 | 2026-10-09 | Candidate artifact size safety | Windows format/Clippy, all 65 workspace tests, optimized offline release build and diff check passed; only the exact pinned single-file model reports complete size accounting; arbitrary candidates report size completeness false |
 | 2026-10-09 | Static INT8 calibration contract and supervised CLI path | Windows `cargo fmt --check`, warning-free Clippy, all 66 workspace tests and locked offline release build passed; Python worker tests 8/8 passed; rebuilt standalone package passed dynamic and static QDQ smoke conversions; release CLI quantized a real MatMul fixture (3 calibration rows, 1,060-byte QDQ ONNX, SHA-256 checked), while a deliberate sample-ID overlap was refused before conversion. This proves conversion/runtime integration, not held-out accuracy feasibility or latency improvement. |
+| 2026-10-09 | Deterministic candidate evidence comparison engine | Windows format check, warning-free workspace Clippy, all 70 Rust workspace tests and locked offline release build passed. Four focused tests cover feasible-only ranking, missing artifact size rejection, near-tie rebenchmark requirements, and exclusion of pending/failed/cancelled states. In-memory decision engine only; no candidate persistence or CLI search integration yet. |
 
 ## Updating this file
 
