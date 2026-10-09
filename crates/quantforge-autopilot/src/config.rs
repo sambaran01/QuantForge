@@ -37,10 +37,35 @@ pub struct OptimizationConfig {
     pub candidate_timeout_seconds: u64,
     pub thread_counts: Vec<u32>,
     pub graph_optimization_levels: Vec<String>,
+    pub graph_optimization_levels_explicit: bool,
     pub seed: u64,
 }
 
 impl OptimizationConfig {
+    /// Expands Autopilot's unconfigured graph search to every supported ORT level.
+    pub fn apply_autopilot_defaults(&mut self) -> Result<(), ConfigError> {
+        if !self.graph_optimization_levels_explicit {
+            self.graph_optimization_levels = ["disable", "basic", "extended", "all"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+        }
+        let required = self
+            .thread_counts
+            .len()
+            .checked_mul(self.graph_optimization_levels.len())
+            .and_then(|count| count.checked_mul(self.candidate_families.len()))
+            .and_then(|count| count.checked_sub(1))
+            .ok_or_else(|| ConfigError::new("candidate configuration grid is too large"))?;
+        if required > self.max_candidates as usize {
+            return Err(ConfigError::new(format!(
+                "Autopilot's graph/thread/family grid needs {required} candidates but --max-candidates is {}",
+                self.max_candidates
+            )));
+        }
+        Ok(())
+    }
+
     /// Parses `--name value` options. Input paths are recorded but not opened here.
     ///
     /// Calibration and validation must be checked for disjoint sample identities
@@ -157,6 +182,8 @@ impl OptimizationConfig {
                 .copied()
                 .unwrap_or("disable"),
         )?;
+        let graph_optimization_levels_explicit = values.contains_key("--graph-optimization-level")
+            || values.contains_key("--graph-optimization-levels");
         let max_candidates = values.get("--max-candidates").map_or(Ok(40), |value| {
             let count = parse_positive_integer(value, "candidate count")?;
             u32::try_from(count).map_err(|_| ConfigError::new("candidate count is too large"))
@@ -204,6 +231,7 @@ impl OptimizationConfig {
                 .map_or(Ok(600), |value| parse_duration(value))?,
             thread_counts,
             graph_optimization_levels,
+            graph_optimization_levels_explicit,
             seed: values
                 .get("--seed")
                 .map_or(Ok(42), |value| parse_integer(value, "seed"))?,
@@ -502,6 +530,7 @@ mod tests {
         assert_eq!(config.candidate_timeout_seconds, 600);
         assert_eq!(config.thread_counts, [1]);
         assert_eq!(config.graph_optimization_levels, ["disable"]);
+        assert!(!config.graph_optimization_levels_explicit);
         assert_eq!(config.seed, 42);
     }
 
@@ -525,6 +554,7 @@ mod tests {
         assert_eq!(config.candidate_timeout_seconds, 900);
         assert_eq!(config.thread_counts, [6]);
         assert_eq!(config.graph_optimization_levels, ["extended"]);
+        assert!(config.graph_optimization_levels_explicit);
         assert_eq!(config.seed, 7);
     }
 
@@ -579,6 +609,30 @@ mod tests {
         assert!(OptimizationConfig::parse_args(&duplicate).is_err());
         set_option(&mut duplicate, "--graph-optimization-level", "basic");
         assert!(OptimizationConfig::parse_args(&duplicate).is_err());
+    }
+
+    #[test]
+    fn autopilot_defaults_to_full_graph_level_search_and_checks_the_expanded_budget() {
+        let mut config = OptimizationConfig::parse_args(&base_args()).expect("base config");
+        config
+            .apply_autopilot_defaults()
+            .expect("default budget fits");
+        assert_eq!(
+            config.graph_optimization_levels,
+            ["disable", "basic", "extended", "all"]
+        );
+
+        let mut too_small = OptimizationConfig::parse_args(&base_args()).expect("base config");
+        too_small.max_candidates = 10;
+        assert!(too_small.apply_autopilot_defaults().is_err());
+
+        let mut explicit = OptimizationConfig::parse_args(&base_args()).expect("base config");
+        explicit.graph_optimization_levels_explicit = true;
+        explicit.graph_optimization_levels = vec!["extended".into()];
+        explicit
+            .apply_autopilot_defaults()
+            .expect("explicit level stays selected");
+        assert_eq!(explicit.graph_optimization_levels, ["extended"]);
     }
 
     #[test]

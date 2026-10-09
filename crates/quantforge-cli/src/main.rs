@@ -270,8 +270,13 @@ fn optimization_command(options: &[String], workflow: &str) -> Result<(), (u8, S
             }
         }
     }
-    let config = quantforge_autopilot::config::OptimizationConfig::parse_args(&config_args)
+    let mut config = quantforge_autopilot::config::OptimizationConfig::parse_args(&config_args)
         .map_err(|error| (2, format!("invalid optimize configuration: {error}")))?;
+    if workflow == "autopilot-v1" {
+        config
+            .apply_autopilot_defaults()
+            .map_err(|error| (2, format!("invalid Autopilot configuration: {error}")))?;
+    }
     let cancellation = quantforge_core::worker::CancellationToken::default();
     install_optimize_cancellation_handler(cancellation.clone()).map_err(|error| (3, error))?;
     execute_optimization(
