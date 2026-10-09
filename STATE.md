@@ -3,7 +3,7 @@
 **Last reviewed:** 2026-10-09
 **Phase:** 2 — quantization
 **Overall status:** M0 Windows foundation acceptance is locally verified. M1 baseline inference, benchmarking, persistence, artifact indexing/recovery, and pinned-adapter baseline/candidate evaluation work for the explicitly supported model/dataset contract. Dynamic INT8 and a first static INT8 calibration pipeline are implemented with Rust supervision and CLI entry points; the static path is limited to fixed-shape float32 inputs and currently supports the pinned ONNX Runtime 1.30.0 calibration methods/formats. The standalone Windows worker package embeds Python and ONNX dependencies and passes offline smoke conversion for both paths. Automated candidate evaluation integration, comparison/search, generic external-data accounting, hardware-adaptive optimization, desktop, and distributable application packages remain incomplete.
-**Latest verified implementation commit:** `a4b8640` — `fix(evaluation): flag incomplete candidate artifact size` (static calibration work is verified locally but not yet committed).
+**Latest verified implementation commit:** `758439b` — `feat(quantization): add static INT8 calibration pipeline`.
 
 ## Verified implementation and checks
 
