@@ -6,7 +6,7 @@
 **Latest verified implementation commit:** `572b857` — `feat(data): apply scale preprocessing consistently`.
 
 **Current milestone:** Optimization engine integration (partial; acceptance criteria are not yet complete).
-**Next executable task:** Continue expanding the manifest-backed pipeline only where source semantics and calibration/evaluation parity can be validated; next add a small Autopilot-specific bounded-search property test for deduplication/replay, then assess flatten support.
+**Next executable task:** Continue expanding the manifest-backed pipeline only where source semantics and calibration/evaluation parity can be validated; next add bounded cancellation/failure-path acceptance to the Autopilot manifest fixture, then assess additional preprocessing support.
 
 ## Verified implementation and checks
 
@@ -170,7 +170,7 @@ Windows local verification passed with Cargo 1.99.0 (`x86_64-pc-windows-msvc`), 
 | 2026-10-10 | Manifest-backed multi-candidate optimizer integration | Formatting passed; warning-free Clippy passed; all 102 Rust tests passed (33 Autopilot, 1 deadline, 13 CLI integration, 55 core); locked offline release build passed. Python quantization suite passed 10/10. The production `quantforge optimize` integration used a real `[1,3] -> [1,2]` ONNX fixture, a distinct calibration tensor contract, a hashed one-row held-out manifest, and raw float32 samples. Baseline, static QDQ and dynamic INT8 each produced complete artifact/evaluation/latency evidence on the same held-out input; static and dynamic candidate benchmark evidence was persisted; the comparison command reopened SQLite and selected the baseline for this run. No speedup claim is made from the tiny fixture. `autopilot` shares the same pipeline but was not separately exercised with this dataset type. Preprocessing operations remain unsupported by this adapter and fail explicitly. |
 
 | 2026-10-10 | Scale preprocessing parity for calibration and manifest evaluation | Windows format passed; warning-free Clippy passed; all 102 locked offline Rust workspace tests passed (33 Autopilot +1 deadline +13 CLI +55 core); locked offline release build passed; Python worker suite passed 11/11. The production optimize CLI integration used non-identity `scale` on raw validation rows and the calibration contract, and static/dynamic candidate evaluation, serial benchmarks, SQLite persistence/reload, and baseline selection all passed. Resize, flatten, imputation, multi-input and non-float32 manifest preprocessing remain unsupported. |
-| 2026-10-10 | Autopilot manifest-path integration | Windows format passed; warning-free Clippy passed; all 102 locked offline Rust workspace tests passed; locked offline release build passed. The production CLI integration ran both `optimize` and `autopilot` against the same scaled manifest/contract, real ONNX classifier, static/dynamic quantizers and native worker; Autopilot persisted three candidate results and selected the baseline. |
+| 2026-10-10 | Autopilot manifest-path integration | Windows format passed; warning-free Clippy passed; all 102 locked offline Rust workspace tests passed; locked offline release build passed. The production CLI integration ran both `optimize` and `autopilot` against the same scaled manifest/contract, real ONNX classifier, static/dynamic quantizers and native worker; Autopilot persisted three candidate results, selected the baseline, and `compare` reloaded the same three candidate snapshots and baseline winner from SQLite. |
 
 ## Updating this file
 

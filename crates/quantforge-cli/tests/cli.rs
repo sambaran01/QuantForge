@@ -740,5 +740,25 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
         autopilot_report["comparison"]["selected_candidate_id"],
         "baseline"
     );
+    let autopilot_comparison = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["compare", "--output"])
+        .arg(&autopilot_dir)
+        .args(["--experiment"])
+        .arg(autopilot_report["experiment_id"].as_str().unwrap())
+        .arg("--json")
+        .output()
+        .expect("Autopilot comparison reload launches");
+    assert!(
+        autopilot_comparison.status.success(),
+        "compare stderr: {}",
+        String::from_utf8_lossy(&autopilot_comparison.stderr)
+    );
+    let reloaded_autopilot: serde_json::Value =
+        serde_json::from_slice(&autopilot_comparison.stdout).unwrap();
+    assert_eq!(reloaded_autopilot["candidate_count"], 3);
+    assert_eq!(
+        reloaded_autopilot["comparison"]["selected_candidate_id"],
+        "baseline"
+    );
     std::fs::remove_dir_all(root).expect("remove integration run");
 }
