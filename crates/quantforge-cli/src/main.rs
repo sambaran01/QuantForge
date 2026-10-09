@@ -296,6 +296,95 @@ fn optimization_command(options: &[String], workflow: &str) -> Result<(), (u8, S
     )
 }
 
+fn validate_tensor_calibration_contract(
+    calibration: &serde_json::Value,
+    evaluation: &quantforge_core::input_contract::InputContractV1,
+    validation: &quantforge_core::dataset::DatasetManifest,
+    model: &std::path::Path,
+) -> Result<(), String> {
+    use quantforge_core::dataset::{DatasetManifest, DatasetSample};
+    let shared: quantforge_core::input_contract::InputContractV1 = serde_json::from_value(
+        calibration
+            .get("input_contract")
+            .cloned()
+            .ok_or("missing shared calibration contract")?,
+    )
+    .map_err(|error| format!("invalid shared calibration contract: {error}"))?;
+    shared
+        .validate()
+        .map_err(|error| format!("invalid shared calibration contract: {error}"))?;
+    let preprocessing_id = calibration
+        .get("preprocessing")
+        .and_then(|value| value.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing calibration preprocessing ID")?;
+    let dataset_id = calibration
+        .get("dataset_id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing calibration dataset ID")?;
+    let split = calibration
+        .get("split")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("missing calibration split")?;
+    let model_hash = quantforge_core::artifacts::fingerprint_file(model)
+        .map_err(|error| {
+            format!("could not fingerprint model for calibration validation: {error}")
+        })?
+        .0;
+    if calibration
+        .get("model_sha256")
+        .and_then(serde_json::Value::as_str)
+        != Some(&model_hash)
+    {
+        return Err("calibration contract model SHA-256 does not match the source model".into());
+    }
+    if shared.preprocessing.id != preprocessing_id
+        || shared.dataset_id != dataset_id
+        || shared.partition != split
+        || shared.dataset_id != evaluation.dataset_id
+        || shared.tensors != evaluation.tensors
+        || shared.feature_order != evaluation.feature_order
+        || shared.feature_names != evaluation.feature_names
+        || shared.preprocessing != evaluation.preprocessing
+        || shared.missing_values != evaluation.missing_values
+        || shared.categorical_encodings != evaluation.categorical_encodings
+    {
+        return Err("calibration and evaluation tensor/preprocessing metadata must match (apart from partition and target labels)".into());
+    }
+    let rows = calibration
+        .get("samples")
+        .and_then(serde_json::Value::as_array)
+        .ok_or("calibration samples are missing")?;
+    let samples = rows
+        .iter()
+        .map(|row| {
+            let id = row
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("calibration sample ID is missing")?;
+            let hash = row
+                .get("input_sha256")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("calibration sample hash is missing")?;
+            Ok(DatasetSample {
+                id: id.into(),
+                label: 0,
+                input_path: format!("calibration/{id}.bin"),
+                input_sha256: hash.into(),
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let calibration_manifest = DatasetManifest {
+        schema_version: 1,
+        dataset_id: dataset_id.into(),
+        split: split.into(),
+        preprocessing_id: preprocessing_id.into(),
+        samples,
+    };
+    quantforge_core::dataset::ensure_disjoint_splits(&calibration_manifest, validation)
+        .map_err(|error| error.to_string())
+}
+
 fn execute_optimization(
     config: &quantforge_autopilot::config::OptimizationConfig,
     quantization_worker_override: Option<PathBuf>,
@@ -380,10 +469,39 @@ fn optimization_pipeline(
         &std::fs::read(&preprocessing).map_err(|error| (3, error.to_string()))?,
     )
     .map_err(|error| (2, format!("invalid preprocessing JSON: {error}")))?;
-    let prep_id = prep_json
-        .get("id")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| (2, "preprocessing id is missing".into()))?;
+    let tensor_contract = if prep_json.get("schema_version").is_some() {
+        let contract: quantforge_core::input_contract::InputContractV1 = serde_json::from_slice(
+            &std::fs::read(&preprocessing).map_err(|error| (3, error.to_string()))?,
+        )
+        .map_err(|error| (2, format!("invalid evaluation InputContractV1: {error}")))?;
+        contract
+            .validate()
+            .map_err(|error| (2, format!("invalid evaluation InputContractV1: {error}")))?;
+        Some(contract)
+    } else {
+        None
+    };
+    if let Some(evaluation_contract) = &tensor_contract {
+        validate_tensor_calibration_contract(
+            &calibration_json,
+            evaluation_contract,
+            &manifest,
+            &model,
+        )
+        .map_err(|error| {
+            (
+                2,
+                format!("calibration and held-out tensor contracts disagree: {error}"),
+            )
+        })?;
+    }
+    let prep_id = match &tensor_contract {
+        Some(contract) => contract.preprocessing.id.as_str(),
+        None => prep_json
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| (2, "preprocessing id is missing".into()))?,
+    };
     if manifest.split != "test" || manifest.preprocessing_id != prep_id {
         return Err((
             2,
@@ -391,14 +509,23 @@ fn optimization_pipeline(
                 .into(),
         ));
     }
-    quantforge_core::evaluation::validate_uci_optdigits_manifest(&dataset, &manifest).map_err(
-        |error| {
+    if tensor_contract.is_some() {
+        manifest.verify_inputs(&dataset).map_err(|error| {
             (
                 2,
-                format!("held-out dataset does not match its manifest: {error}"),
+                format!("held-out tensor inputs do not match their manifest: {error}"),
             )
-        },
-    )?;
+        })?;
+    } else {
+        quantforge_core::evaluation::validate_uci_optdigits_manifest(&dataset, &manifest).map_err(
+            |error| {
+                (
+                    2,
+                    format!("held-out dataset does not match its manifest: {error}"),
+                )
+            },
+        )?;
+    }
     let native = locate_worker(None)?;
     let quantizer = locate_quantization_worker(quantization_worker_override)?;
     let cwd = env::current_dir().map_err(|error| (3, error.to_string()))?;
@@ -413,8 +540,13 @@ fn optimization_pipeline(
         .map_err(|error| (3, error.to_string()))?;
     let (validation_hash, _) = quantforge_core::artifacts::fingerprint_file(&validation)
         .map_err(|error| (3, error.to_string()))?;
-    let (dataset_hash, _) = quantforge_core::artifacts::fingerprint_file(&dataset)
-        .map_err(|error| (3, error.to_string()))?;
+    let dataset_hash = if tensor_contract.is_some() {
+        manifest.sha256().map_err(|error| (2, error.to_string()))?
+    } else {
+        quantforge_core::artifacts::fingerprint_file(&dataset)
+            .map_err(|error| (3, error.to_string()))?
+            .0
+    };
     let experiment_id = format!(
         "optimize-{}-{}",
         std::process::id(),
@@ -445,17 +577,21 @@ fn optimization_pipeline(
     );
     let run = (|| -> Result<serde_json::Value, (u8, String)> {
         let baseline_timeout = remaining_duration(started, config.time_budget_seconds);
-        let baseline = quantforge_core::evaluation::evaluate_uci_optdigits_top1_controlled(
+        let baseline = quantforge_core::evaluation::evaluate_supported_manifest_top1_controlled(
             &model,
-            &dataset,
-            &preprocessing,
-            &native,
-            &cwd,
-            quantforge_core::evaluation::EvaluationControl {
-                cancellation,
-                timeout: baseline_timeout,
-                intra_op_threads: config.thread_counts[0] as usize,
-                graph_optimization_level: &config.graph_optimization_levels[0],
+            None,
+            quantforge_core::evaluation::ManifestEvaluationContext {
+                dataset_or_input_root: &dataset,
+                preprocessing_document: &preprocessing,
+                manifest: &manifest,
+                worker: &native,
+                working_directory: &cwd,
+                control: quantforge_core::evaluation::EvaluationControl {
+                    cancellation,
+                    timeout: baseline_timeout,
+                    intra_op_threads: config.thread_counts[0] as usize,
+                    graph_optimization_level: &config.graph_optimization_levels[0],
+                },
             },
         )
         .map_err(|error| (3, format!("baseline evaluation failed: {error}")))?;
@@ -532,17 +668,21 @@ fn optimization_pipeline(
             &benchmark,
             &hardware,
             |threads, graph_level| {
-                quantforge_core::evaluation::evaluate_uci_optdigits_top1_controlled(
+                quantforge_core::evaluation::evaluate_supported_manifest_top1_controlled(
                     &model,
-                    &dataset,
-                    &preprocessing,
-                    &native,
-                    &cwd,
-                    quantforge_core::evaluation::EvaluationControl {
-                        cancellation,
-                        timeout: remaining_duration(started, config.time_budget_seconds),
-                        intra_op_threads: threads as usize,
-                        graph_optimization_level: graph_level,
+                    None,
+                    quantforge_core::evaluation::ManifestEvaluationContext {
+                        dataset_or_input_root: &dataset,
+                        preprocessing_document: &preprocessing,
+                        manifest: &manifest,
+                        worker: &native,
+                        working_directory: &cwd,
+                        control: quantforge_core::evaluation::EvaluationControl {
+                            cancellation,
+                            timeout: remaining_duration(started, config.time_budget_seconds),
+                            intra_op_threads: threads as usize,
+                            graph_optimization_level: graph_level,
+                        },
                     },
                 )
             },
@@ -690,23 +830,21 @@ fn optimization_pipeline(
                             )
                             .map_err(|error| (3, error.to_string()))?;
                         store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":"validating","quantized_node_types":result.quantized_node_types})).map_err(|error| (3, error.to_string()))?;
-                        match quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
+                        match quantforge_core::evaluation::evaluate_supported_manifest_top1_controlled(
                             &result.model_path,
-                            &model,
-                            &dataset,
-                            &preprocessing,
-                            &native,
-                            &cwd,
-                            quantforge_core::evaluation::EvaluationControl {
-                                cancellation,
-                                timeout: remaining_candidate_duration(
-                                    candidate_started,
-                                    started,
-                                    config.time_budget_seconds,
-                                    config.candidate_timeout_seconds,
-                                ),
-                                intra_op_threads: config.thread_counts[0] as usize,
-                graph_optimization_level: &config.graph_optimization_levels[0],
+                            Some(&model),
+                            quantforge_core::evaluation::ManifestEvaluationContext {
+                                dataset_or_input_root: &dataset,
+                                preprocessing_document: &preprocessing,
+                                manifest: &manifest,
+                                worker: &native,
+                                working_directory: &cwd,
+                                control: quantforge_core::evaluation::EvaluationControl {
+                                    cancellation,
+                                    timeout: remaining_candidate_duration(candidate_started, started, config.time_budget_seconds, config.candidate_timeout_seconds),
+                                    intra_op_threads: config.thread_counts[0] as usize,
+                                    graph_optimization_level: &config.graph_optimization_levels[0],
+                                },
                             },
                         ) {
                             Ok(report) => {
@@ -813,23 +951,26 @@ fn optimization_pipeline(
                     &benchmark,
                     &hardware,
                     |threads, graph_level| {
-                        quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
+                        quantforge_core::evaluation::evaluate_supported_manifest_top1_controlled(
                             candidate_model,
-                            &model,
-                            &dataset,
-                            &preprocessing,
-                            &native,
-                            &cwd,
-                            quantforge_core::evaluation::EvaluationControl {
-                                cancellation,
-                                timeout: remaining_candidate_duration(
-                                    candidate_started,
-                                    started,
-                                    config.time_budget_seconds,
-                                    config.candidate_timeout_seconds,
-                                ),
-                                intra_op_threads: threads as usize,
-                                graph_optimization_level: graph_level,
+                            Some(&model),
+                            quantforge_core::evaluation::ManifestEvaluationContext {
+                                dataset_or_input_root: &dataset,
+                                preprocessing_document: &preprocessing,
+                                manifest: &manifest,
+                                worker: &native,
+                                working_directory: &cwd,
+                                control: quantforge_core::evaluation::EvaluationControl {
+                                    cancellation,
+                                    timeout: remaining_candidate_duration(
+                                        candidate_started,
+                                        started,
+                                        config.time_budget_seconds,
+                                        config.candidate_timeout_seconds,
+                                    ),
+                                    intra_op_threads: threads as usize,
+                                    graph_optimization_level: graph_level,
+                                },
                             },
                         )
                     },
@@ -937,23 +1078,21 @@ fn optimization_pipeline(
                         dynamic_candidate.artifact_size_complete = true;
                         store.record_event(&experiment.id, &serde_json::json!({"candidate_id":dynamic_id,"stage":"validating","quantized_node_types":result.quantized_node_types}))
                         .map_err(|error| (3, error.to_string()))?;
-                        match quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
+                        match quantforge_core::evaluation::evaluate_supported_manifest_top1_controlled(
                             &result.model_path,
-                            &model,
-                            &dataset,
-                            &preprocessing,
-                            &native,
-                            &cwd,
-                            quantforge_core::evaluation::EvaluationControl {
-                                cancellation,
-                                timeout: remaining_candidate_duration(
-                                    candidate_started,
-                                    started,
-                                    config.time_budget_seconds,
-                                    config.candidate_timeout_seconds,
-                                ),
-                                intra_op_threads: config.thread_counts[0] as usize,
-                graph_optimization_level: &config.graph_optimization_levels[0],
+                            Some(&model),
+                            quantforge_core::evaluation::ManifestEvaluationContext {
+                                dataset_or_input_root: &dataset,
+                                preprocessing_document: &preprocessing,
+                                manifest: &manifest,
+                                worker: &native,
+                                working_directory: &cwd,
+                                control: quantforge_core::evaluation::EvaluationControl {
+                                    cancellation,
+                                    timeout: remaining_candidate_duration(candidate_started, started, config.time_budget_seconds, config.candidate_timeout_seconds),
+                                    intra_op_threads: config.thread_counts[0] as usize,
+                                    graph_optimization_level: &config.graph_optimization_levels[0],
+                                },
                             },
                         ) {
                             Ok(report) => {
@@ -1073,23 +1212,26 @@ fn optimization_pipeline(
                     &benchmark,
                     &hardware,
                     |threads, graph_level| {
-                        quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
+                        quantforge_core::evaluation::evaluate_supported_manifest_top1_controlled(
                             candidate_model,
-                            &model,
-                            &dataset,
-                            &preprocessing,
-                            &native,
-                            &cwd,
-                            quantforge_core::evaluation::EvaluationControl {
-                                cancellation,
-                                timeout: remaining_candidate_duration(
-                                    candidate_started,
-                                    started,
-                                    config.time_budget_seconds,
-                                    config.candidate_timeout_seconds,
-                                ),
-                                intra_op_threads: threads as usize,
-                                graph_optimization_level: graph_level,
+                            Some(&model),
+                            quantforge_core::evaluation::ManifestEvaluationContext {
+                                dataset_or_input_root: &dataset,
+                                preprocessing_document: &preprocessing,
+                                manifest: &manifest,
+                                worker: &native,
+                                working_directory: &cwd,
+                                control: quantforge_core::evaluation::EvaluationControl {
+                                    cancellation,
+                                    timeout: remaining_candidate_duration(
+                                        candidate_started,
+                                        started,
+                                        config.time_budget_seconds,
+                                        config.candidate_timeout_seconds,
+                                    ),
+                                    intra_op_threads: threads as usize,
+                                    graph_optimization_level: graph_level,
+                                },
                             },
                         )
                     },
@@ -1136,29 +1278,66 @@ fn optimization_pipeline(
                 let candidate_started = Instant::now();
                 for _ in 0..3 {
                     let measured = if finalist_id.starts_with("baseline") {
-                        quantforge_core::evaluation::evaluate_uci_optdigits_top1_controlled(
+                        quantforge_core::evaluation::evaluate_supported_manifest_top1_controlled(
                             &model,
-                            &dataset,
-                            &preprocessing,
-                            &native,
-                            &cwd,
-                            quantforge_core::evaluation::EvaluationControl {
-                                cancellation,
-                                timeout: remaining_duration(started, config.time_budget_seconds),
-                                intra_op_threads: finalist_threads,
-                                graph_optimization_level: finalist_graph_level,
+                            None,
+                            quantforge_core::evaluation::ManifestEvaluationContext {
+                                dataset_or_input_root: &dataset,
+                                preprocessing_document: &preprocessing,
+                                manifest: &manifest,
+                                worker: &native,
+                                working_directory: &cwd,
+                                control: quantforge_core::evaluation::EvaluationControl {
+                                    cancellation,
+                                    timeout: remaining_duration(
+                                        started,
+                                        config.time_budget_seconds,
+                                    ),
+                                    intra_op_threads: finalist_threads,
+                                    graph_optimization_level: finalist_graph_level,
+                                },
                             },
                         )
                     } else if finalist_id.starts_with("static-int8") {
                         if let Some(candidate_model) = &candidate_model_path {
-                            quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
+                            quantforge_core::evaluation::evaluate_supported_manifest_top1_controlled(
                                 candidate_model,
-                                &model,
-                                &dataset,
-                                &preprocessing,
-                                &native,
-                                &cwd,
-                                quantforge_core::evaluation::EvaluationControl {
+                                Some(&model),
+                                quantforge_core::evaluation::ManifestEvaluationContext {
+                                    dataset_or_input_root: &dataset,
+                                    preprocessing_document: &preprocessing,
+                                    manifest: &manifest,
+                                    worker: &native,
+                                    working_directory: &cwd,
+                                    control: quantforge_core::evaluation::EvaluationControl {
+                                        cancellation,
+                                        timeout: remaining_candidate_duration(
+                                            candidate_started,
+                                            started,
+                                            config.time_budget_seconds,
+                                            config.candidate_timeout_seconds,
+                                        ),
+                                        intra_op_threads: finalist_threads,
+                                        graph_optimization_level: finalist_graph_level,
+                                    },
+                                },
+                            )
+                        } else {
+                            remeasurement_error =
+                                Some("static candidate model artifact is unavailable".to_owned());
+                            break;
+                        }
+                    } else if let Some(candidate_model) = &dynamic_candidate_model_path {
+                        quantforge_core::evaluation::evaluate_supported_manifest_top1_controlled(
+                            candidate_model,
+                            Some(&model),
+                            quantforge_core::evaluation::ManifestEvaluationContext {
+                                dataset_or_input_root: &dataset,
+                                preprocessing_document: &preprocessing,
+                                manifest: &manifest,
+                                worker: &native,
+                                working_directory: &cwd,
+                                control: quantforge_core::evaluation::EvaluationControl {
                                     cancellation,
                                     timeout: remaining_candidate_duration(
                                         candidate_started,
@@ -1169,30 +1348,6 @@ fn optimization_pipeline(
                                     intra_op_threads: finalist_threads,
                                     graph_optimization_level: finalist_graph_level,
                                 },
-                            )
-                        } else {
-                            remeasurement_error =
-                                Some("static candidate model artifact is unavailable".to_owned());
-                            break;
-                        }
-                    } else if let Some(candidate_model) = &dynamic_candidate_model_path {
-                        quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
-                            candidate_model,
-                            &model,
-                            &dataset,
-                            &preprocessing,
-                            &native,
-                            &cwd,
-                            quantforge_core::evaluation::EvaluationControl {
-                                cancellation,
-                                timeout: remaining_candidate_duration(
-                                    candidate_started,
-                                    started,
-                                    config.time_budget_seconds,
-                                    config.candidate_timeout_seconds,
-                                ),
-                                intra_op_threads: finalist_threads,
-                                graph_optimization_level: finalist_graph_level,
                             },
                         )
                     } else {

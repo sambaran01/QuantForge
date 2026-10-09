@@ -55,6 +55,10 @@ pub struct TensorTop1Report {
     pub input_contract_sha256: String,
     pub preprocessing_id: String,
     pub model_sha256: String,
+    pub onnx_file_bytes: u64,
+    pub external_tensor_data_bytes: u64,
+    pub external_tensor_data: Vec<crate::onnx_artifact::ExternalDataFile>,
+    pub artifact_size_method: String,
     pub artifact_bytes: u64,
     pub artifact_size_complete: bool,
     pub input_name: String,
@@ -101,6 +105,15 @@ pub struct EvaluationControl<'a> {
     pub timeout: Duration,
     pub intra_op_threads: usize,
     pub graph_optimization_level: &'a str,
+}
+
+pub struct ManifestEvaluationContext<'a> {
+    pub dataset_or_input_root: &'a Path,
+    pub preprocessing_document: &'a Path,
+    pub manifest: &'a crate::dataset::DatasetManifest,
+    pub worker: &'a Path,
+    pub working_directory: &'a Path,
+    pub control: EvaluationControl<'a>,
 }
 
 /// Evaluates UCI Optical Digits test CSV rows against a single-input float32 classifier.
@@ -357,6 +370,10 @@ pub fn evaluate_tensor_manifest_top1_controlled(
         input_contract_sha256: contract_sha256,
         preprocessing_id: contract.preprocessing.id.clone(),
         model_sha256,
+        onnx_file_bytes: artifact.model_bytes,
+        external_tensor_data_bytes: artifact.total_bytes - artifact.model_bytes,
+        external_tensor_data: artifact.external_data_files.clone(),
+        artifact_size_method: artifact.method.to_owned(),
         artifact_bytes: artifact.total_bytes,
         artifact_size_complete: true,
         input_name: prepared.input_name,
@@ -368,6 +385,75 @@ pub fn evaluate_tensor_manifest_top1_controlled(
         runtime_version,
         benchmark,
     })
+}
+
+/// Selects the existing UCI adapter or the narrow manifest-backed float32 tensor adapter based
+/// on the preprocessing document. The returned report preserves the common comparison fields.
+pub fn evaluate_supported_manifest_top1_controlled(
+    model: &Path,
+    baseline_model: Option<&Path>,
+    context: ManifestEvaluationContext<'_>,
+) -> Result<Top1Report, EvaluationError> {
+    let document = read_limited(context.preprocessing_document, 1024 * 1024)?;
+    if let Ok(contract) =
+        serde_json::from_slice::<crate::input_contract::InputContractV1>(&document)
+    {
+        let report = evaluate_tensor_manifest_top1_controlled(
+            model,
+            context.manifest,
+            &contract,
+            context.dataset_or_input_root,
+            context.worker,
+            context.working_directory,
+            context.control,
+        )?;
+        return Ok(Top1Report {
+            schema_version: report.schema_version,
+            product: "QuantForge".into(),
+            task: report.task,
+            metric: report.metric,
+            evaluation_scope: "manifest-backed already-preprocessed float32 tensor evaluation"
+                .into(),
+            uncertainty_method: "not estimated; reported accuracy is an empirical point estimate"
+                .into(),
+            dataset_id: report.dataset_id,
+            dataset_split: report.dataset_partition,
+            dataset_sha256: report.dataset_manifest_sha256,
+            preprocessing_id: report.preprocessing_id,
+            preprocessing_sha256: report.input_contract_sha256,
+            model_sha256: report.model_sha256,
+            onnx_file_bytes: report.onnx_file_bytes,
+            external_tensor_data_bytes: report.external_tensor_data_bytes,
+            external_tensor_data: report.external_tensor_data,
+            artifact_size_method: report.artifact_size_method,
+            artifact_size_complete: report.artifact_size_complete,
+            sample_count: report.sample_count,
+            correct_count: report.correct_count,
+            top1_accuracy: report.top1_accuracy,
+            execution_provider: report.execution_provider,
+            runtime_version: report.runtime_version,
+            benchmark: report.benchmark,
+        });
+    }
+    match baseline_model {
+        Some(baseline) => evaluate_uci_optdigits_candidate_top1_controlled(
+            model,
+            baseline,
+            context.dataset_or_input_root,
+            context.preprocessing_document,
+            context.worker,
+            context.working_directory,
+            context.control,
+        ),
+        None => evaluate_uci_optdigits_top1_controlled(
+            model,
+            context.dataset_or_input_root,
+            context.preprocessing_document,
+            context.worker,
+            context.working_directory,
+            context.control,
+        ),
+    }
 }
 
 /// Verifies that a held-out manifest fingerprints the exact rows passed to the UCI evaluator.

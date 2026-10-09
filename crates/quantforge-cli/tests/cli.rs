@@ -494,3 +494,192 @@ fn evaluate_tensors_runs_manifest_contract_through_native_inference_and_benchmar
     assert_eq!(persisted, report);
     std::fs::remove_dir_all(root).expect("clean up fixture");
 }
+
+#[cfg(windows)]
+#[test]
+fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
+    use quantforge_core::dataset::{DatasetManifest, DatasetSample};
+    use quantforge_core::input_contract::{
+        FeatureOrder, InputContractV1, MissingValuePolicy, PreprocessingPipeline, TargetExtraction,
+        TensorDimension, TensorElementType, TensorSpec,
+    };
+    use std::collections::BTreeMap;
+
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model = repository.join("native/benchmark-worker/tests/fixtures/tiny-classifier-1x3.onnx");
+    let native =
+        repository.join("build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe");
+    let quantizer = repository.join("build/quantization-package/quantforge-quantization-worker/quantforge-quantization-worker.exe");
+    let root = std::env::temp_dir().join(format!(
+        "quantforge-optimize-tensor-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let inputs = root.join("inputs");
+    let output_dir = root.join("run");
+    std::fs::create_dir_all(&inputs).expect("create tensor input root");
+    let bytes = [
+        1.0f32.to_le_bytes(),
+        2.0f32.to_le_bytes(),
+        3.0f32.to_le_bytes(),
+    ]
+    .concat();
+    std::fs::write(inputs.join("sample.bin"), &bytes).expect("write sample tensor");
+    let (digest, _) =
+        quantforge_core::artifacts::fingerprint_file(&inputs.join("sample.bin")).unwrap();
+    let manifest = DatasetManifest {
+        schema_version: 1,
+        dataset_id: "tiny-classifier-data".into(),
+        split: "test".into(),
+        preprocessing_id: "raw-f32-v1".into(),
+        samples: vec![DatasetSample {
+            id: "sample-a".into(),
+            label: 1,
+            input_path: "sample.bin".into(),
+            input_sha256: digest,
+        }],
+    };
+    let contract = InputContractV1 {
+        schema_version: 1,
+        dataset_id: "tiny-classifier-data".into(),
+        partition: "test".into(),
+        manifest_sha256: None,
+        tensors: vec![TensorSpec {
+            name: "input".into(),
+            element_type: TensorElementType::Float32,
+            shape: vec![TensorDimension::Fixed(1), TensorDimension::Fixed(3)],
+        }],
+        feature_order: FeatureOrder::RowMajor,
+        feature_names: None,
+        preprocessing: PreprocessingPipeline {
+            id: "raw-f32-v1".into(),
+            operations: vec![],
+        },
+        missing_values: MissingValuePolicy::Reject,
+        categorical_encodings: BTreeMap::new(),
+        target: Some(TargetExtraction {
+            source: "manifest_label".into(),
+            label_mapping: BTreeMap::new(),
+        }),
+    };
+    let manifest_path = root.join("validation.json");
+    let contract_path = root.join("input-contract.json");
+    let calibration_path = root.join("calibration.json");
+    let calibration_dir = root.join("calibration");
+    std::fs::create_dir_all(&calibration_dir).unwrap();
+    let calibration_bytes = [
+        0.1f32.to_le_bytes(),
+        0.2f32.to_le_bytes(),
+        0.3f32.to_le_bytes(),
+    ]
+    .concat();
+    std::fs::write(calibration_dir.join("train.bin"), &calibration_bytes).unwrap();
+    let (calibration_digest, _) =
+        quantforge_core::artifacts::fingerprint_file(&calibration_dir.join("train.bin")).unwrap();
+    let model_hash = quantforge_core::artifacts::fingerprint_file(&model)
+        .unwrap()
+        .0;
+    let mut calibration_input_contract = contract.clone();
+    calibration_input_contract.partition = "train".into();
+    calibration_input_contract.target = None;
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    std::fs::write(&contract_path, serde_json::to_vec(&contract).unwrap()).unwrap();
+    std::fs::write(&calibration_path, serde_json::to_vec(&serde_json::json!({
+        "schema_version": 1,
+        "model_sha256": model_hash,
+        "dataset_id": "tiny-classifier-data",
+        "split": "train",
+        "preprocessing": {"id": "raw-f32-v1", "metadata": {"layout": "row-major", "normalization": "none"}},
+        "tensors": [{"name": "input", "shape": [1, 3], "dtype": "float32"}],
+        "input_contract": calibration_input_contract,
+        "samples": [{"id": "cal-1", "input_sha256": calibration_digest, "inputs": {
+            "input": {"path": "calibration/train.bin", "sha256": calibration_digest}
+        }}]
+    })).unwrap()).unwrap();
+
+    let result = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["optimize", "--model"])
+        .arg(&model)
+        .args(["--dataset"])
+        .arg(&inputs)
+        .args(["--calibration"])
+        .arg(&calibration_path)
+        .args(["--validation"])
+        .arg(&manifest_path)
+        .args(["--preprocess"])
+        .arg(&contract_path)
+        .args([
+            "--metric",
+            "top1-accuracy",
+            "--candidates",
+            "baseline,static-int8,dynamic-int8",
+            "--max-candidates",
+            "3",
+            "--output",
+        ])
+        .arg(&output_dir)
+        .arg("--json")
+        .env("QUANTFORGE_BENCHMARK_WORKER", native)
+        .env("QUANTFORGE_QUANTIZATION_WORKER", quantizer)
+        .output()
+        .expect("CLI launches");
+    assert!(
+        result.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&result.stdout).expect("optimization report");
+    assert_eq!(report["baseline"]["sample_count"], 1);
+    assert_eq!(report["baseline"]["top1_accuracy"], 1.0);
+    assert_eq!(report["candidates"].as_array().unwrap().len(), 3);
+    let static_qdq = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| candidate["candidate_id"] == "static-int8-qdq-minmax")
+        .expect("static QDQ candidate record");
+    assert!(static_qdq["artifact_size_complete"].as_bool().unwrap());
+    assert!(static_qdq["artifact_sha256"].as_str().is_some());
+    assert!(static_qdq["accuracy"].as_f64().is_some());
+    assert!(static_qdq["benchmark_sample_count"].as_u64().unwrap() >= 500);
+    let dynamic = report["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|candidate| {
+            candidate["candidate_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("dynamic-int8"))
+        })
+        .expect("dynamic candidate record");
+    assert_eq!(dynamic["state"], "feasible");
+    assert_eq!(dynamic["accuracy"], 1.0);
+    assert_eq!(dynamic["benchmark_sample_count"], 500);
+    assert_eq!(report["comparison"]["selected_candidate_id"], "baseline");
+    assert_eq!(report["experiment_status"], "succeeded");
+    let persisted: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output_dir.join("optimization.json")).unwrap())
+            .unwrap();
+    assert_eq!(persisted, report);
+    let comparison = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["compare", "--output"])
+        .arg(&output_dir)
+        .args(["--experiment"])
+        .arg(report["experiment_id"].as_str().unwrap())
+        .arg("--json")
+        .output()
+        .expect("compare command launches");
+    assert!(
+        comparison.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&comparison.stderr)
+    );
+    let reloaded: serde_json::Value = serde_json::from_slice(&comparison.stdout).unwrap();
+    assert_eq!(reloaded["candidate_count"], 3);
+    assert_eq!(reloaded["comparison"]["selected_candidate_id"], "baseline");
+    std::fs::remove_dir_all(root).expect("remove integration run");
+}
