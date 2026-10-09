@@ -632,8 +632,8 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
         ])
         .arg(&output_dir)
         .arg("--json")
-        .env("QUANTFORGE_BENCHMARK_WORKER", native)
-        .env("QUANTFORGE_QUANTIZATION_WORKER", quantizer)
+        .env("QUANTFORGE_BENCHMARK_WORKER", &native)
+        .env("QUANTFORGE_QUANTIZATION_WORKER", &quantizer)
         .output()
         .expect("CLI launches");
     assert!(
@@ -691,5 +691,54 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
     let reloaded: serde_json::Value = serde_json::from_slice(&comparison.stdout).unwrap();
     assert_eq!(reloaded["candidate_count"], 3);
     assert_eq!(reloaded["comparison"]["selected_candidate_id"], "baseline");
+
+    let autopilot_dir = root.join("autopilot");
+    let autopilot = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["autopilot", "--model"])
+        .arg(&model)
+        .args(["--dataset"])
+        .arg(&inputs)
+        .args(["--calibration"])
+        .arg(&calibration_path)
+        .args(["--validation"])
+        .arg(&manifest_path)
+        .args(["--preprocess"])
+        .arg(&contract_path)
+        .args([
+            "--metric",
+            "top1-accuracy",
+            "--candidates",
+            "baseline,static-int8,dynamic-int8",
+            "--max-candidates",
+            "3",
+            "--thread-counts",
+            "1",
+            "--graph-optimization-levels",
+            "disable",
+            "--output",
+        ])
+        .arg(&autopilot_dir)
+        .arg("--json")
+        .env("QUANTFORGE_BENCHMARK_WORKER", &native)
+        .env("QUANTFORGE_QUANTIZATION_WORKER", &quantizer)
+        .output()
+        .expect("Autopilot CLI launches");
+    assert!(
+        autopilot.status.success(),
+        "Autopilot stderr: {}",
+        String::from_utf8_lossy(&autopilot.stderr)
+    );
+    let autopilot_report: serde_json::Value =
+        serde_json::from_slice(&autopilot.stdout).expect("Autopilot report");
+    assert_eq!(
+        autopilot_report["reproducibility"]["workflow"],
+        "autopilot-v1"
+    );
+    assert_eq!(autopilot_report["baseline"]["sample_count"], 1);
+    assert_eq!(autopilot_report["candidates"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        autopilot_report["comparison"]["selected_candidate_id"],
+        "baseline"
+    );
     std::fs::remove_dir_all(root).expect("remove integration run");
 }
