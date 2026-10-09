@@ -33,7 +33,7 @@ Linux builds and packages are deferred beyond the current release target. Existi
 - [x] Verify the worker against a tiny generated ONNX graph and malformed input cases.
 - [x] Connect the Rust engine to the compiled native worker in a Windows CLI integration test and expose model inspection through the CLI.
 - [x] Select a licensed held-out dataset and implement matching preprocessing and top-1 accuracy evaluation for the ONNX Zoo MNIST model with UCI Optdigits test split (explicitly cross-domain; not its original MNIST score).
-- [ ] Produce an end-to-end baseline report that includes model plus external-data size and reproducibility metadata (the pinned single-file model has complete size accounting; general external-data model support and accuracy uncertainty remain).
+- [x] Produce an end-to-end baseline report that includes model plus external-data size and reproducibility metadata (bounded ONNX protobuf accounting reports external paths/sizes/hashes; observed accuracy remains an empirical point estimate without uncertainty intervals).
 - [x] Connect representative-input CPU benchmark results and hardware/thread provenance to the baseline report (serial 1-thread workload, 50 warm-ups, five rounds of 100, raw samples retained; measurement is local and no speedup claim is made).
 
 ### P1 — differentiators

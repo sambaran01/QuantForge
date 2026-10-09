@@ -31,6 +31,8 @@ pub struct Top1Report {
     pub model_sha256: String,
     pub onnx_file_bytes: u64,
     pub external_tensor_data_bytes: u64,
+    pub external_tensor_data: Vec<crate::onnx_artifact::ExternalDataFile>,
+    pub artifact_size_method: String,
     pub artifact_size_complete: bool,
     pub sample_count: usize,
     pub correct_count: usize,
@@ -139,6 +141,13 @@ fn evaluate_uci_optdigits_top1_internal(
     let model_metadata = fs::metadata(&model).map_err(EvaluationError::Io)?;
     if !model_metadata.is_file() {
         return Err(EvaluationError::InvalidModelPath);
+    }
+    let artifact_footprint = crate::onnx_artifact::inspect_onnx_artifact(&model)
+        .map_err(EvaluationError::ArtifactFootprint)?;
+    if artifact_footprint.model_bytes != model_metadata.len() {
+        return Err(EvaluationError::ArtifactFootprint(
+            crate::onnx_artifact::OnnxArtifactError::ExternalDataChanged,
+        ));
     }
     let preprocessing_sha256 = sha256(&preprocessing_bytes);
     let model_sha256 = hash_file(&model)?;
@@ -268,10 +277,8 @@ fn evaluate_uci_optdigits_top1_internal(
             correct_count += 1;
         }
     }
-    // Only the exact pinned baseline is known to be single-file. Candidate reports
-    // may omit ONNX external tensor files and must not pass a size constraint on that basis.
-    let artifact_size_complete =
-        baseline_model_sha256.is_none() || model_sha256 == spec.model_sha256;
+    let external_tensor_data_bytes =
+        artifact_footprint.total_bytes - artifact_footprint.model_bytes;
     Ok(Top1Report {
         schema_version: "1.0".to_owned(),
         product: "QuantForge".to_owned(),
@@ -286,8 +293,10 @@ fn evaluate_uci_optdigits_top1_internal(
         preprocessing_sha256,
         model_sha256,
         onnx_file_bytes: model_metadata.len(),
-        external_tensor_data_bytes: 0,
-        artifact_size_complete,
+        external_tensor_data_bytes,
+        external_tensor_data: artifact_footprint.external_data_files,
+        artifact_size_method: artifact_footprint.method.to_owned(),
+        artifact_size_complete: true,
         sample_count: samples.len(),
         correct_count,
         top1_accuracy: correct_count as f64 / samples.len() as f64,
@@ -448,6 +457,7 @@ impl Drop for TemporaryFile {
 #[derive(Debug)]
 pub enum EvaluationError {
     Io(io::Error),
+    ArtifactFootprint(crate::onnx_artifact::OnnxArtifactError),
     InvalidPreprocessing(serde_json::Error),
     UnsupportedPreprocessing,
     InvalidDatasetEncoding,
@@ -471,6 +481,7 @@ impl std::fmt::Display for EvaluationError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(error) => write!(formatter, "evaluation file error: {error}"),
+            Self::ArtifactFootprint(error) => write!(formatter, "could not account for ONNX external data: {error}"),
             Self::InvalidPreprocessing(error) => {
                 write!(formatter, "invalid preprocessing specification: {error}")
             }
@@ -528,6 +539,7 @@ impl std::error::Error for EvaluationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(error) => Some(error),
+            Self::ArtifactFootprint(error) => Some(error),
             Self::InvalidPreprocessing(error) => Some(error),
             Self::Protocol(error) => Some(error),
             Self::Worker(error) => Some(error),

@@ -20,7 +20,7 @@ The Rust core now has a versioned SQLite experiment journal with transactional e
 
 ## Artifact size accounting
 
-Sum the ONNX file and any required external tensor data files for the runnable artifact. Do not count reports or calibration data as model size. Record both bytes and human-readable MiB; do not conflate decimal MB with MiB.
+Sum the ONNX file and each unique required external tensor data file for the runnable artifact. Rust `onnx_artifact::inspect_onnx_artifact` scans protobuf metadata without reading raw tensor payloads, safely resolves relative external paths below the model directory, validates referenced offsets and lengths, deduplicates repeated file references, and reports the method string. It rejects malformed metadata, missing/escaping data, and artifacts above 16 GiB. Do not count reports or calibration data as model size. Record both bytes and human-readable MiB; do not conflate decimal MB with MiB.
 
 ## Integrity
 

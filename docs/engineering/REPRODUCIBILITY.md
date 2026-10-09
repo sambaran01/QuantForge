@@ -22,7 +22,7 @@ Every experiment exports a versioned `manifest.json`, `results.json`, raw timing
 
 ## Replay requirements
 
-Store the exact candidate recipe, calibration method/sample IDs, graph-optimization settings, input shapes, quantization exclusions, worker versions and benchmark procedure. A rerun should reproduce configuration and functional outputs where deterministic, but latency will vary with thermals, scheduler, frequency scaling and background tasks. Report these limitations.
+Store the exact candidate recipe, calibration method/sample IDs, graph-optimization settings, input shapes, quantization exclusions, worker versions and benchmark procedure. Reports include each external tensor file's model-relative location, byte length and SHA-256, together with the size-accounting method; absolute local paths are kept out of exported reports. A rerun should reproduce configuration and functional outputs where deterministic, but latency will vary with thermals, scheduler, frequency scaling and background tasks. Report these limitations.
 
 ## Privacy
 
