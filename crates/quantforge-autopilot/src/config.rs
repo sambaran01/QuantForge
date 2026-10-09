@@ -35,6 +35,7 @@ pub struct OptimizationConfig {
     pub candidate_families: Vec<String>,
     pub time_budget_seconds: u64,
     pub candidate_timeout_seconds: u64,
+    pub intra_op_threads: u32,
     pub seed: u64,
 }
 
@@ -85,6 +86,7 @@ impl OptimizationConfig {
             "--candidates",
             "--time-budget",
             "--candidate-timeout",
+            "--intra-op-threads",
             "--seed",
         ]
         .into_iter()
@@ -151,6 +153,11 @@ impl OptimizationConfig {
             candidate_timeout_seconds: values
                 .get("--candidate-timeout")
                 .map_or(Ok(600), |value| parse_duration(value))?,
+            intra_op_threads: values.get("--intra-op-threads").map_or(Ok(1), |value| {
+                let count = parse_positive_integer(value, "intra-op thread count")?;
+                u32::try_from(count)
+                    .map_err(|_| ConfigError::new("intra-op thread count is too large"))
+            })?,
             seed: values
                 .get("--seed")
                 .map_or(Ok(42), |value| parse_integer(value, "seed"))?,
@@ -399,6 +406,7 @@ mod tests {
         );
         assert_eq!(config.time_budget_seconds, 1_800);
         assert_eq!(config.candidate_timeout_seconds, 600);
+        assert_eq!(config.intra_op_threads, 1);
         assert_eq!(config.seed, 42);
     }
 
@@ -410,6 +418,7 @@ mod tests {
         set_option(&mut args, "--max-candidates", "12");
         set_option(&mut args, "--time-budget", "2h");
         set_option(&mut args, "--candidate-timeout", "15m");
+        set_option(&mut args, "--intra-op-threads", "6");
         set_option(&mut args, "--seed", "7");
 
         let config = OptimizationConfig::parse_args(&args).expect("valid config");
@@ -418,6 +427,7 @@ mod tests {
         assert_eq!(config.max_candidates, 12);
         assert_eq!(config.time_budget_seconds, 7_200);
         assert_eq!(config.candidate_timeout_seconds, 900);
+        assert_eq!(config.intra_op_threads, 6);
         assert_eq!(config.seed, 7);
     }
 
@@ -464,6 +474,8 @@ mod tests {
             ("--max-candidates", "0"),
             ("--max-candidates", "4294967296"),
             ("--time-budget", "0m"),
+            ("--intra-op-threads", "0"),
+            ("--intra-op-threads", "4294967296"),
             ("--metric", "top5-accuracy"),
             ("--objective", "throughput"),
         ] {

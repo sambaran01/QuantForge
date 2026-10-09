@@ -70,6 +70,7 @@ pub struct BenchmarkSummary {
 pub struct EvaluationControl<'a> {
     pub cancellation: &'a CancellationToken,
     pub timeout: Duration,
+    pub intra_op_threads: usize,
 }
 
 /// Evaluates UCI Optical Digits test CSV rows against a single-input float32 classifier.
@@ -90,6 +91,7 @@ pub fn evaluate_uci_optdigits_top1(
         EvaluationControl {
             cancellation: &CancellationToken::default(),
             timeout: Duration::from_secs(300),
+            intra_op_threads: 1,
         },
     )
 }
@@ -165,6 +167,7 @@ pub fn evaluate_uci_optdigits_candidate_top1(
         EvaluationControl {
             cancellation: &CancellationToken::default(),
             timeout: Duration::from_secs(300),
+            intra_op_threads: 1,
         },
     )
 }
@@ -286,7 +289,10 @@ fn evaluate_uci_optdigits_top1_internal(
             ("warmup_runs".to_owned(), 50.into()),
             ("rounds".to_owned(), 5.into()),
             ("runs_per_round".to_owned(), 100.into()),
-            ("intra_op_threads".to_owned(), 1.into()),
+            (
+                "intra_op_threads".to_owned(),
+                control.intra_op_threads.into(),
+            ),
         ]),
         worker_timeout_seconds,
         "runs/baseline",

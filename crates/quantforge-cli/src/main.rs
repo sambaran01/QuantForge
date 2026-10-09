@@ -125,6 +125,7 @@ Optimize options:
   --max-candidates COUNT     Default 40
   --time-budget DURATION     Default 30m; units s, m, h
   --candidate-timeout DURATION Default 10m per candidate worker stage
+  --intra-op-threads COUNT   Default 1; cannot exceed detected logical processors
   --seed INTEGER             Default 42");
             ExitCode::SUCCESS
         }
@@ -309,6 +310,16 @@ fn optimization_pipeline(
         CandidateState, HardwareProfile,
     };
     use quantforge_core::store::{ExperimentSpec, ExperimentStatus};
+    let detected_hardware = quantforge_core::hardware::detect();
+    if config.intra_op_threads > detected_hardware.logical_processors {
+        return Err((
+            2,
+            format!(
+                "--intra-op-threads {} exceeds the detected {} logical processors",
+                config.intra_op_threads, detected_hardware.logical_processors
+            ),
+        ));
+    }
     let output = &config.output_dir;
     std::fs::create_dir_all(output).map_err(|error| (3, error.to_string()))?;
     let output = output
@@ -394,7 +405,7 @@ fn optimization_pipeline(
     );
     let experiment = store.create(&ExperimentSpec {
         id: experiment_id.clone(),
-        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-family-order-v1","candidate_families":config.candidate_families,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
+        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-family-order-v1","candidate_families":config.candidate_families,"intra_op_threads":config.intra_op_threads,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
         source_model_sha256: source_artifact.sha256.clone(), validation_manifest_sha256: validation_hash.clone(), calibration_manifest_sha256: Some(calibration_hash.clone()),
     }).map_err(|error| (3, format!("could not create experiment: {error}")))?;
     store
@@ -423,6 +434,7 @@ fn optimization_pipeline(
             quantforge_core::evaluation::EvaluationControl {
                 cancellation,
                 timeout: baseline_timeout,
+                intra_op_threads: config.intra_op_threads as usize,
             },
         )
         .map_err(|error| (3, format!("baseline evaluation failed: {error}")))?;
@@ -636,6 +648,7 @@ fn optimization_pipeline(
                                     config.time_budget_seconds,
                                     config.candidate_timeout_seconds,
                                 ),
+                                intra_op_threads: config.intra_op_threads as usize,
                             },
                         ) {
                             Ok(report) => {
@@ -849,6 +862,7 @@ fn optimization_pipeline(
                                     config.time_budget_seconds,
                                     config.candidate_timeout_seconds,
                                 ),
+                                intra_op_threads: config.intra_op_threads as usize,
                             },
                         ) {
                             Ok(report) => {
@@ -990,6 +1004,7 @@ fn optimization_pipeline(
                             quantforge_core::evaluation::EvaluationControl {
                                 cancellation,
                                 timeout: remaining_duration(started, config.time_budget_seconds),
+                                intra_op_threads: config.intra_op_threads as usize,
                             },
                         )
                     } else if finalist_id == "static-int8-qdq-minmax" {
@@ -1009,6 +1024,7 @@ fn optimization_pipeline(
                                         config.time_budget_seconds,
                                         config.candidate_timeout_seconds,
                                     ),
+                                    intra_op_threads: config.intra_op_threads as usize,
                                 },
                             )
                         } else {
@@ -1032,6 +1048,7 @@ fn optimization_pipeline(
                                     config.time_budget_seconds,
                                     config.candidate_timeout_seconds,
                                 ),
+                                intra_op_threads: config.intra_op_threads as usize,
                             },
                         )
                     } else {
@@ -1082,7 +1099,7 @@ fn optimization_pipeline(
         persist_candidate_records(&store, &experiment.id, &records)
             .map_err(|error| (3, error.to_string()))?;
         Ok(
-            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"workflow":workflow,"search_strategy":"deterministic-family-order-v1","candidate_families":config.candidate_families,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
+            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"workflow":workflow,"search_strategy":"deterministic-family-order-v1","candidate_families":config.candidate_families,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"intra_op_threads":config.intra_op_threads,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
         )
     })();
     if started.elapsed() >= Duration::from_secs(config.time_budget_seconds) {

@@ -158,6 +158,35 @@ fn autopilot_uses_the_shared_optimization_pipeline() {
 }
 
 #[test]
+fn optimize_rejects_thread_counts_above_detected_hardware_before_model_access() {
+    let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args([
+            "autopilot",
+            "--model",
+            "missing.onnx",
+            "--dataset",
+            "missing.csv",
+            "--calibration",
+            "missing-calibration.json",
+            "--validation",
+            "missing-validation.json",
+            "--preprocess",
+            "missing-preprocess.json",
+            "--metric",
+            "top1-accuracy",
+            "--output",
+            "run",
+            "--intra-op-threads",
+            "99999",
+        ])
+        .output()
+        .expect("CLI binary should launch");
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("exceeds the detected"));
+}
+
+#[test]
 fn optimize_reports_ambiguous_size_units_as_invalid_config() {
     let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
         .args([
