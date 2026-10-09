@@ -32,6 +32,7 @@ On Windows, `inspect` and `baseline` run adjacent `quantforge-benchmark-worker.e
 - `--objective p50-latency` measures CPU steady-state inference under a recorded workload.
 - Calibration and validation manifests must refer to non-overlapping samples.
 - `optimize` currently supports only `top1-accuracy` on the pinned UCI Optdigits adapter and the baseline, static QDQ, and dynamic INT8 families. A feasible candidate is not automatically an improvement; the measured baseline may win. Full Autopilot budgets, cancellation, and hardware-aware search are not implemented.
+- `workers/quantization/tests/fixtures/dynamic-classifier.onnx` is a small supported MatMul fixture with a matching preprocessing specification. It can be used with `--candidates baseline,dynamic-int8` and the existing held-out Optdigits CSV/manifest to exercise successful dynamic candidate inference and comparison. Fixture results are not performance claims.
 
 ## Exit codes (current subset)
 

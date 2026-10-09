@@ -238,6 +238,37 @@ class DynamicQuantizationIntegrationTests(unittest.TestCase):
             self.assertEqual(outputs[0].shape, (1, 2))
             self.assertTrue(np.isfinite(outputs[0]).all())
 
+    def test_known_classifier_fixture_quantizes_and_runs_cpu_inference(self) -> None:
+        import numpy as np
+        import onnxruntime as ort
+
+        with tempfile.TemporaryDirectory(
+            prefix="quantforge-dynamic-classifier-", dir=TEST_TEMP_ROOT
+        ) as temporary:
+            root = Path(temporary)
+            fixture = Path(__file__).parent / "fixtures" / "dynamic-classifier.onnx"
+            output = root / "output"
+            output.mkdir()
+            digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+            process, response = invoke(
+                json.dumps(request_for(fixture, output, digest)).encode() + b"\n",
+                os.environ.copy(),
+            )
+            self.assertEqual(process.returncode, 0, process.stderr.decode(errors="replace"))
+            self.assertEqual(response["status"], "ok", response)
+            result = response["result"]
+            self.assertIn("MatMulInteger", result["quantized_node_types"])
+            model_path = Path(result["model_path"])
+            self.onnx.checker.check_model(str(model_path), full_check=True)
+            session = ort.InferenceSession(
+                str(model_path), providers=["CPUExecutionProvider"]
+            )
+            prediction = session.run(
+                None, {"Input3": np.zeros((1, 1, 28, 28), dtype=np.float32)}
+            )[0]
+            self.assertEqual(prediction.shape, (1, 10))
+            self.assertTrue(np.isfinite(prediction).all())
+
     def test_rejects_graph_when_no_integer_operator_was_created(self) -> None:
         from onnx import TensorProto, helper
 
