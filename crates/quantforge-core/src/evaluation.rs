@@ -355,6 +355,10 @@ fn evaluate_uci_optdigits_top1_internal(
     };
     if benchmark.runtime_version != runtime_version
         || benchmark.execution_provider != "CPUExecutionProvider"
+        || !benchmark
+            .available_execution_providers
+            .iter()
+            .any(|provider| provider == "CPUExecutionProvider")
         || benchmark.os != "Windows"
         || benchmark.cpu.is_empty()
         || !benchmark.load_duration_ms.is_finite()

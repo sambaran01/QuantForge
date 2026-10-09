@@ -130,6 +130,7 @@ Optimize options:
                               Autopilot defaults to 1 and bounded CPU profiles
   --graph-optimization-level LEVEL  Single graph level; compatibility option
   --graph-optimization-levels LIST  Deterministic search, for example disable,basic,extended,all
+  --execution-provider NAME  CPUExecutionProvider only in this build
   --seed INTEGER             Default 42");
             ExitCode::SUCCESS
         }
@@ -419,7 +420,7 @@ fn optimization_pipeline(
     );
     let experiment = store.create(&ExperimentSpec {
         id: experiment_id.clone(),
-        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-runtime-family-grid-v2","candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
+        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
         source_model_sha256: source_artifact.sha256.clone(), validation_manifest_sha256: validation_hash.clone(), calibration_manifest_sha256: Some(calibration_hash.clone()),
     }).map_err(|error| (3, format!("could not create experiment: {error}")))?;
     store
@@ -1237,7 +1238,7 @@ fn optimization_pipeline(
         persist_candidate_records(&store, &experiment.id, &records)
             .map_err(|error| (3, error.to_string()))?;
         Ok(
-            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"workflow":workflow,"search_strategy":"deterministic-runtime-family-grid-v2","candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
+            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"workflow":workflow,"search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
         )
     })();
     if started.elapsed() >= Duration::from_secs(config.time_budget_seconds) {

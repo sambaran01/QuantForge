@@ -39,6 +39,7 @@ pub struct OptimizationConfig {
     pub thread_counts_explicit: bool,
     pub graph_optimization_levels: Vec<String>,
     pub graph_optimization_levels_explicit: bool,
+    pub execution_provider: String,
     pub seed: u64,
 }
 
@@ -133,6 +134,7 @@ impl OptimizationConfig {
             "--thread-counts",
             "--graph-optimization-level",
             "--graph-optimization-levels",
+            "--execution-provider",
             "--seed",
         ]
         .into_iter()
@@ -158,6 +160,15 @@ impl OptimizationConfig {
             "p50-latency" => OptimizationObjective::P50Latency,
             value => return Err(ConfigError::new(format!("unsupported objective '{value}'"))),
         };
+        let execution_provider = values
+            .get("--execution-provider")
+            .copied()
+            .unwrap_or("CPUExecutionProvider");
+        if execution_provider != "CPUExecutionProvider" {
+            return Err(ConfigError::new(
+                "this Windows build supports only CPUExecutionProvider",
+            ));
+        }
 
         let candidate_families = parse_candidate_families(
             values
@@ -252,6 +263,7 @@ impl OptimizationConfig {
             thread_counts_explicit,
             graph_optimization_levels,
             graph_optimization_levels_explicit,
+            execution_provider: execution_provider.to_owned(),
             seed: values
                 .get("--seed")
                 .map_or(Ok(42), |value| parse_integer(value, "seed"))?,
@@ -552,6 +564,7 @@ mod tests {
         assert!(!config.thread_counts_explicit);
         assert_eq!(config.graph_optimization_levels, ["disable"]);
         assert!(!config.graph_optimization_levels_explicit);
+        assert_eq!(config.execution_provider, "CPUExecutionProvider");
         assert_eq!(config.seed, 42);
     }
 
@@ -604,6 +617,26 @@ mod tests {
             assert!(
                 OptimizationConfig::parse_args(&args).is_err(),
                 "unexpectedly accepted graph level {unsupported:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_verified_cpu_execution_provider_is_accepted() {
+        let mut cpu = base_args();
+        set_option(&mut cpu, "--execution-provider", "CPUExecutionProvider");
+        assert_eq!(
+            OptimizationConfig::parse_args(&cpu)
+                .expect("CPU provider")
+                .execution_provider,
+            "CPUExecutionProvider"
+        );
+        for unsupported in ["AzureExecutionProvider", "CUDAExecutionProvider", "cpu"] {
+            let mut args = base_args();
+            set_option(&mut args, "--execution-provider", unsupported);
+            assert!(
+                OptimizationConfig::parse_args(&args).is_err(),
+                "unexpectedly accepted {unsupported}"
             );
         }
     }
