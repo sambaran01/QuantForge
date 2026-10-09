@@ -58,6 +58,11 @@ pub struct CandidateRecord {
     pub accuracy_degradation: Option<f64>,
     pub median_latency_us: Option<f64>,
     pub p95_latency_us: Option<f64>,
+    #[serde(default)]
+    pub benchmark_sample_count: Option<usize>,
+    /// Additional serial benchmark cycles collected after finalist screening.
+    #[serde(default)]
+    pub finalist_remeasurement_count: u32,
     pub benchmark_configuration: Option<BenchmarkConfiguration>,
     pub hardware_profile: Option<HardwareProfile>,
     pub constraint_outcomes: Vec<String>,
@@ -160,7 +165,7 @@ pub fn compare_candidates(
         .map(|candidate| candidate.candidate_id.clone())
         .collect();
     let fastest = feasible.first();
-    let finalists_requiring_rebenchmark = match fastest {
+    let near_tied: Vec<&CandidateRecord> = match fastest {
         Some(best) if tie_band_valid => {
             let best_latency = best
                 .median_latency_us
@@ -173,13 +178,25 @@ pub fn compare_candidates(
                         .expect("feasible candidate has latency")
                         <= best_latency * (1.0 + near_tie_fraction)
                 })
-                .map(|candidate| candidate.candidate_id.clone())
+                .copied()
                 .collect()
         }
         _ => Vec::new(),
     };
-    let selected_candidate_id = if finalists_requiring_rebenchmark.len() == 1 {
-        finalists_requiring_rebenchmark.first().cloned()
+    let finalists_requiring_rebenchmark = if near_tied.len() > 1
+        && near_tied
+            .iter()
+            .any(|candidate| candidate.finalist_remeasurement_count == 0)
+    {
+        near_tied
+            .iter()
+            .map(|candidate| candidate.candidate_id.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let selected_candidate_id = if finalists_requiring_rebenchmark.is_empty() {
+        fastest.map(|candidate| candidate.candidate_id.clone())
     } else {
         None
     };
@@ -239,6 +256,15 @@ fn incomplete_evidence_reason(
     {
         return Some("benchmark configuration is incomplete or invalid");
     }
+    let expected_samples = configuration
+        .round_count
+        .checked_mul(configuration.runs_per_round)
+        .and_then(|count| usize::try_from(count).ok());
+    if candidate.benchmark_sample_count.is_none()
+        || candidate.benchmark_sample_count != expected_samples
+    {
+        return Some("benchmark sample count is missing or inconsistent with the configuration");
+    }
     let Some(hardware) = &candidate.hardware_profile else {
         return Some("hardware profile is unavailable");
     };
@@ -292,6 +318,8 @@ mod tests {
             accuracy_degradation: None,
             median_latency_us: Some(latency),
             p95_latency_us: Some(latency * 1.2),
+            benchmark_sample_count: Some(500),
+            finalist_remeasurement_count: 0,
             benchmark_configuration: Some(BenchmarkConfiguration {
                 intra_op_threads: 1,
                 warmup_count: 5,
@@ -360,6 +388,34 @@ mod tests {
             report.ranked_candidate_ids,
             ["slightly-faster", "smaller", "slow"]
         );
+        for candidate in &mut values[..2] {
+            candidate.finalist_remeasurement_count = 3;
+            candidate.benchmark_sample_count = Some(2_000);
+            let configuration = candidate.benchmark_configuration.as_mut().unwrap();
+            configuration.round_count = 20;
+        }
+        values[0].median_latency_us = Some(101.0);
+        values[0].p95_latency_us = Some(122.0);
+        values[1].median_latency_us = Some(99.0);
+        values[1].p95_latency_us = Some(119.0);
+        let final_report = compare_candidates(&mut values, Constraints::default(), 0.02);
+        assert!(final_report.finalists_requiring_rebenchmark.is_empty());
+        assert_eq!(
+            final_report.selected_candidate_id.as_deref(),
+            Some("smaller")
+        );
+    }
+
+    #[test]
+    fn a_single_feasible_candidate_does_not_need_finalist_remeasurement() {
+        let mut value = candidate("only", 42.0, 100);
+        let report = compare_candidates(
+            std::slice::from_mut(&mut value),
+            Constraints::default(),
+            0.02,
+        );
+        assert!(report.finalists_requiring_rebenchmark.is_empty());
+        assert_eq!(report.selected_candidate_id.as_deref(), Some("only"));
     }
 
     #[test]

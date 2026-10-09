@@ -103,12 +103,14 @@ fn gc_cli_prunes_orphan_object_and_preserves_attached_artifact() {
 }
 
 #[test]
-fn optimize_validates_config_without_claiming_to_run_optimization() {
+fn optimize_enters_the_execution_path_after_validating_config() {
     let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
         .args([
             "optimize",
             "--model",
             "model.onnx",
+            "--dataset",
+            "heldout.csv",
             "--calibration",
             "calibration.json",
             "--validation",
@@ -123,9 +125,8 @@ fn optimize_validates_config_without_claiming_to_run_optimization() {
         .output()
         .expect("CLI binary should launch");
 
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stderr)
-        .contains("optimization execution is not implemented yet"));
+    assert_eq!(output.status.code(), Some(3));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("not implemented"));
 }
 
 #[test]
@@ -135,6 +136,8 @@ fn optimize_reports_ambiguous_size_units_as_invalid_config() {
             "optimize",
             "--model",
             "model.onnx",
+            "--dataset",
+            "heldout.csv",
             "--calibration",
             "calibration.json",
             "--validation",
@@ -192,6 +195,8 @@ fn compare_command_ranks_and_persists_complete_candidate_snapshots() {
         "accuracy_degradation":null,
         "median_latency_us":100.0,
         "p95_latency_us":120.0,
+        "benchmark_sample_count":500,
+        "finalist_remeasurement_count":0,
         "benchmark_configuration":{
             "intra_op_threads":1,"warmup_count":5,"round_count":5,"runs_per_round":100,
             "input_workload_sha256":"d".repeat(64)

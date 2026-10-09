@@ -84,6 +84,37 @@ pub fn evaluate_uci_optdigits_top1(
     )
 }
 
+/// Verifies that a held-out manifest fingerprints the exact rows passed to the UCI evaluator.
+/// The manifest input hash is the SHA-256 of each canonical UTF-8 CSV row without its line ending.
+pub fn validate_uci_optdigits_manifest(
+    dataset: &Path,
+    manifest: &crate::dataset::DatasetManifest,
+) -> Result<(), EvaluationError> {
+    manifest
+        .validate()
+        .map_err(|_| EvaluationError::DatasetManifestMismatch { row: 0 })?;
+    let bytes = read_limited(dataset, MAX_DATASET_BYTES as usize)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| EvaluationError::InvalidDatasetEncoding)?;
+    let rows: Vec<&str> = text.lines().collect();
+    let parsed = parse_optdigits_test_csv(&bytes)?;
+    if rows.len() != manifest.samples.len() || parsed.len() != manifest.samples.len() {
+        return Err(EvaluationError::DatasetManifestMismatch {
+            row: rows.len().min(manifest.samples.len()),
+        });
+    }
+    for (index, ((row, parsed), entry)) in rows
+        .iter()
+        .zip(parsed.iter())
+        .zip(manifest.samples.iter())
+        .enumerate()
+    {
+        if entry.label != u32::from(parsed.label) || entry.input_sha256 != sha256(row.as_bytes()) {
+            return Err(EvaluationError::DatasetManifestMismatch { row: index });
+        }
+    }
+    Ok(())
+}
+
 /// Evaluates a candidate with the exact adapter and held-out dataset pinned to its baseline.
 /// This reports candidate measurements only; callers still need to compare accuracy and size.
 pub fn evaluate_uci_optdigits_candidate_top1(
@@ -526,6 +557,7 @@ pub enum EvaluationError {
     WorkerCancelled,
     InvalidWorkerResponse,
     PredictionCountMismatch { expected: usize, actual: usize },
+    DatasetManifestMismatch { row: usize },
 }
 
 impl std::fmt::Display for EvaluationError {
@@ -582,6 +614,10 @@ impl std::fmt::Display for EvaluationError {
                 formatter,
                 "worker returned {actual} predictions for {expected} evaluation samples"
             ),
+            Self::DatasetManifestMismatch { row } => write!(
+                formatter,
+                "held-out manifest does not match the dataset rows, labels, and hashes (first mismatch at row {row})"
+            ),
         }
     }
 }
@@ -602,11 +638,46 @@ impl std::error::Error for EvaluationError {
 #[cfg(test)]
 mod tests {
     use super::{is_sha256, parse_optdigits_test_csv, resize_8_to_28};
+    use crate::dataset::{DatasetManifest, DatasetSample};
 
     fn valid_row() -> String {
         let mut columns = vec!["0"; 64];
         columns.push("9");
         format!("{}\n", columns.join(","))
+    }
+
+    #[test]
+    fn heldout_manifest_is_bound_to_exact_csv_rows_labels_and_hashes() {
+        let row = valid_row();
+        let path = std::env::temp_dir().join(format!(
+            "quantforge-heldout-manifest-{}-{}.csv",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &row).expect("write row");
+        let manifest = DatasetManifest {
+            schema_version: 1,
+            dataset_id: "uci-test".into(),
+            split: "test".into(),
+            preprocessing_id: "preprocess-v1".into(),
+            samples: vec![DatasetSample {
+                id: "test-row-1".into(),
+                label: 9,
+                input_path: "rows/0.csv".into(),
+                input_sha256: super::sha256(row.trim_end().as_bytes()),
+            }],
+        };
+        assert!(super::validate_uci_optdigits_manifest(&path, &manifest).is_ok());
+        let mut changed_label = manifest.clone();
+        changed_label.samples[0].label = 8;
+        assert!(super::validate_uci_optdigits_manifest(&path, &changed_label).is_err());
+        let mut changed_hash = manifest;
+        changed_hash.samples[0].input_sha256 = "a".repeat(64);
+        assert!(super::validate_uci_optdigits_manifest(&path, &changed_hash).is_err());
+        std::fs::remove_file(path).expect("remove fixture");
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Executable: `quantforge` (Windows `quantforge.exe`). Commands are offline by default.
 
-The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation, writes `baseline.json`, creates `experiments.sqlite`, and stores verified model/report objects under `artifacts/`. Its lifecycle is recorded as queued, running, and succeeded; evaluation errors are recorded as failed. A process interruption during evaluation leaves a queued/running journal entry for later recovery. Dynamic and static INT8 commands use the packaged Python worker and Rust supervisors to verify source identity, output containment, candidate digest and size, and quantized transformations. Static conversion requires a versioned calibration tensor contract and a disjoint validation manifest. `compare` loads persisted candidate evidence, applies default hard constraints to validated records, persists comparison states, and reports the deterministic ranking and near-tie finalists. `optimize` still validates its configuration but does not execute candidate orchestration.
+The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation. `optimize` runs a production pipeline for the pinned UCI adapter with baseline evaluation/benchmark, one static QDQ candidate, candidate evaluation/benchmark on the same held-out rows, constraints, SQLite lifecycle/snapshots, finalist remeasurement for ties, and report export. `compare` reloads persisted snapshots and applies the experiment constraints. This first vertical slice does not implement general dataset adapters or multi-family candidate search.
 
 `evaluate candidate` runs a candidate through the same UCI held-out test rows and preprocessing pinned by `--baseline-model`. It writes `candidate-evaluation.json` with accuracy, candidate/model and dataset hashes, complete ONNX plus external tensor-data byte accounting, and CPU benchmark details. It does not compare against baseline accuracy, check a size constraint, or declare the candidate feasible.
 
@@ -19,7 +19,7 @@ quantforge compare --output runs/experiment --experiment experiment-id [--json]
 quantforge recover --output runs/base [--json]
 quantforge gc --output runs/base [--minimum-age-hours 24] [--json]
 quantforge quantize dynamic --model model.onnx --output runs/dynamic-int8 [--worker path] [--per-channel] [--reduce-range] [--op-type MatMul] [--exclude-node node-name] [--json]
-quantforge optimize --model model.onnx --calibration calibration.json --validation validation.json --preprocess preprocess.json --metric top1-accuracy --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --max-candidates 40 --time-budget 30m --seed 42 --output runs/exp1
+quantforge optimize --model model.onnx --dataset heldout.csv --calibration calibration.json --validation validation.json --preprocess preprocess.json --metric top1-accuracy --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --max-candidates 40 --time-budget 30m --seed 42 --output runs/exp1
 quantforge report --run runs/exp1 --format html
 ```
 
@@ -31,11 +31,11 @@ On Windows, `inspect` and `baseline` run adjacent `quantforge-benchmark-worker.e
 - `1pp` = absolute accuracy fraction 0.01, not relative 1%. Accuracy loss accepts percentage-point values such as `1pp` and `0.5pp`.
 - `--objective p50-latency` measures CPU steady-state inference under a recorded workload.
 - Calibration and validation manifests must refer to non-overlapping samples.
-- Baseline output is a JSON result, not an Autopilot feasibility decision; no candidate search occurs.
+- `optimize` currently supports only `top1-accuracy` on the pinned UCI Optdigits adapter and one static QDQ candidate. A feasible candidate is not automatically an improvement; the measured baseline may win. Autopilot search is not implemented.
 
 ## Exit codes (current subset)
 
-`0` help/version/inspect/baseline/quantize/compare success; `1` a valid optimize configuration where execution is not implemented; `2` invalid arguments/configuration; `3` worker, evaluation or persistence failure. Other planned result codes remain undefined until corresponding behavior exists and is tested.
+`0` help/version/inspect/baseline/quantize/optimize/compare success; `2` invalid arguments/configuration; `3` worker, evaluation or persistence failure/infeasible run. Other planned result codes remain undefined until corresponding behavior exists and is tested.
 
 ## Output contract
 

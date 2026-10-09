@@ -21,6 +21,7 @@ pub enum OptimizationObjective {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OptimizationConfig {
     pub model_path: PathBuf,
+    pub validation_dataset_path: PathBuf,
     pub calibration_manifest_path: PathBuf,
     pub validation_manifest_path: PathBuf,
     pub preprocessing_path: PathBuf,
@@ -68,6 +69,7 @@ impl OptimizationConfig {
 
         let allowed: BTreeSet<&str> = [
             "--model",
+            "--dataset",
             "--calibration",
             "--validation",
             "--preprocess",
@@ -89,6 +91,7 @@ impl OptimizationConfig {
         }
 
         let model_path = required_path(&values, "--model")?;
+        let validation_dataset_path = required_path(&values, "--dataset")?;
         let calibration_manifest_path = required_path(&values, "--calibration")?;
         let validation_manifest_path = required_path(&values, "--validation")?;
         let preprocessing_path = required_path(&values, "--preprocess")?;
@@ -105,6 +108,7 @@ impl OptimizationConfig {
 
         Ok(Self {
             model_path,
+            validation_dataset_path,
             calibration_manifest_path,
             validation_manifest_path,
             preprocessing_path,
@@ -297,6 +301,8 @@ mod tests {
         [
             "--model",
             "model.onnx",
+            "--dataset",
+            "heldout.csv",
             "--calibration",
             "calibration.json",
             "--validation",
@@ -321,6 +327,7 @@ mod tests {
     fn parses_required_paths_and_documented_defaults() {
         let config = OptimizationConfig::parse_args(&base_args()).expect("valid config");
         assert_eq!(config.model_path, PathBuf::from("model.onnx"));
+        assert_eq!(config.validation_dataset_path, PathBuf::from("heldout.csv"));
         assert_eq!(
             config.calibration_manifest_path,
             PathBuf::from("calibration.json")

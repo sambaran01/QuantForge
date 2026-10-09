@@ -244,6 +244,34 @@ impl ExperimentStore {
         Ok(record)
     }
 
+    /// Appends a progress event without changing the experiment's current status.
+    /// The status read and event insert share one transaction so worker-stage evidence
+    /// cannot be appended against a stale lifecycle state.
+    pub fn record_event(&self, id: &str, details: &Value) -> Result<ExperimentEvent, StoreError> {
+        if !details.is_object() {
+            return Err(StoreError::EventDetailsMustBeObject);
+        }
+        let timestamp = now_unix_ms()?;
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction().map_err(StoreError::Sqlite)?;
+        let record = get_record(&transaction, id)?.ok_or(StoreError::UnknownExperiment)?;
+        insert_event(&transaction, id, record.status, timestamp, details)?;
+        let sequence = transaction
+            .query_row(
+                "SELECT MAX(sequence) FROM experiment_events WHERE experiment_id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::Sqlite)?;
+        transaction.commit().map_err(StoreError::Sqlite)?;
+        Ok(ExperimentEvent {
+            sequence,
+            status: record.status,
+            occurred_at_unix_ms: timestamp,
+            details: details.clone(),
+        })
+    }
+
     /// Loads one experiment or returns `None` when the ID is unknown.
     pub fn get(&self, id: &str) -> Result<Option<ExperimentRecord>, StoreError> {
         get_record(&*self.lock()?, id)
@@ -869,6 +897,47 @@ mod tests {
         assert_eq!(store.events("run-1").expect("events").len(), 3);
         drop(store);
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn appends_progress_events_without_changing_experiment_status() {
+        let path = temp_db();
+        let store = ExperimentStore::open(&path).expect("store");
+        store
+            .create(&ExperimentSpec {
+                id: "progress-run".into(),
+                configuration: serde_json::json!({"workflow":"optimize"}),
+                source_model_sha256: "a".repeat(64),
+                validation_manifest_sha256: "b".repeat(64),
+                calibration_manifest_sha256: Some("c".repeat(64)),
+            })
+            .expect("experiment");
+        store
+            .transition(
+                "progress-run",
+                ExperimentStatus::Running,
+                &serde_json::json!({}),
+            )
+            .expect("running");
+        let event = store
+            .record_event(
+                "progress-run",
+                &serde_json::json!({"candidate_id":"static-1","stage":"quantizing"}),
+            )
+            .expect("append progress");
+        assert_eq!(event.status, ExperimentStatus::Running);
+        assert_eq!(event.details["stage"], "quantizing");
+        assert_eq!(
+            store.get("progress-run").expect("read").unwrap().status,
+            ExperimentStatus::Running
+        );
+        let history = store.events("progress-run").expect("history");
+        assert_eq!(
+            history.last().expect("progress event").details["candidate_id"],
+            "static-1"
+        );
+        drop(store);
+        std::fs::remove_file(path).expect("cleanup");
     }
 
     #[test]

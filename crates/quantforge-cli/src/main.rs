@@ -23,7 +23,7 @@ Usage:
   quantforge gc --output DIR [--minimum-age-hours HOURS] [--json]
   quantforge quantize dynamic --model PATH --output DIR [--worker PATH] [--per-channel] [--reduce-range] [--op-type NAME] [--exclude-node NAME] [--json]
   quantforge quantize static --model PATH --calibration-contract PATH --validation-manifest PATH --output DIR [--worker PATH] [--format QDQ|QOperator] [--method MinMax|Entropy|Percentile] [--per-channel] [--reduce-range] [--op-type NAME] [--json]
-  quantforge optimize --model PATH --calibration PATH --validation PATH --preprocess PATH --metric top1-accuracy --output DIR [OPTIONS]
+  quantforge optimize --model PATH --dataset CSV --calibration CONTRACT --validation MANIFEST --preprocess PATH --metric top1-accuracy --output DIR [OPTIONS]
 
 Optimize options:
   --max-size SIZE            Default 256MiB; units B, KiB, MiB
@@ -106,20 +106,576 @@ Optimize options:
         }
         Some("optimize") => {
             let options: Vec<String> = arguments.collect();
-            match quantforge_autopilot::config::OptimizationConfig::parse_args(&options) {
-                Ok(_config) => {
-                    eprintln!("options parsed, but optimization execution is not implemented yet");
-                    ExitCode::from(1)
-                }
-                Err(error) => {
-                    eprintln!("invalid optimize configuration: {error}");
-                    ExitCode::from(2)
+            match optimize_command(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    ExitCode::from(code)
                 }
             }
         }
         Some(argument) => {
             eprintln!("unknown argument: {argument}\ntry 'quantforge --help'");
             ExitCode::from(2)
+        }
+    }
+}
+
+fn optimize_command(options: &[String]) -> Result<(), (u8, String)> {
+    let mut config_args = Vec::new();
+    let mut worker_override = None;
+    let mut json_output = false;
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--json" if !json_output => {
+                json_output = true;
+                index += 1;
+            }
+            "--json" => return Err((2, "--json was provided more than once".into())),
+            "--worker" => {
+                let value = options
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| (2, "--worker requires a path".into()))?;
+                if worker_override.replace(PathBuf::from(value)).is_some() {
+                    return Err((2, "--worker was provided more than once".into()));
+                }
+                index += 2;
+            }
+            _ => {
+                config_args.push(options[index].clone());
+                if let Some(value) = options.get(index + 1) {
+                    config_args.push(value.clone());
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
+    let config = quantforge_autopilot::config::OptimizationConfig::parse_args(&config_args)
+        .map_err(|error| (2, format!("invalid optimize configuration: {error}")))?;
+    execute_optimization(&config, worker_override, json_output)
+}
+
+fn execute_optimization(
+    config: &quantforge_autopilot::config::OptimizationConfig,
+    quantization_worker_override: Option<PathBuf>,
+    json_output: bool,
+) -> Result<(), (u8, String)> {
+    // This command intentionally dispatches through the established Rust worker,
+    // evaluation, artifact-store and comparison APIs; it does not run inference itself.
+    optimization_pipeline(config, quantization_worker_override, json_output)
+}
+
+fn optimization_pipeline(
+    config: &quantforge_autopilot::config::OptimizationConfig,
+    quantization_worker_override: Option<PathBuf>,
+    json_output: bool,
+) -> Result<(), (u8, String)> {
+    use quantforge_autopilot::comparison::{
+        compare_candidates, persist_candidate_records, BenchmarkConfiguration, CandidateRecord,
+        CandidateState, HardwareProfile,
+    };
+    use quantforge_core::store::{ExperimentSpec, ExperimentStatus};
+    let output = &config.output_dir;
+    std::fs::create_dir_all(output).map_err(|error| (3, error.to_string()))?;
+    let output = output
+        .canonicalize()
+        .map_err(|error| (3, error.to_string()))?;
+    let model = config
+        .model_path
+        .canonicalize()
+        .map_err(|error| (3, error.to_string()))?;
+    let dataset = config
+        .validation_dataset_path
+        .canonicalize()
+        .map_err(|error| (3, error.to_string()))?;
+    let calibration = config
+        .calibration_manifest_path
+        .canonicalize()
+        .map_err(|error| (3, error.to_string()))?;
+    let validation = config
+        .validation_manifest_path
+        .canonicalize()
+        .map_err(|error| (3, error.to_string()))?;
+    let preprocessing = config
+        .preprocessing_path
+        .canonicalize()
+        .map_err(|error| (3, error.to_string()))?;
+    let calibration_json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&calibration).map_err(|error| (3, error.to_string()))?,
+    )
+    .map_err(|error| (2, format!("invalid calibration JSON: {error}")))?;
+    if calibration_json.get("input_contract").is_none() {
+        return Err((2, "optimize requires calibration InputContractV1".into()));
+    }
+    let manifest: quantforge_core::dataset::DatasetManifest = serde_json::from_slice(
+        &std::fs::read(&validation).map_err(|error| (3, error.to_string()))?,
+    )
+    .map_err(|error| (2, format!("invalid validation manifest: {error}")))?;
+    let prep_json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&preprocessing).map_err(|error| (3, error.to_string()))?,
+    )
+    .map_err(|error| (2, format!("invalid preprocessing JSON: {error}")))?;
+    let prep_id = prep_json
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| (2, "preprocessing id is missing".into()))?;
+    if manifest.split != "test" || manifest.preprocessing_id != prep_id {
+        return Err((
+            2,
+            "validation manifest must be the held-out test split with matching preprocessing"
+                .into(),
+        ));
+    }
+    quantforge_core::evaluation::validate_uci_optdigits_manifest(&dataset, &manifest).map_err(
+        |error| {
+            (
+                2,
+                format!("held-out dataset does not match its manifest: {error}"),
+            )
+        },
+    )?;
+    let native = locate_worker(None)?;
+    let quantizer = locate_quantization_worker(quantization_worker_override)?;
+    let cwd = env::current_dir().map_err(|error| (3, error.to_string()))?;
+    let store = quantforge_core::store::ExperimentStore::open(&output.join("experiments.sqlite"))
+        .map_err(|error| (3, error.to_string()))?;
+    let artifacts = quantforge_core::artifacts::ArtifactStore::open(&output.join("artifacts"))
+        .map_err(|error| (3, error.to_string()))?;
+    let source_artifact = artifacts
+        .ingest(&model)
+        .map_err(|error| (3, error.to_string()))?;
+    let (calibration_hash, _) = quantforge_core::artifacts::fingerprint_file(&calibration)
+        .map_err(|error| (3, error.to_string()))?;
+    let (validation_hash, _) = quantforge_core::artifacts::fingerprint_file(&validation)
+        .map_err(|error| (3, error.to_string()))?;
+    let (dataset_hash, _) = quantforge_core::artifacts::fingerprint_file(&dataset)
+        .map_err(|error| (3, error.to_string()))?;
+    let experiment_id = format!(
+        "optimize-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let experiment = store.create(&ExperimentSpec {
+        id: experiment_id.clone(),
+        configuration: serde_json::json!({"workflow":"optimize-v1","objective":"p50-latency","max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds}),
+        source_model_sha256: source_artifact.sha256.clone(), validation_manifest_sha256: validation_hash.clone(), calibration_manifest_sha256: Some(calibration_hash.clone()),
+    }).map_err(|error| (3, format!("could not create experiment: {error}")))?;
+    store
+        .attach_artifact(&artifacts, &experiment.id, "source-model", &source_artifact)
+        .map_err(|error| (3, format!("could not attach source model: {error}")))?;
+    store
+        .transition(
+            &experiment.id,
+            ExperimentStatus::Running,
+            &serde_json::json!({"stage":"baseline"}),
+        )
+        .map_err(|error| (3, error.to_string()))?;
+    let run = (|| -> Result<serde_json::Value, (u8, String)> {
+        let started = std::time::Instant::now();
+        let baseline = quantforge_core::evaluation::evaluate_uci_optdigits_top1(
+            &model,
+            &dataset,
+            &preprocessing,
+            &native,
+            &cwd,
+        )
+        .map_err(|error| (3, format!("baseline evaluation failed: {error}")))?;
+        if baseline.dataset_id != manifest.dataset_id
+            || baseline.dataset_split != manifest.split
+            || baseline.preprocessing_id != manifest.preprocessing_id
+            || baseline.sample_count != manifest.samples.len()
+        {
+            return Err((
+                2,
+                "held-out CSV and manifest provenance or sample count disagree".into(),
+            ));
+        }
+        let benchmark = |report: &quantforge_core::evaluation::Top1Report| BenchmarkConfiguration {
+            intra_op_threads: report.benchmark.intra_op_threads as u32,
+            warmup_count: report.benchmark.warmup_runs as u32,
+            round_count: report.benchmark.rounds as u32,
+            runs_per_round: report.benchmark.runs_per_round as u32,
+            input_workload_sha256: report.dataset_sha256.clone(),
+        };
+        let hardware = |report: &quantforge_core::evaluation::Top1Report| HardwareProfile {
+            cpu_vendor: "not reported by native worker".into(),
+            cpu_model: report.benchmark.cpu.clone(),
+            logical_processors: report.benchmark.logical_processors,
+            instruction_sets: Vec::new(),
+            operating_system: report.benchmark.os.clone(),
+            onnxruntime_version: report.benchmark.runtime_version.clone(),
+            execution_provider: report.benchmark.execution_provider.clone(),
+        };
+        let mut records = vec![CandidateRecord {
+            candidate_id: "baseline".into(),
+            parent_model_id: "baseline".into(),
+            transformation_configuration: "{}".into(),
+            artifact_sha256: Some(baseline.model_sha256.clone()),
+            artifact_bytes: Some(baseline.onnx_file_bytes + baseline.external_tensor_data_bytes),
+            artifact_size_complete: baseline.artifact_size_complete,
+            baseline_accuracy: Some(baseline.top1_accuracy),
+            accuracy: Some(baseline.top1_accuracy),
+            accuracy_degradation: Some(0.0),
+            median_latency_us: Some(baseline.benchmark.p50_latency_ms * 1000.0),
+            p95_latency_us: Some(baseline.benchmark.p95_latency_ms * 1000.0),
+            benchmark_sample_count: Some(baseline.benchmark.sample_count),
+            finalist_remeasurement_count: 0,
+            benchmark_configuration: Some(benchmark(&baseline)),
+            hardware_profile: Some(hardware(&baseline)),
+            constraint_outcomes: Vec::new(),
+            rejection_reasons: Vec::new(),
+            state: CandidateState::Validated,
+        }];
+        persist_candidate_records(&store, &experiment.id, &records)
+            .map_err(|error| (3, error.to_string()))?;
+        let base_report_path = output.join("baseline.json");
+        std::fs::write(
+            &base_report_path,
+            serde_json::to_vec_pretty(&baseline).map_err(|error| (3, error.to_string()))?,
+        )
+        .map_err(|error| (3, error.to_string()))?;
+        let base_report = artifacts
+            .ingest(&base_report_path)
+            .map_err(|error| (3, error.to_string()))?;
+        store
+            .attach_artifact(&artifacts, &experiment.id, "baseline-report", &base_report)
+            .map_err(|error| (3, error.to_string()))?;
+        store.record_event(&experiment.id, &serde_json::json!({"candidate_id":"baseline","stage":"validated","accuracy":baseline.top1_accuracy,"sample_count":baseline.sample_count})).map_err(|error| (3, error.to_string()))?;
+        let candidate_id = "static-int8-qdq-minmax".to_owned();
+        let mut transformation = serde_json::json!({"method":"static_int8","quant_format":"QDQ","calibration_method":"MinMax","per_channel":false,"reduce_range":false,"op_types_to_quantize":["MatMul","Gemm"]});
+        let mut candidate = CandidateRecord {
+            candidate_id: candidate_id.clone(),
+            parent_model_id: source_artifact.sha256.clone(),
+            transformation_configuration: serde_json::to_string(&transformation)
+                .map_err(|error| (3, error.to_string()))?,
+            artifact_sha256: None,
+            artifact_bytes: None,
+            artifact_size_complete: false,
+            baseline_accuracy: Some(baseline.top1_accuracy),
+            accuracy: None,
+            accuracy_degradation: None,
+            median_latency_us: None,
+            p95_latency_us: None,
+            benchmark_sample_count: None,
+            finalist_remeasurement_count: 0,
+            benchmark_configuration: None,
+            hardware_profile: None,
+            constraint_outcomes: Vec::new(),
+            rejection_reasons: Vec::new(),
+            state: CandidateState::Pending,
+        };
+        records.push(candidate.clone());
+        persist_candidate_records(&store, &experiment.id, &records)
+            .map_err(|error| (3, error.to_string()))?;
+        store
+            .record_event(
+                &experiment.id,
+                &serde_json::json!({"candidate_id":candidate_id,"stage":"pending"}),
+            )
+            .map_err(|error| (3, error.to_string()))?;
+        let candidate_dir = output.join("candidates").join("static-int8");
+        std::fs::create_dir_all(&candidate_dir).map_err(|error| (3, error.to_string()))?;
+        let candidate_dir = candidate_dir
+            .canonicalize()
+            .map_err(|error| (3, error.to_string()))?;
+        let mut candidate_model_path = None;
+        candidate.state = CandidateState::Running;
+        records[1] = candidate.clone();
+        persist_candidate_records(&store, &experiment.id, &records)
+            .map_err(|error| (3, error.to_string()))?;
+        store
+            .record_event(
+                &experiment.id,
+                &serde_json::json!({"candidate_id":candidate_id,"stage":"quantizing"}),
+            )
+            .map_err(|error| (3, error.to_string()))?;
+        if started.elapsed().as_secs() >= config.time_budget_seconds {
+            candidate.state = CandidateState::Cancelled;
+            candidate
+                .rejection_reasons
+                .push("time budget expired before candidate generation".into());
+        } else {
+            let remaining_seconds = config
+                .time_budget_seconds
+                .saturating_sub(started.elapsed().as_secs())
+                .max(1);
+            let quantizer = quantforge_core::worker::WorkerSpec::new(quantizer, &cwd)
+                .timeout(Duration::from_secs(remaining_seconds));
+            let conversion = quantforge_core::quantization::run_static_quantization(
+                &quantizer,
+                &quantforge_core::worker::CancellationToken::default(),
+                &model,
+                &calibration,
+                &validation,
+                &candidate_dir,
+                &quantforge_core::quantization::StaticQuantizationSettings::default(),
+            );
+            match conversion {
+                Ok(result) => {
+                    candidate_model_path = Some(result.model_path.clone());
+                    transformation["calibration_sample_count"] =
+                        result.calibration_sample_count.into();
+                    transformation["calibration_contract_sha256"] =
+                        result.calibration_contract_sha256.clone().into();
+                    transformation["preprocessing_id"] = result.preprocessing_id.clone().into();
+                    transformation["onnxruntime_version"] = result.runtime_version.clone().into();
+                    transformation["quantized_node_types"] =
+                        serde_json::json!(result.quantized_node_types.clone());
+                    candidate.transformation_configuration = serde_json::to_string(&transformation)
+                        .map_err(|error| (3, error.to_string()))?;
+                    candidate.artifact_sha256 = Some(result.model_sha256.clone());
+                    candidate.artifact_bytes = Some(result.model_bytes);
+                    candidate.artifact_size_complete = true;
+                    let quantization_report_path = candidate_dir.join("quantization.json");
+                    std::fs::write(
+                        &quantization_report_path,
+                        serde_json::to_vec_pretty(&result)
+                            .map_err(|error| (3, error.to_string()))?,
+                    )
+                    .map_err(|error| (3, error.to_string()))?;
+                    let quantization_report_artifact = artifacts
+                        .ingest(&quantization_report_path)
+                        .map_err(|error| (3, error.to_string()))?;
+                    store
+                        .attach_artifact(
+                            &artifacts,
+                            &experiment.id,
+                            "candidate-static-int8-quantization",
+                            &quantization_report_artifact,
+                        )
+                        .map_err(|error| (3, error.to_string()))?;
+                    store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":"validating","quantized_node_types":result.quantized_node_types})).map_err(|error| (3, error.to_string()))?;
+                    match quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
+                        &result.model_path,
+                        &model,
+                        &dataset,
+                        &preprocessing,
+                        &native,
+                        &cwd,
+                    ) {
+                        Ok(report) => {
+                            candidate.artifact_sha256 = Some(report.model_sha256.clone());
+                            candidate.artifact_bytes =
+                                Some(report.onnx_file_bytes + report.external_tensor_data_bytes);
+                            candidate.artifact_size_complete = report.artifact_size_complete;
+                            candidate.accuracy = Some(report.top1_accuracy);
+                            candidate.accuracy_degradation =
+                                Some(baseline.top1_accuracy - report.top1_accuracy);
+                            candidate.median_latency_us =
+                                Some(report.benchmark.p50_latency_ms * 1000.0);
+                            candidate.p95_latency_us =
+                                Some(report.benchmark.p95_latency_ms * 1000.0);
+                            candidate.benchmark_sample_count = Some(report.benchmark.sample_count);
+                            candidate.benchmark_configuration = Some(benchmark(&report));
+                            candidate.hardware_profile = Some(hardware(&report));
+                            candidate.state = CandidateState::Validated;
+                            let report_path = candidate_dir.join("evaluation.json");
+                            std::fs::write(
+                                &report_path,
+                                serde_json::to_vec_pretty(&report)
+                                    .map_err(|error| (3, error.to_string()))?,
+                            )
+                            .map_err(|error| (3, error.to_string()))?;
+                            let artifact = artifacts
+                                .ingest(&result.model_path)
+                                .map_err(|error| (3, error.to_string()))?;
+                            let report_artifact = artifacts
+                                .ingest(&report_path)
+                                .map_err(|error| (3, error.to_string()))?;
+                            store
+                                .attach_artifact(
+                                    &artifacts,
+                                    &experiment.id,
+                                    "candidate-static-int8",
+                                    &artifact,
+                                )
+                                .and_then(|_| {
+                                    store.attach_artifact(
+                                        &artifacts,
+                                        &experiment.id,
+                                        "candidate-static-int8-evaluation",
+                                        &report_artifact,
+                                    )
+                                })
+                                .map_err(|error| (3, error.to_string()))?;
+                            records[1] = candidate.clone();
+                            persist_candidate_records(&store, &experiment.id, &records)
+                                .map_err(|error| (3, error.to_string()))?;
+                            store
+                            .record_event(
+                                &experiment.id,
+                                &serde_json::json!({"candidate_id":candidate_id,"stage":"validated","artifact_sha256":candidate.artifact_sha256,"artifact_bytes":candidate.artifact_bytes}),
+                            )
+                            .map_err(|error| (3, error.to_string()))?;
+                            store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":"evaluated_and_benchmarked","accuracy":report.top1_accuracy,"sample_count":report.sample_count})).map_err(|error| (3, error.to_string()))?;
+                        }
+                        Err(error) => {
+                            candidate.state = CandidateState::Failed;
+                            candidate
+                                .rejection_reasons
+                                .push(format!("evaluation failed: {error}"));
+                        }
+                    }
+                }
+                Err(error) => {
+                    candidate.state = CandidateState::Failed;
+                    candidate
+                        .rejection_reasons
+                        .push(format!("quantization failed: {error}"));
+                }
+            }
+        }
+        records[1] = candidate.clone();
+        persist_candidate_records(&store, &experiment.id, &records)
+            .map_err(|error| (3, error.to_string()))?;
+        store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":format!("{:?}",records[1].state).to_lowercase(),"reasons":records[1].rejection_reasons})).map_err(|error| (3, error.to_string()))?;
+        let mut comparison = compare_candidates(&mut records, config.constraints(), 0.02);
+        if !comparison.finalists_requiring_rebenchmark.is_empty() {
+            let finalists = comparison.finalists_requiring_rebenchmark.clone();
+            for finalist_id in finalists {
+                let Some(record_index) = records
+                    .iter()
+                    .position(|record| record.candidate_id == finalist_id)
+                else {
+                    continue;
+                };
+                let mut medians = Vec::new();
+                let mut p95s = Vec::new();
+                let mut extra_samples = 0_usize;
+                let mut extra_rounds = 0_u32;
+                let mut remeasurement_error = None;
+                for _ in 0..3 {
+                    let measured = if finalist_id == "baseline" {
+                        quantforge_core::evaluation::evaluate_uci_optdigits_top1(
+                            &model,
+                            &dataset,
+                            &preprocessing,
+                            &native,
+                            &cwd,
+                        )
+                    } else if let Some(candidate_model) = &candidate_model_path {
+                        quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
+                            candidate_model,
+                            &model,
+                            &dataset,
+                            &preprocessing,
+                            &native,
+                            &cwd,
+                        )
+                    } else {
+                        remeasurement_error =
+                            Some("candidate model artifact is unavailable".to_owned());
+                        break;
+                    };
+                    match measured {
+                        Ok(report) => {
+                            medians.push(report.benchmark.p50_latency_ms * 1000.0);
+                            p95s.push(report.benchmark.p95_latency_ms * 1000.0);
+                            extra_samples =
+                                extra_samples.saturating_add(report.benchmark.sample_count);
+                            extra_rounds =
+                                extra_rounds.saturating_add(report.benchmark.rounds as u32);
+                        }
+                        Err(error) => {
+                            remeasurement_error = Some(error.to_string());
+                            break;
+                        }
+                    }
+                }
+                let record = &mut records[record_index];
+                if let Some(error) = remeasurement_error.as_ref() {
+                    record.state = CandidateState::Failed;
+                    record
+                        .rejection_reasons
+                        .push(format!("finalist remeasurement failed: {error}"));
+                } else {
+                    medians.sort_by(f64::total_cmp);
+                    p95s.sort_by(f64::total_cmp);
+                    record.median_latency_us = medians.get(medians.len() / 2).copied();
+                    record.p95_latency_us = p95s.get(p95s.len() / 2).copied();
+                    record.benchmark_sample_count = record
+                        .benchmark_sample_count
+                        .map(|count| count.saturating_add(extra_samples));
+                    record.finalist_remeasurement_count = 3;
+                    if let Some(configuration) = &mut record.benchmark_configuration {
+                        configuration.round_count =
+                            configuration.round_count.saturating_add(extra_rounds);
+                    }
+                }
+                store.record_event(&experiment.id, &serde_json::json!({"candidate_id":finalist_id,"stage":"finalist_remeasured","remeasurements":3,"extra_sample_count":extra_samples,"error":remeasurement_error}))
+                    .map_err(|error| (3, error.to_string()))?;
+            }
+            comparison = compare_candidates(&mut records, config.constraints(), 0.02);
+        }
+        persist_candidate_records(&store, &experiment.id, &records)
+            .map_err(|error| (3, error.to_string()))?;
+        Ok(
+            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
+        )
+    })();
+    match run {
+        Ok(report) => {
+            let selected = report["comparison"]["selected_candidate_id"].as_str();
+            store
+                .transition(
+                    &experiment.id,
+                    if selected.is_some() {
+                        ExperimentStatus::Succeeded
+                    } else {
+                        ExperimentStatus::Infeasible
+                    },
+                    &serde_json::json!({"selected_candidate_id":selected}),
+                )
+                .map_err(|error| (3, error.to_string()))?;
+            let report_path = output.join("optimization.json");
+            std::fs::write(
+                &report_path,
+                serde_json::to_vec_pretty(&report).map_err(|error| (3, error.to_string()))?,
+            )
+            .map_err(|error| (3, error.to_string()))?;
+            let artifact = artifacts
+                .ingest(&report_path)
+                .map_err(|error| (3, error.to_string()))?;
+            store
+                .attach_artifact(&artifacts, &experiment.id, "optimization-report", &artifact)
+                .map_err(|error| (3, error.to_string()))?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string(&report).map_err(|error| (3, error.to_string()))?
+                );
+            } else {
+                println!("Experiment: {}", experiment.id);
+                println!(
+                    "Baseline accuracy: {:.6}",
+                    report["baseline"]["top1_accuracy"]
+                        .as_f64()
+                        .unwrap_or_default()
+                );
+                println!(
+                    "Best feasible candidate: {}",
+                    report["comparison"]["selected_candidate_id"]
+                        .as_str()
+                        .unwrap_or("none")
+                );
+                println!("Report: {}", report_path.display());
+            }
+            Ok(())
+        }
+        Err(error) => {
+            let _ = store.transition(
+                &experiment.id,
+                ExperimentStatus::Failed,
+                &serde_json::json!({"error":error.1}),
+            );
+            Err(error)
         }
     }
 }
@@ -167,13 +723,10 @@ fn compare_command(options: &[String]) -> Result<(), (u8, String)> {
     }
     let store = quantforge_core::store::ExperimentStore::open(&database)
         .map_err(|error| (3, format!("could not open experiment journal: {error}")))?;
-    if store
+    let experiment = store
         .get(&experiment_id)
         .map_err(|error| (3, format!("could not load experiment: {error}")))?
-        .is_none()
-    {
-        return Err((2, format!("unknown experiment '{experiment_id}'")));
-    }
+        .ok_or_else(|| (2, format!("unknown experiment '{experiment_id}'")))?;
     let records = store
         .candidate_records(&experiment_id)
         .map_err(|error| (3, format!("could not load candidate records: {error}")))?;
@@ -182,9 +735,22 @@ fn compare_command(options: &[String]) -> Result<(), (u8, String)> {
         .map(serde_json::from_value)
         .collect::<Result<_, _>>()
         .map_err(|error| (3, format!("stored candidate record is invalid: {error}")))?;
+    let maximum_bytes = experiment
+        .configuration
+        .get("max_artifact_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(quantforge_autopilot::DEFAULT_MAX_ARTIFACT_BYTES);
+    let maximum_accuracy_loss = experiment
+        .configuration
+        .get("max_accuracy_loss")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(quantforge_autopilot::DEFAULT_MAX_ACCURACY_LOSS);
     let report = quantforge_autopilot::comparison::compare_candidates(
         &mut candidates,
-        quantforge_autopilot::Constraints::default(),
+        quantforge_autopilot::Constraints {
+            max_artifact_bytes: maximum_bytes,
+            max_accuracy_loss: maximum_accuracy_loss,
+        },
         0.02,
     );
     quantforge_autopilot::comparison::persist_candidate_records(
