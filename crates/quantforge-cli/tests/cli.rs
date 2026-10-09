@@ -158,7 +158,7 @@ fn optimize_reports_ambiguous_size_units_as_invalid_config() {
 }
 
 #[test]
-fn quantize_rejects_methods_that_are_not_implemented() {
+fn quantize_static_requires_a_calibration_contract() {
     let output = Command::new(env!("CARGO_BIN_EXE_quantforge"))
         .args([
             "quantize",
@@ -172,9 +172,8 @@ fn quantize_rejects_methods_that_are_not_implemented() {
         .expect("CLI binary should launch");
 
     assert_eq!(output.status.code(), Some(2));
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("requires the supported method 'dynamic'")
-    );
+    assert!(String::from_utf8_lossy(&output.stderr)
+        .contains("quantize static requires --calibration-contract PATH"));
 }
 
 #[test]

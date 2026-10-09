@@ -21,6 +21,7 @@ Usage:
   quantforge recover --output DIR [--json]
   quantforge gc --output DIR [--minimum-age-hours HOURS] [--json]
   quantforge quantize dynamic --model PATH --output DIR [--worker PATH] [--per-channel] [--reduce-range] [--op-type NAME] [--exclude-node NAME] [--json]
+  quantforge quantize static --model PATH --calibration-contract PATH --validation-manifest PATH --output DIR [--worker PATH] [--format QDQ|QOperator] [--method MinMax|Entropy|Percentile] [--per-channel] [--reduce-range] [--op-type NAME] [--json]
   quantforge optimize --model PATH --calibration PATH --validation PATH --preprocess PATH --metric top1-accuracy --output DIR [OPTIONS]
 
 Optimize options:
@@ -369,6 +370,9 @@ fn gc_command(options: &[String]) -> Result<(), (u8, String)> {
 }
 
 fn quantize_command(options: &[String]) -> Result<(), (u8, String)> {
+    if options.first().map(String::as_str) == Some("static") {
+        return static_quantize_command(&options[1..]);
+    }
     if options.first().map(String::as_str) != Some("dynamic") {
         return Err((
             2,
@@ -504,6 +508,143 @@ fn quantize_command(options: &[String]) -> Result<(), (u8, String)> {
             result.quantized_operator_count
         );
         println!("Report: {}", report_path.display());
+    }
+    Ok(())
+}
+
+fn static_quantize_command(options: &[String]) -> Result<(), (u8, String)> {
+    let mut model = None;
+    let mut contract = None;
+    let mut validation_manifest = None;
+    let mut output = None;
+    let mut worker_path = None;
+    let mut settings = quantforge_core::quantization::StaticQuantizationSettings::default();
+    let mut ops_seen = false;
+    let mut format_seen = false;
+    let mut method_seen = false;
+    let mut json_output = false;
+    let mut per_channel_seen = false;
+    let mut reduce_range_seen = false;
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--json" if !json_output => {
+                json_output = true;
+                index += 1;
+            }
+            "--json" => return Err((2, "--json was provided more than once".into())),
+            "--per-channel" if !per_channel_seen => {
+                settings.per_channel = true;
+                per_channel_seen = true;
+                index += 1;
+            }
+            "--per-channel" => return Err((2, "--per-channel was provided more than once".into())),
+            "--reduce-range" if !reduce_range_seen => {
+                settings.reduce_range = true;
+                reduce_range_seen = true;
+                index += 1;
+            }
+            "--reduce-range" => {
+                return Err((2, "--reduce-range was provided more than once".into()))
+            }
+            option @ ("--model"
+            | "--calibration-contract"
+            | "--validation-manifest"
+            | "--output"
+            | "--worker"
+            | "--format"
+            | "--method"
+            | "--op-type") => {
+                let value = options
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| (2, format!("{option} requires a value")))?;
+                match option {
+                    "--model" if model.replace(PathBuf::from(value)).is_none() => {}
+                    "--calibration-contract"
+                        if contract.replace(PathBuf::from(value)).is_none() => {}
+                    "--validation-manifest"
+                        if validation_manifest.replace(PathBuf::from(value)).is_none() => {}
+                    "--output" if output.replace(PathBuf::from(value)).is_none() => {}
+                    "--worker" if worker_path.replace(PathBuf::from(value)).is_none() => {}
+                    "--format" if !format_seen => {
+                        settings.quant_format = value.clone();
+                        format_seen = true;
+                    }
+                    "--method" if !method_seen => {
+                        settings.calibration_method = value.clone();
+                        method_seen = true;
+                    }
+                    "--op-type" => {
+                        if !ops_seen {
+                            settings.op_types_to_quantize.clear();
+                            ops_seen = true;
+                        }
+                        settings.op_types_to_quantize.push(value.clone());
+                    }
+                    _ => return Err((2, format!("{option} was provided more than once"))),
+                }
+                index += 2;
+            }
+            other => return Err((2, format!("unknown static quantize option '{other}'"))),
+        }
+    }
+    let model = model.ok_or_else(|| (2, "quantize static requires --model PATH".into()))?;
+    let contract = contract.ok_or_else(|| {
+        (
+            2,
+            "quantize static requires --calibration-contract PATH".into(),
+        )
+    })?;
+    let validation_manifest = validation_manifest.ok_or_else(|| {
+        (
+            2,
+            "quantize static requires --validation-manifest PATH".into(),
+        )
+    })?;
+    let output = output.ok_or_else(|| (2, "quantize static requires --output DIR".into()))?;
+    settings
+        .validate()
+        .map_err(|error| (2, format!("invalid static quantization settings: {error}")))?;
+    std::fs::create_dir_all(&output)
+        .map_err(|error| (3, format!("could not create output directory: {error}")))?;
+    let output = output
+        .canonicalize()
+        .map_err(|error| (3, format!("could not resolve output directory: {error}")))?;
+    let worker_path = locate_quantization_worker(worker_path)?;
+    let cwd = env::current_dir()
+        .map_err(|error| (3, format!("could not determine current directory: {error}")))?;
+    let worker = quantforge_core::worker::WorkerSpec::new(worker_path, cwd);
+    let result = quantforge_core::quantization::run_static_quantization(
+        &worker,
+        &quantforge_core::worker::CancellationToken::default(),
+        &model,
+        &contract,
+        &validation_manifest,
+        &output,
+        &settings,
+    )
+    .map_err(|error| (3, format!("static INT8 quantization failed: {error}")))?;
+    let report_path = output.join("quantization.json");
+    std::fs::write(
+        &report_path,
+        serde_json::to_vec_pretty(&result).map_err(|error| {
+            (
+                3,
+                format!("could not serialize quantization report: {error}"),
+            )
+        })?,
+    )
+    .map_err(|error| (3, format!("could not write quantization report: {error}")))?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&result)
+                .map_err(|error| (3, format!("could not serialize result: {error}")))?
+        );
+    } else {
+        println!("QuantForge static INT8 quantization completed\nArtifact: {}\nSHA-256: {}\nSize: {} bytes\nCalibration rows: {}\nReport: {}",
+        result.model_path.display(), result.model_sha256, result.model_bytes, result.calibration_sample_count, report_path.display());
     }
     Ok(())
 }

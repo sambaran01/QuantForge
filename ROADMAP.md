@@ -20,12 +20,12 @@ Linux builds and packages are deferred beyond the current release target. Existi
 - [ ] Capture baseline, operator compatibility, CPU feature flags and runtime versions (top-1 baseline currently captures model/dataset/preprocessing hashes and runtime; CPU metadata and operator profiling remain).
 - [x] Run subprocess workers with cancellation, timeout, exit-code and stderr capture (Rust runner implemented; Windows descendant termination falls back to direct-child kill if System32 `taskkill.exe` fails).
 - [x] Candidate fingerprinting and duplicate suppression (SHA-256 component hashing and streaming artifact hashing implemented; canonical structured input serialization remains caller-owned).
-- [x] Deterministic calibration sample selection and calibration/validation non-overlap checks by stable sample ID and content hash (manifest utilities implemented; quantization worker integration remains).
+- [x] Deterministic calibration sample selection and calibration/validation non-overlap checks by stable sample ID and content hash (manifest utilities and static quantization supervisor check implemented; calibration contract v1 binds tensor provenance).
 - [ ] Accuracy threshold, artifact-size check and serial latency benchmarking.
 - [ ] Finalist rebenchmark and failure/inconclusive report.
 - [ ] Reproducibility manifest and exported model integrity verification.
 - [ ] SQLite experiment journal, lifecycle recovery, and content-addressed artifact index (baseline CLI lifecycle, verified model/report indexing, indexed unreferenced-object pruning, explicit interrupted-run recovery, and age-gated filesystem orphan sweep implemented; checkpoint resume remains).
-- [ ] Dynamic and static INT8 quantization workers (dynamic signed INT8 worker, Rust supervisor, public CLI command and standalone Windows packaging tested for supported initializer-weight operators; static calibration and attachment to the Windows app installer remain).
+- [ ] Dynamic and static INT8 quantization workers (dynamic signed INT8 and fixed-shape float32 static QDQ/QOperator paths, Rust supervisor, public CLI commands and standalone Windows packaging smoke-tested; candidate held-out accuracy integration and desktop installer attachment remain).
 
 ### M1 Windows implementation slices
 - [x] Pin and provision the Windows x64 ONNX Runtime CPU C++ package with integrity verification.

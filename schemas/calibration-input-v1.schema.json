@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://quantforge.local/schemas/calibration-input-v1.schema.json",
+  "title": "QuantForge calibration input contract v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "model_sha256", "dataset_id", "split", "preprocessing", "tensors", "samples"],
+  "properties": {
+    "schema_version": {"const": 1},
+    "model_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+    "dataset_id": {"type": "string", "minLength": 1},
+    "split": {"type": "string", "minLength": 1},
+    "preprocessing": {
+      "type": "object", "additionalProperties": false,
+      "required": ["id", "metadata"],
+      "properties": {"id": {"type": "string", "minLength": 1}, "metadata": {"type": "object"}}
+    },
+    "tensors": {
+      "type": "array", "minItems": 1, "maxItems": 64,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["name", "shape", "dtype"],
+        "properties": {
+          "name": {"type": "string", "minLength": 1},
+          "shape": {"type": "array", "minItems": 1, "maxItems": 16, "items": {"type": "integer", "minimum": 1}},
+          "dtype": {"const": "float32"}
+        }
+      }
+    },
+    "samples": {
+      "type": "array", "minItems": 1, "maxItems": 10000,
+      "items": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "input_sha256", "inputs"],
+        "properties": {
+          "id": {"type": "string", "minLength": 1, "maxLength": 256},
+          "input_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+          "inputs": {
+            "type": "object", "minProperties": 1,
+            "additionalProperties": {
+              "type": "object", "additionalProperties": false,
+              "required": ["path", "sha256"],
+              "properties": {"path": {"type": "string", "minLength": 1}, "sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"}}
+            }
+          }
+        }
+      }
+    }
+  }
+}

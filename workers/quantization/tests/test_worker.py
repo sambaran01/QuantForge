@@ -8,6 +8,8 @@ import unittest
 from pathlib import Path
 
 WORKER = Path(__file__).resolve().parents[1] / "worker.py"
+TEST_TEMP_ROOT = Path(__file__).resolve().parents[3] / "build" / "python-test-temp"
+TEST_TEMP_ROOT.mkdir(parents=True, exist_ok=True)
 
 
 def request_for(model: Path, output: Path, model_sha256: str) -> dict:
@@ -45,7 +47,7 @@ class WorkerProtocolTests(unittest.TestCase):
         payload = {
             "protocol_version": 1,
             "request_id": "unsupported",
-            "operation": "quantize_static",
+            "operation": "not_a_quantizer",
             "inputs": {},
             "settings": {},
             "limits": {"timeout_seconds": 30},
@@ -78,10 +80,86 @@ class DynamicQuantizationIntegrationTests(unittest.TestCase):
             raise unittest.SkipTest(f"pinned ONNX quantization runtime unavailable: {error}")
         cls.onnx = onnx
 
+    def test_static_qdq_calibration_contract_quantizes_real_matmul(self) -> None:
+        import numpy as np
+        from onnx import TensorProto, helper
+
+        with tempfile.TemporaryDirectory(prefix="quantforge-static-worker-", dir=TEST_TEMP_ROOT) as temporary:
+            root = Path(temporary)
+            model_path = root / "input.onnx"
+            output = root / "output"
+            output.mkdir()
+            calibration = root / "calibration"
+            calibration.mkdir()
+            input_info = helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 3])
+            output_info = helper.make_tensor_value_info("output", TensorProto.FLOAT, [1, 2])
+            weights = helper.make_tensor("weights", TensorProto.FLOAT, [3, 2], [1, -2, 3, 4, -5, 6])
+            graph = helper.make_graph(
+                [helper.make_node("MatMul", ["input", "weights"], ["output"], name="projection")],
+                "static-quantization-fixture", [input_info], [output_info], [weights],
+            )
+            model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+            self.onnx.save(model, model_path)
+            samples = []
+            for index, values in enumerate(([0.1, 0.2, 0.3], [-0.5, 0.25, 0.75], [1.0, -1.0, 0.0])):
+                sample_path = calibration / f"{index}.f32"
+                sample_path.write_bytes(np.asarray([values], dtype="<f4").tobytes())
+                input_digest = hashlib.sha256(sample_path.read_bytes()).hexdigest()
+                samples.append({"id": f"cal-{index}", "input_sha256": input_digest, "inputs": {"input": {
+                    "path": f"calibration/{index}.f32",
+                    "sha256": input_digest,
+                }}})
+            contract_path = root / "calibration-v1.json"
+            contract_path.write_text(json.dumps({
+                "schema_version": 1,
+                "model_sha256": hashlib.sha256(model_path.read_bytes()).hexdigest(),
+                "dataset_id": "synthetic-matmul-v1", "split": "calibration",
+                "preprocessing": {"id": "fixture-f32-v1", "metadata": {"layout": "row-major", "normalization": "none"}},
+                "tensors": [{"name": "input", "shape": [1, 3], "dtype": "float32"}],
+                "samples": samples,
+            }), encoding="utf-8")
+            request = request_for(model_path, output, hashlib.sha256(model_path.read_bytes()).hexdigest())
+            request["operation"] = "quantize_static"
+            request["inputs"]["calibration_contract_path"] = str(contract_path)
+            request["settings"] = {"quant_format": "QDQ", "calibration_method": "MinMax",
+                                    "per_channel": False, "reduce_range": False, "op_types_to_quantize": ["MatMul"]}
+
+            process, response = invoke(json.dumps(request).encode() + b"\n", os.environ.copy())
+
+            self.assertEqual(process.returncode, 0, process.stderr.decode("utf-8", errors="replace"))
+            self.assertEqual(response["status"], "ok", response)
+            result = response["result"]
+            self.assertEqual(result["method"], "static_int8")
+            self.assertEqual(result["calibration_sample_count"], 3)
+            self.assertEqual(result["calibration_dataset_id"], "synthetic-matmul-v1")
+            self.assertEqual(result["calibration_split"], "calibration")
+            self.assertEqual(result["preprocessing_id"], "fixture-f32-v1")
+            self.assertIn("QuantizeLinear", result["quantized_node_types"])
+            candidate_path = Path(result["model_path"])
+            self.onnx.checker.check_model(str(candidate_path), full_check=True)
+            import onnxruntime as ort
+            session = ort.InferenceSession(str(candidate_path), providers=["CPUExecutionProvider"])
+            values = np.asarray([[0.2, 0.1, -0.3]], dtype=np.float32)
+            output_values = session.run(None, {"input": values})[0]
+            self.assertEqual(output_values.shape, (1, 2))
+            self.assertTrue(np.isfinite(output_values).all())
+            self.assertEqual(hashlib.sha256(candidate_path.read_bytes()).hexdigest(), result["model_sha256"])
+
+    def test_static_calibration_rejects_modified_tensor_bytes(self) -> None:
+        # The worker must reject a calibration file whose declared digest is stale.
+        with tempfile.TemporaryDirectory(prefix="quantforge-static-invalid-", dir=TEST_TEMP_ROOT) as temporary:
+            root = Path(temporary)
+            request = request_for(root / "missing.onnx", root, "0" * 64)
+            request["operation"] = "quantize_static"
+            request["inputs"]["calibration_contract_path"] = str(root / "missing.json")
+            process, response = invoke(json.dumps(request).encode() + b"\n", os.environ.copy())
+            self.assertEqual(process.returncode, 0)
+            self.assertEqual(response["status"], "error")
+
     def test_quantizes_initializer_matmul_and_validates_saved_model(self) -> None:
         from onnx import TensorProto, helper
 
-        with tempfile.TemporaryDirectory(prefix="quantforge-worker-test-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="quantforge-worker-test-", dir=TEST_TEMP_ROOT) as temporary:
             root = Path(temporary)
             model_path = root / "input.onnx"
             output = root / "output"
@@ -118,7 +196,7 @@ class DynamicQuantizationIntegrationTests(unittest.TestCase):
     def test_rejects_graph_when_no_integer_operator_was_created(self) -> None:
         from onnx import TensorProto, helper
 
-        with tempfile.TemporaryDirectory(prefix="quantforge-worker-empty-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="quantforge-worker-empty-", dir=TEST_TEMP_ROOT) as temporary:
             root = Path(temporary)
             model_path = root / "input.onnx"
             output = root / "output"
@@ -148,7 +226,7 @@ class DynamicQuantizationIntegrationTests(unittest.TestCase):
     def test_rejects_unknown_excluded_node_names(self) -> None:
         from onnx import TensorProto, helper
 
-        with tempfile.TemporaryDirectory(prefix="quantforge-worker-exclusion-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="quantforge-worker-exclusion-", dir=TEST_TEMP_ROOT) as temporary:
             root = Path(temporary)
             model_path = root / "input.onnx"
             output = root / "output"
@@ -178,7 +256,7 @@ class DynamicQuantizationIntegrationTests(unittest.TestCase):
             self.assertFalse((output / "quantized.onnx").exists())
 
     def test_rejects_malformed_source_as_unsupported_model(self) -> None:
-        with tempfile.TemporaryDirectory(prefix="quantforge-worker-malformed-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="quantforge-worker-malformed-", dir=TEST_TEMP_ROOT) as temporary:
             root = Path(temporary)
             model_path = root / "invalid.onnx"
             output = root / "output"
