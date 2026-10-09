@@ -16,7 +16,7 @@ use tauri::{Emitter, Manager, State};
 use tokio::{
     io::AsyncReadExt,
     process::{Child, Command},
-    sync::Mutex,
+    sync::{Mutex, MutexGuard},
 };
 
 #[derive(Default)]
@@ -50,6 +50,17 @@ struct OptimizationProgress {
     experiment_id: Option<String>,
     candidate_id: Option<String>,
     candidate_stage: Option<String>,
+}
+
+async fn reserve_inactive<T>(
+    active: &Mutex<Option<T>>,
+) -> Result<MutexGuard<'_, Option<T>>, String> {
+    let guard = active.lock().await;
+    if guard.is_some() {
+        Err("an optimization process is already active".into())
+    } else {
+        Ok(guard)
+    }
 }
 
 fn journal_candidate_progress(
@@ -297,7 +308,6 @@ async fn run_optimization(
         .map(|records| records.into_iter().map(|record| record.id).collect())
         .unwrap_or_default();
     let cancel_marker = output.join(format!(".quantforge-cancel-{}.flag", std::process::id()));
-    let _ = std::fs::remove_file(&cancel_marker);
     let candidates = request.candidates.trim();
     if candidates.is_empty() {
         return Err("select at least one candidate family".into());
@@ -347,15 +357,19 @@ async fn run_optimization(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    {
-        let active = state.active.lock().await;
-        if active.is_some() {
-            return Err("an optimization process is already active".into());
+    // Keep the reservation locked through spawn and registration. Otherwise two invoke calls can
+    // both observe an empty slot and the later child can replace the first one in DesktopState.
+    let mut active = reserve_inactive(&state.active).await?;
+    let _ = std::fs::remove_file(&cancel_marker);
+    *state.cancel_marker.lock().await = Some(cancel_marker.clone());
+    let mut child = match child_command.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            state.cancel_marker.lock().await.take();
+            let _ = std::fs::remove_file(&cancel_marker);
+            return Err(format!("could not launch QuantForge CLI: {error}"));
         }
-    }
-    let mut child = child_command
-        .spawn()
-        .map_err(|error| format!("could not launch QuantForge CLI: {error}"))?;
+    };
     let stdout = child.stdout.take().ok_or("CLI stdout was not captured")?;
     let stderr = child.stderr.take().ok_or("CLI stderr was not captured")?;
     let stdout_task = tokio::spawn(async move {
@@ -368,8 +382,8 @@ async fn run_optimization(
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await.map(|_| bytes)
     });
-    *state.active.lock().await = Some(child);
-    *state.cancel_marker.lock().await = Some(cancel_marker.clone());
+    *active = Some(child);
+    drop(active);
     let started = Instant::now();
     let status = loop {
         let status = {
@@ -455,11 +469,12 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{export_report, journal_candidate_progress, read_report};
+    use super::{export_report, journal_candidate_progress, read_report, reserve_inactive};
     use quantforge_core::store::{ExperimentSpec, ExperimentStatus, ExperimentStore};
     use serde_json::json;
     use std::collections::HashSet;
     use std::{fs, path::PathBuf};
+    use tokio::sync::Mutex;
 
     fn temp_dir() -> PathBuf {
         std::env::temp_dir().join(format!(
@@ -470,6 +485,23 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos()
         ))
+    }
+
+    #[tokio::test]
+    async fn active_process_reservation_prevents_a_second_optimizer_from_replacing_it() {
+        let active = std::sync::Arc::new(Mutex::new(None::<u8>));
+        let mut first = reserve_inactive(&active).await.expect("first reservation");
+        let second_active = active.clone();
+        let second = tokio::spawn(async move { reserve_inactive(&second_active).await.is_err() });
+        tokio::task::yield_now().await;
+        assert!(
+            !second.is_finished(),
+            "second invoke waits for the reservation"
+        );
+        *first = Some(1);
+        drop(first);
+        assert!(second.await.expect("second invoke result"));
+        assert_eq!(*active.lock().await, Some(1));
     }
 
     #[test]

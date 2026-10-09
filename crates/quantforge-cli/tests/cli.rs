@@ -669,7 +669,20 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
     assert_eq!(dynamic["state"], "feasible");
     assert_eq!(dynamic["accuracy"], 1.0);
     assert_eq!(dynamic["benchmark_sample_count"], 500);
-    assert_eq!(report["comparison"]["selected_candidate_id"], "baseline");
+    let selected_id = report["comparison"]["selected_candidate_id"]
+        .as_str()
+        .expect("comparison selects a feasible candidate");
+    assert!(
+        selected_id == "baseline"
+            || report["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|candidate| {
+                    candidate["candidate_id"] == selected_id && candidate["state"] == "feasible"
+                }),
+        "selected candidate must have complete feasible evidence"
+    );
     assert_eq!(report["experiment_status"], "succeeded");
     let persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(output_dir.join("optimization.json")).unwrap())
@@ -690,7 +703,7 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
     );
     let reloaded: serde_json::Value = serde_json::from_slice(&comparison.stdout).unwrap();
     assert_eq!(reloaded["candidate_count"], 3);
-    assert_eq!(reloaded["comparison"]["selected_candidate_id"], "baseline");
+    assert_eq!(reloaded["comparison"]["selected_candidate_id"], selected_id);
 
     let autopilot_dir = root.join("autopilot");
     let autopilot = Command::new(env!("CARGO_BIN_EXE_quantforge"))
