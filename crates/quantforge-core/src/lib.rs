@@ -12,6 +12,7 @@ pub mod onnx_artifact;
 pub mod protocol;
 pub mod quantization;
 pub mod store;
+pub mod tensor_dataset;
 pub mod worker;
 
 /// Product version from the Cargo package metadata.
