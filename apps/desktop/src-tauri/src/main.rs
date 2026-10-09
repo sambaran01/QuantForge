@@ -1,9 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use quantforge_core::{hardware, store::ExperimentStore};
+use quantforge_core::{
+    hardware,
+    store::{ExperimentStatus, ExperimentStore},
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant},
@@ -43,6 +47,42 @@ struct OptimizationRequest {
 struct OptimizationProgress {
     status: &'static str,
     elapsed_ms: u64,
+    experiment_id: Option<String>,
+    candidate_id: Option<String>,
+    candidate_stage: Option<String>,
+}
+
+fn journal_candidate_progress(
+    store: &ExperimentStore,
+    previous_experiment_ids: &HashSet<String>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Ok(experiments) = store.list_all() else {
+        return (None, None, None);
+    };
+    let Some(experiment) = experiments.into_iter().find(|record| {
+        !previous_experiment_ids.contains(&record.id)
+            && matches!(
+                record.status,
+                ExperimentStatus::Queued | ExperimentStatus::Running
+            )
+    }) else {
+        return (None, None, None);
+    };
+    let Ok(events) = store.events(&experiment.id) else {
+        return (Some(experiment.id), None, None);
+    };
+    let details = events.last().map(|event| &event.details);
+    (
+        Some(experiment.id),
+        details
+            .and_then(|value| value.get("candidate_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        details
+            .and_then(|value| value.get("stage"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+    )
 }
 
 fn canonical_file(path: &str, label: &str) -> Result<PathBuf, String> {
@@ -245,6 +285,17 @@ async fn run_optimization(
     let output = output
         .canonicalize()
         .map_err(|error| format!("cannot resolve output folder: {error}"))?;
+    let database = output.join("experiments.sqlite");
+    let mut progress_store = if database.is_file() {
+        ExperimentStore::open(&database).ok()
+    } else {
+        None
+    };
+    let previous_experiment_ids = progress_store
+        .as_ref()
+        .and_then(|store| store.list_all().ok())
+        .map(|records| records.into_iter().map(|record| record.id).collect())
+        .unwrap_or_default();
     let cancel_marker = output.join(format!(".quantforge-cancel-{}.flag", std::process::id()));
     let _ = std::fs::remove_file(&cancel_marker);
     let candidates = request.candidates.trim();
@@ -288,7 +339,7 @@ async fn run_optimization(
             &request.candidate_timeout,
             "--output",
         ])
-        .arg(output)
+        .arg(&output)
         .args(["--cancel-file"])
         .arg(&cancel_marker)
         .arg("--json")
@@ -333,9 +384,19 @@ async fn run_optimization(
         if let Some(status) = status {
             break status;
         }
+        if progress_store.is_none() && database.is_file() {
+            progress_store = ExperimentStore::open(&database).ok();
+        }
+        let (experiment_id, candidate_id, candidate_stage) = progress_store
+            .as_ref()
+            .map(|store| journal_candidate_progress(store, &previous_experiment_ids))
+            .unwrap_or((None, None, None));
         let progress = OptimizationProgress {
             status: "running",
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            experiment_id,
+            candidate_id,
+            candidate_stage,
         };
         let _ = app.emit("optimization-progress", progress);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -394,7 +455,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{export_report, read_report};
+    use super::{export_report, journal_candidate_progress, read_report};
+    use quantforge_core::store::{ExperimentSpec, ExperimentStatus, ExperimentStore};
+    use serde_json::json;
+    use std::collections::HashSet;
     use std::{fs, path::PathBuf};
 
     fn temp_dir() -> PathBuf {
@@ -430,6 +494,51 @@ mod tests {
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&fs::read(destination).unwrap()).unwrap(),
             report
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn progress_uses_latest_candidate_event_for_the_new_run() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        let store = ExperimentStore::open(&root.join("experiments.sqlite")).unwrap();
+        store
+            .create(&ExperimentSpec {
+                id: "run-progress".into(),
+                configuration: json!({"workflow":"autopilot"}),
+                source_model_sha256: "a".repeat(64),
+                validation_manifest_sha256: "b".repeat(64),
+                calibration_manifest_sha256: Some("c".repeat(64)),
+            })
+            .unwrap();
+        store
+            .transition(
+                "run-progress",
+                ExperimentStatus::Running,
+                &json!({"reason":"test"}),
+            )
+            .unwrap();
+        store
+            .record_event(
+                "run-progress",
+                &json!({"candidate_id":"dynamic-int8","stage":"quantizing"}),
+            )
+            .unwrap();
+
+        let progress = journal_candidate_progress(&store, &HashSet::new());
+        assert_eq!(
+            progress,
+            (
+                Some("run-progress".into()),
+                Some("dynamic-int8".into()),
+                Some("quantizing".into())
+            )
+        );
+        let old_run = HashSet::from(["run-progress".to_owned()]);
+        assert_eq!(
+            journal_candidate_progress(&store, &old_run),
+            (None, None, None)
         );
         let _ = fs::remove_dir_all(root);
     }

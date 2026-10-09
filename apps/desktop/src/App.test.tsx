@@ -86,10 +86,10 @@ describe("QuantForge desktop navigation", () => {
     expect(optimizeCall?.[1].request.time_budget).toBe("30m");
     expect(optimizeCall?.[1].request.candidate_timeout).toBe("10m");
 
-    const onProgress = listenMock.mock.calls[0]?.[1] as ((event: { payload: { status: string; elapsed_ms: number } }) => void) | undefined;
+    const onProgress = listenMock.mock.calls[0]?.[1] as ((event: { payload: { status: string; elapsed_ms: number; experiment_id?: string; candidate_id?: string; candidate_stage?: string } }) => void) | undefined;
     expect(onProgress).toBeTruthy();
-    act(() => onProgress?.({ payload: { status: "running", elapsed_ms: 65_000 } }));
-    expect(screen.getByRole("status").textContent).toContain("Optimizer running · elapsed 01:05");
+    act(() => onProgress?.({ payload: { status: "running", elapsed_ms: 65_000, experiment_id: "run-progress-test", candidate_id: "dynamic-int8", candidate_stage: "quantizing" } }));
+    expect(screen.getByRole("status").textContent).toContain("Optimizer running · elapsed 01:05 · dynamic-int8: quantizing");
 
     finishOptimization?.({ experiment_id: "run-progress-test" });
     expect(await screen.findByRole("heading", { name: "Reports" })).toBeTruthy();
