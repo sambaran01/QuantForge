@@ -5,6 +5,9 @@
 **Overall status:** M0 Windows foundation acceptance is locally verified. Baseline inference, benchmarking, persistence, artifact indexing/recovery, shared `InputContractV1`, static/dynamic quantization workers and deterministic candidate comparison are implemented. `quantforge optimize` now runs a real end-to-end vertical slice for the pinned UCI Optdigits adapter: baseline, one static QDQ candidate, held-out evaluation on manifest-bound identical rows, serial CPU benchmarks, constraints, lifecycle events, artifacts, SQLite snapshots, tie finalist remeasurement and a persisted report. The current slice is not a general dataset/preprocessing engine or full candidate search; only static QDQ is orchestrated, time budget does not interrupt the baseline stage, and interactive cancellation is not wired to the CLI. Autopilot, broader hardware-adaptive configuration, desktop, and Windows distributable packaging remain incomplete.
 **Latest verified implementation commit:** `ba9235c` — `feat(orchestrator): run pinned-model optimization workflow`.
 
+**Current milestone:** Optimization engine integration (partial; acceptance criteria are not yet complete).
+**Next executable task:** Refactor the single-candidate optimize path into deterministic candidate-family scheduling, add the existing dynamic INT8 worker as a separately persisted candidate (including safe unsupported-model outcomes), then verify cancellation, recovery, and full CLI comparison before beginning hardware capability collection.
+
 ## Verified implementation and checks
 
 - [x] Product goals, v1 boundaries, and default optimization constraints documented.
