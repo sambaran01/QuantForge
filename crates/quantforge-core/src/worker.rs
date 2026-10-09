@@ -91,6 +91,11 @@ impl WorkerSpec {
     pub fn executable(&self) -> &Path {
         &self.executable
     }
+
+    /// Returns the process deadline configured for this worker.
+    pub fn timeout_duration(&self) -> Duration {
+        self.timeout
+    }
 }
 
 /// The worker's observed completion condition.

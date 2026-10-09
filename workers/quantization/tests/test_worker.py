@@ -228,6 +228,15 @@ class DynamicQuantizationIntegrationTests(unittest.TestCase):
             self.assertTrue(quantized_path.is_file())
             self.assertEqual(hashlib.sha256(quantized_path.read_bytes()).hexdigest(), result["model_sha256"])
             self.onnx.checker.check_model(str(quantized_path), full_check=True)
+            import numpy as np
+            import onnxruntime as ort
+
+            session = ort.InferenceSession(
+                str(quantized_path), providers=["CPUExecutionProvider"]
+            )
+            outputs = session.run(None, {"input": np.asarray([[0.25, -0.5, 1.0]], dtype=np.float32)})
+            self.assertEqual(outputs[0].shape, (1, 2))
+            self.assertTrue(np.isfinite(outputs[0]).all())
 
     def test_rejects_graph_when_no_integer_operator_was_created(self) -> None:
         from onnx import TensorProto, helper

@@ -368,6 +368,7 @@ impl ExperimentStore {
                             | "validated"
                             | "feasible"
                             | "rejected"
+                            | "unsupported"
                             | "failed"
                             | "cancelled"
                     )
@@ -957,9 +958,13 @@ mod tests {
         store
             .save_candidate_record("run-candidates", "static-2", &second)
             .expect("save second");
+        let unsupported = json!({"candidate_id":"unsupported-3","state":"unsupported"});
+        store
+            .save_candidate_record("run-candidates", "unsupported-3", &unsupported)
+            .expect("save unsupported outcome");
         assert_eq!(
             store.candidate_records("run-candidates").expect("load"),
-            vec![updated, second]
+            vec![updated, second, unsupported]
         );
         assert!(matches!(
             store.save_candidate_record(
@@ -980,7 +985,7 @@ mod tests {
                 .candidate_records("run-candidates")
                 .expect("persisted")
                 .len(),
-            2
+            3
         );
         drop(reopened);
         let _ = std::fs::remove_file(path);

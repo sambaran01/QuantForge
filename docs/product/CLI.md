@@ -2,7 +2,7 @@
 
 Executable: `quantforge` (Windows `quantforge.exe`). Commands are offline by default.
 
-The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation. `optimize` runs a production pipeline for the pinned UCI adapter with baseline evaluation/benchmark, one static QDQ candidate, candidate evaluation/benchmark on the same held-out rows, constraints, SQLite lifecycle/snapshots, finalist remeasurement for ties, and report export. `compare` reloads persisted snapshots and applies the experiment constraints. This first vertical slice does not implement general dataset adapters or multi-family candidate search.
+The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation. `optimize` runs a production pipeline for the pinned UCI adapter with baseline evaluation/benchmark, selected static QDQ and/or dynamic INT8 candidates, candidate evaluation/benchmark on the same held-out rows, constraints, SQLite lifecycle/snapshots, finalist remeasurement for ties, and report export. Unsupported dynamic models remain explicit candidate outcomes and do not abort other candidates. `compare` reloads persisted snapshots and applies the experiment constraints. General dataset adapters are not implemented.
 
 `evaluate candidate` runs a candidate through the same UCI held-out test rows and preprocessing pinned by `--baseline-model`. It writes `candidate-evaluation.json` with accuracy, candidate/model and dataset hashes, complete ONNX plus external tensor-data byte accounting, and CPU benchmark details. It does not compare against baseline accuracy, check a size constraint, or declare the candidate feasible.
 
@@ -19,7 +19,7 @@ quantforge compare --output runs/experiment --experiment experiment-id [--json]
 quantforge recover --output runs/base [--json]
 quantforge gc --output runs/base [--minimum-age-hours 24] [--json]
 quantforge quantize dynamic --model model.onnx --output runs/dynamic-int8 [--worker path] [--per-channel] [--reduce-range] [--op-type MatMul] [--exclude-node node-name] [--json]
-quantforge optimize --model model.onnx --dataset heldout.csv --calibration calibration.json --validation validation.json --preprocess preprocess.json --metric top1-accuracy --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --max-candidates 40 --time-budget 30m --seed 42 --output runs/exp1
+quantforge optimize --model model.onnx --dataset heldout.csv --calibration calibration.json --validation validation.json --preprocess preprocess.json --metric top1-accuracy --candidates baseline,static-int8,dynamic-int8 --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --max-candidates 40 --time-budget 30m --seed 42 --output runs/exp1
 quantforge report --run runs/exp1 --format html
 ```
 
@@ -31,7 +31,7 @@ On Windows, `inspect` and `baseline` run adjacent `quantforge-benchmark-worker.e
 - `1pp` = absolute accuracy fraction 0.01, not relative 1%. Accuracy loss accepts percentage-point values such as `1pp` and `0.5pp`.
 - `--objective p50-latency` measures CPU steady-state inference under a recorded workload.
 - Calibration and validation manifests must refer to non-overlapping samples.
-- `optimize` currently supports only `top1-accuracy` on the pinned UCI Optdigits adapter and one static QDQ candidate. A feasible candidate is not automatically an improvement; the measured baseline may win. Autopilot search is not implemented.
+- `optimize` currently supports only `top1-accuracy` on the pinned UCI Optdigits adapter and the baseline, static QDQ, and dynamic INT8 families. A feasible candidate is not automatically an improvement; the measured baseline may win. Full Autopilot budgets, cancellation, and hardware-aware search are not implemented.
 
 ## Exit codes (current subset)
 

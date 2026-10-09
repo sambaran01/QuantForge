@@ -6,7 +6,6 @@ use crate::worker::{run_protocol_worker, CancellationToken, ProtocolWorkerError,
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 /// Deterministic dynamic INT8 options. Static calibration is a separate operation.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -197,16 +196,12 @@ pub fn run_static_quantization(
         "quantize_static",
         inputs,
         settings,
-        3600,
+        worker.timeout_duration().as_secs(),
         &output_text,
     )
     .map_err(QuantizationError::Protocol)?;
-    let output = run_protocol_worker(
-        &worker.clone().timeout(Duration::from_secs(3600)),
-        &request,
-        cancellation,
-    )
-    .map_err(QuantizationError::Worker)?;
+    let output =
+        run_protocol_worker(worker, &request, cancellation).map_err(QuantizationError::Worker)?;
     let value = match &output.response {
         WorkerResponse::Ok { result, .. } => {
             serde_json::to_value(result).map_err(QuantizationError::Serialization)?
@@ -418,13 +413,12 @@ pub fn run_dynamic_quantization(
         "quantize_dynamic",
         inputs,
         settings_object,
-        3600,
+        worker.timeout_duration().as_secs(),
         output_directory_text,
     )
     .map_err(QuantizationError::Protocol)?;
-    let specification = worker.clone().timeout(Duration::from_secs(3600));
-    let output = run_protocol_worker(&specification, &request, cancellation)
-        .map_err(QuantizationError::Worker)?;
+    let output =
+        run_protocol_worker(worker, &request, cancellation).map_err(QuantizationError::Worker)?;
     let result_value = match &output.response {
         WorkerResponse::Ok { result, .. } => {
             serde_json::to_value(result).map_err(QuantizationError::Serialization)?

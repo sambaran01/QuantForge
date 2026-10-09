@@ -31,6 +31,8 @@ pub struct OptimizationConfig {
     pub max_artifact_bytes: u64,
     pub max_accuracy_loss_basis_points: u16,
     pub max_candidates: u32,
+    /// Requested candidate families in canonical execution order; baseline is implicit.
+    pub candidate_families: Vec<String>,
     pub time_budget_seconds: u64,
     pub seed: u64,
 }
@@ -79,6 +81,7 @@ impl OptimizationConfig {
             "--max-accuracy-loss",
             "--objective",
             "--max-candidates",
+            "--candidates",
             "--time-budget",
             "--seed",
         ]
@@ -106,6 +109,21 @@ impl OptimizationConfig {
             value => return Err(ConfigError::new(format!("unsupported objective '{value}'"))),
         };
 
+        let candidate_families = parse_candidate_families(
+            values
+                .get("--candidates")
+                .copied()
+                .unwrap_or("baseline,static-int8,dynamic-int8"),
+        )?;
+        let max_candidates = values.get("--max-candidates").map_or(Ok(40), |value| {
+            let count = parse_positive_integer(value, "candidate count")?;
+            u32::try_from(count).map_err(|_| ConfigError::new("candidate count is too large"))
+        })?;
+        if candidate_families.len().saturating_sub(1) > max_candidates as usize {
+            return Err(ConfigError::new(
+                "--max-candidates is smaller than the explicitly requested candidate families",
+            ));
+        }
         Ok(Self {
             model_path,
             validation_dataset_path,
@@ -123,10 +141,8 @@ impl OptimizationConfig {
                 .map_or(Ok(DEFAULT_MAX_ACCURACY_LOSS_BASIS_POINTS), |value| {
                     parse_accuracy_loss(value)
                 })?,
-            max_candidates: values.get("--max-candidates").map_or(Ok(40), |value| {
-                let count = parse_positive_integer(value, "candidate count")?;
-                u32::try_from(count).map_err(|_| ConfigError::new("candidate count is too large"))
-            })?,
+            max_candidates,
+            candidate_families,
             time_budget_seconds: values
                 .get("--time-budget")
                 .map_or(Ok(1_800), |value| parse_duration(value))?,
@@ -143,6 +159,34 @@ impl OptimizationConfig {
             max_accuracy_loss: f64::from(self.max_accuracy_loss_basis_points) / 10_000.0,
         }
     }
+}
+
+fn parse_candidate_families(value: &str) -> Result<Vec<String>, ConfigError> {
+    let requested: BTreeSet<&str> = value.split(',').map(str::trim).collect();
+    if requested.contains("") {
+        return Err(ConfigError::new("--candidates contains an empty family"));
+    }
+    if requested
+        .iter()
+        .any(|family| !["baseline", "static-int8", "dynamic-int8"].contains(family))
+    {
+        return Err(ConfigError::new(
+            "supported candidate families are baseline, static-int8, and dynamic-int8",
+        ));
+    }
+    if requested.len() != value.split(',').count() {
+        return Err(ConfigError::new("--candidates contains a duplicate family"));
+    }
+    if !requested.contains("baseline") {
+        return Err(ConfigError::new(
+            "--candidates must include baseline for comparison",
+        ));
+    }
+    Ok(["baseline", "static-int8", "dynamic-int8"]
+        .into_iter()
+        .filter(|family| requested.contains(family))
+        .map(str::to_owned)
+        .collect())
 }
 
 const DEFAULT_MAX_SIZE_BYTES: u64 = 268_435_456;
@@ -344,6 +388,10 @@ mod tests {
         assert_eq!(config.max_accuracy_loss_basis_points, 100);
         assert_eq!(config.constraints().max_accuracy_loss, 0.01);
         assert_eq!(config.max_candidates, 40);
+        assert_eq!(
+            config.candidate_families,
+            ["baseline", "static-int8", "dynamic-int8"]
+        );
         assert_eq!(config.time_budget_seconds, 1_800);
         assert_eq!(config.seed, 42);
     }
@@ -417,6 +465,32 @@ mod tests {
                 OptimizationConfig::parse_args(&args).is_err(),
                 "{option}={value}"
             );
+        }
+    }
+
+    #[test]
+    fn candidate_families_are_canonical_and_budgeted() {
+        let mut args = base_args();
+        set_option(
+            &mut args,
+            "--candidates",
+            "dynamic-int8,baseline,static-int8",
+        );
+        let config = OptimizationConfig::parse_args(&args).expect("candidate list");
+        assert_eq!(
+            config.candidate_families,
+            ["baseline", "static-int8", "dynamic-int8"]
+        );
+        set_option(&mut args, "--max-candidates", "1");
+        assert!(OptimizationConfig::parse_args(&args).is_err());
+    }
+
+    #[test]
+    fn rejects_candidate_duplicates_and_unknown_families() {
+        for value in ["baseline,baseline", "baseline,fp16", "static-int8"] {
+            let mut args = base_args();
+            set_option(&mut args, "--candidates", value);
+            assert!(OptimizationConfig::parse_args(&args).is_err(), "{value}");
         }
     }
 }

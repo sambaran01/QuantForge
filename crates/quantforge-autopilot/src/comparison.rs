@@ -14,6 +14,8 @@ pub enum CandidateState {
     Validated,
     Feasible,
     Rejected,
+    /// The requested transformation is not supported for this model/runtime.
+    Unsupported,
     Failed,
     Cancelled,
 }
@@ -425,13 +427,16 @@ mod tests {
             candidate("pending", 1.0, 1),
             candidate("failed", 2.0, 1),
             candidate("cancelled", 3.0, 1),
+            candidate("unsupported", 4.0, 1),
         ];
         values[1].state = CandidateState::Pending;
         values[2].state = CandidateState::Failed;
         values[3].state = CandidateState::Cancelled;
+        values[4].state = CandidateState::Unsupported;
         let report = compare_candidates(&mut values, Constraints::default(), 0.0);
         assert_eq!(report.selected_candidate_id.as_deref(), Some("feasible"));
         assert_eq!(report.ranked_candidate_ids, ["feasible"]);
+        assert_eq!(values[4].state, CandidateState::Unsupported);
     }
 
     #[test]

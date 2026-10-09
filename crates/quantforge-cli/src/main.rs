@@ -29,6 +29,7 @@ Optimize options:
   --max-size SIZE            Default 256MiB; units B, KiB, MiB
   --max-accuracy-loss VALUE  Absolute percentage points, for example 1pp
   --objective p50-latency    Default objective
+  --candidates LIST          baseline,static-int8,dynamic-int8 (default: all)
   --max-candidates COUNT     Default 40
   --time-budget DURATION     Default 30m; units s, m, h
   --seed INTEGER             Default 42");
@@ -264,7 +265,7 @@ fn optimization_pipeline(
     );
     let experiment = store.create(&ExperimentSpec {
         id: experiment_id.clone(),
-        configuration: serde_json::json!({"workflow":"optimize-v1","objective":"p50-latency","max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds}),
+        configuration: serde_json::json!({"workflow":"optimize-v1","objective":"p50-latency","candidate_families":config.candidate_families,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds}),
         source_model_sha256: source_artifact.sha256.clone(), validation_manifest_sha256: validation_hash.clone(), calibration_manifest_sha256: Some(calibration_hash.clone()),
     }).map_err(|error| (3, format!("could not create experiment: {error}")))?;
     store
@@ -348,194 +349,391 @@ fn optimization_pipeline(
             .attach_artifact(&artifacts, &experiment.id, "baseline-report", &base_report)
             .map_err(|error| (3, error.to_string()))?;
         store.record_event(&experiment.id, &serde_json::json!({"candidate_id":"baseline","stage":"validated","accuracy":baseline.top1_accuracy,"sample_count":baseline.sample_count})).map_err(|error| (3, error.to_string()))?;
-        let candidate_id = "static-int8-qdq-minmax".to_owned();
-        let mut transformation = serde_json::json!({"method":"static_int8","quant_format":"QDQ","calibration_method":"MinMax","per_channel":false,"reduce_range":false,"op_types_to_quantize":["MatMul","Gemm"]});
-        let mut candidate = CandidateRecord {
-            candidate_id: candidate_id.clone(),
-            parent_model_id: source_artifact.sha256.clone(),
-            transformation_configuration: serde_json::to_string(&transformation)
-                .map_err(|error| (3, error.to_string()))?,
-            artifact_sha256: None,
-            artifact_bytes: None,
-            artifact_size_complete: false,
-            baseline_accuracy: Some(baseline.top1_accuracy),
-            accuracy: None,
-            accuracy_degradation: None,
-            median_latency_us: None,
-            p95_latency_us: None,
-            benchmark_sample_count: None,
-            finalist_remeasurement_count: 0,
-            benchmark_configuration: None,
-            hardware_profile: None,
-            constraint_outcomes: Vec::new(),
-            rejection_reasons: Vec::new(),
-            state: CandidateState::Pending,
-        };
-        records.push(candidate.clone());
-        persist_candidate_records(&store, &experiment.id, &records)
-            .map_err(|error| (3, error.to_string()))?;
-        store
-            .record_event(
-                &experiment.id,
-                &serde_json::json!({"candidate_id":candidate_id,"stage":"pending"}),
-            )
-            .map_err(|error| (3, error.to_string()))?;
-        let candidate_dir = output.join("candidates").join("static-int8");
-        std::fs::create_dir_all(&candidate_dir).map_err(|error| (3, error.to_string()))?;
-        let candidate_dir = candidate_dir
-            .canonicalize()
-            .map_err(|error| (3, error.to_string()))?;
         let mut candidate_model_path = None;
-        candidate.state = CandidateState::Running;
-        records[1] = candidate.clone();
-        persist_candidate_records(&store, &experiment.id, &records)
-            .map_err(|error| (3, error.to_string()))?;
-        store
-            .record_event(
-                &experiment.id,
-                &serde_json::json!({"candidate_id":candidate_id,"stage":"quantizing"}),
-            )
-            .map_err(|error| (3, error.to_string()))?;
-        if started.elapsed().as_secs() >= config.time_budget_seconds {
-            candidate.state = CandidateState::Cancelled;
-            candidate
-                .rejection_reasons
-                .push("time budget expired before candidate generation".into());
-        } else {
-            let remaining_seconds = config
-                .time_budget_seconds
-                .saturating_sub(started.elapsed().as_secs())
-                .max(1);
-            let quantizer = quantforge_core::worker::WorkerSpec::new(quantizer, &cwd)
-                .timeout(Duration::from_secs(remaining_seconds));
-            let conversion = quantforge_core::quantization::run_static_quantization(
-                &quantizer,
-                &quantforge_core::worker::CancellationToken::default(),
-                &model,
-                &calibration,
-                &validation,
-                &candidate_dir,
-                &quantforge_core::quantization::StaticQuantizationSettings::default(),
-            );
-            match conversion {
-                Ok(result) => {
-                    candidate_model_path = Some(result.model_path.clone());
-                    transformation["calibration_sample_count"] =
-                        result.calibration_sample_count.into();
-                    transformation["calibration_contract_sha256"] =
-                        result.calibration_contract_sha256.clone().into();
-                    transformation["preprocessing_id"] = result.preprocessing_id.clone().into();
-                    transformation["onnxruntime_version"] = result.runtime_version.clone().into();
-                    transformation["quantized_node_types"] =
-                        serde_json::json!(result.quantized_node_types.clone());
-                    candidate.transformation_configuration = serde_json::to_string(&transformation)
-                        .map_err(|error| (3, error.to_string()))?;
-                    candidate.artifact_sha256 = Some(result.model_sha256.clone());
-                    candidate.artifact_bytes = Some(result.model_bytes);
-                    candidate.artifact_size_complete = true;
-                    let quantization_report_path = candidate_dir.join("quantization.json");
-                    std::fs::write(
-                        &quantization_report_path,
-                        serde_json::to_vec_pretty(&result)
-                            .map_err(|error| (3, error.to_string()))?,
-                    )
-                    .map_err(|error| (3, error.to_string()))?;
-                    let quantization_report_artifact = artifacts
-                        .ingest(&quantization_report_path)
-                        .map_err(|error| (3, error.to_string()))?;
-                    store
-                        .attach_artifact(
-                            &artifacts,
-                            &experiment.id,
-                            "candidate-static-int8-quantization",
-                            &quantization_report_artifact,
+        let mut dynamic_candidate_model_path = None;
+        if config
+            .candidate_families
+            .iter()
+            .any(|family| family == "static-int8")
+        {
+            let candidate_id = "static-int8-qdq-minmax".to_owned();
+            let mut transformation = serde_json::json!({"method":"static_int8","quant_format":"QDQ","calibration_method":"MinMax","per_channel":false,"reduce_range":false,"op_types_to_quantize":["MatMul","Gemm"]});
+            let mut candidate = CandidateRecord {
+                candidate_id: candidate_id.clone(),
+                parent_model_id: source_artifact.sha256.clone(),
+                transformation_configuration: serde_json::to_string(&transformation)
+                    .map_err(|error| (3, error.to_string()))?,
+                artifact_sha256: None,
+                artifact_bytes: None,
+                artifact_size_complete: false,
+                baseline_accuracy: Some(baseline.top1_accuracy),
+                accuracy: None,
+                accuracy_degradation: None,
+                median_latency_us: None,
+                p95_latency_us: None,
+                benchmark_sample_count: None,
+                finalist_remeasurement_count: 0,
+                benchmark_configuration: None,
+                hardware_profile: None,
+                constraint_outcomes: Vec::new(),
+                rejection_reasons: Vec::new(),
+                state: CandidateState::Pending,
+            };
+            records.push(candidate.clone());
+            let static_index = records.len() - 1;
+            persist_candidate_records(&store, &experiment.id, &records)
+                .map_err(|error| (3, error.to_string()))?;
+            store
+                .record_event(
+                    &experiment.id,
+                    &serde_json::json!({"candidate_id":candidate_id,"stage":"pending"}),
+                )
+                .map_err(|error| (3, error.to_string()))?;
+            let candidate_dir = output.join("candidates").join("static-int8");
+            std::fs::create_dir_all(&candidate_dir).map_err(|error| (3, error.to_string()))?;
+            let candidate_dir = candidate_dir
+                .canonicalize()
+                .map_err(|error| (3, error.to_string()))?;
+            candidate.state = CandidateState::Running;
+            records[static_index] = candidate.clone();
+            persist_candidate_records(&store, &experiment.id, &records)
+                .map_err(|error| (3, error.to_string()))?;
+            store
+                .record_event(
+                    &experiment.id,
+                    &serde_json::json!({"candidate_id":candidate_id,"stage":"quantizing"}),
+                )
+                .map_err(|error| (3, error.to_string()))?;
+            if started.elapsed().as_secs() >= config.time_budget_seconds {
+                candidate.state = CandidateState::Cancelled;
+                candidate
+                    .rejection_reasons
+                    .push("time budget expired before candidate generation".into());
+            } else {
+                let remaining_seconds = config
+                    .time_budget_seconds
+                    .saturating_sub(started.elapsed().as_secs())
+                    .max(1);
+                let quantizer = quantforge_core::worker::WorkerSpec::new(quantizer.clone(), &cwd)
+                    .timeout(Duration::from_secs(remaining_seconds));
+                let conversion = quantforge_core::quantization::run_static_quantization(
+                    &quantizer,
+                    &quantforge_core::worker::CancellationToken::default(),
+                    &model,
+                    &calibration,
+                    &validation,
+                    &candidate_dir,
+                    &quantforge_core::quantization::StaticQuantizationSettings::default(),
+                );
+                match conversion {
+                    Ok(result) => {
+                        candidate_model_path = Some(result.model_path.clone());
+                        transformation["calibration_sample_count"] =
+                            result.calibration_sample_count.into();
+                        transformation["calibration_contract_sha256"] =
+                            result.calibration_contract_sha256.clone().into();
+                        transformation["preprocessing_id"] = result.preprocessing_id.clone().into();
+                        transformation["onnxruntime_version"] =
+                            result.runtime_version.clone().into();
+                        transformation["quantized_node_types"] =
+                            serde_json::json!(result.quantized_node_types.clone());
+                        candidate.transformation_configuration =
+                            serde_json::to_string(&transformation)
+                                .map_err(|error| (3, error.to_string()))?;
+                        candidate.artifact_sha256 = Some(result.model_sha256.clone());
+                        candidate.artifact_bytes = Some(result.model_bytes);
+                        candidate.artifact_size_complete = true;
+                        let quantization_report_path = candidate_dir.join("quantization.json");
+                        std::fs::write(
+                            &quantization_report_path,
+                            serde_json::to_vec_pretty(&result)
+                                .map_err(|error| (3, error.to_string()))?,
                         )
                         .map_err(|error| (3, error.to_string()))?;
-                    store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":"validating","quantized_node_types":result.quantized_node_types})).map_err(|error| (3, error.to_string()))?;
-                    match quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
-                        &result.model_path,
-                        &model,
-                        &dataset,
-                        &preprocessing,
-                        &native,
-                        &cwd,
-                    ) {
-                        Ok(report) => {
-                            candidate.artifact_sha256 = Some(report.model_sha256.clone());
-                            candidate.artifact_bytes =
-                                Some(report.onnx_file_bytes + report.external_tensor_data_bytes);
-                            candidate.artifact_size_complete = report.artifact_size_complete;
-                            candidate.accuracy = Some(report.top1_accuracy);
-                            candidate.accuracy_degradation =
-                                Some(baseline.top1_accuracy - report.top1_accuracy);
-                            candidate.median_latency_us =
-                                Some(report.benchmark.p50_latency_ms * 1000.0);
-                            candidate.p95_latency_us =
-                                Some(report.benchmark.p95_latency_ms * 1000.0);
-                            candidate.benchmark_sample_count = Some(report.benchmark.sample_count);
-                            candidate.benchmark_configuration = Some(benchmark(&report));
-                            candidate.hardware_profile = Some(hardware(&report));
-                            candidate.state = CandidateState::Validated;
-                            let report_path = candidate_dir.join("evaluation.json");
-                            std::fs::write(
-                                &report_path,
-                                serde_json::to_vec_pretty(&report)
-                                    .map_err(|error| (3, error.to_string()))?,
+                        let quantization_report_artifact = artifacts
+                            .ingest(&quantization_report_path)
+                            .map_err(|error| (3, error.to_string()))?;
+                        store
+                            .attach_artifact(
+                                &artifacts,
+                                &experiment.id,
+                                "candidate-static-int8-quantization",
+                                &quantization_report_artifact,
                             )
                             .map_err(|error| (3, error.to_string()))?;
-                            let artifact = artifacts
-                                .ingest(&result.model_path)
-                                .map_err(|error| (3, error.to_string()))?;
-                            let report_artifact = artifacts
-                                .ingest(&report_path)
-                                .map_err(|error| (3, error.to_string()))?;
-                            store
-                                .attach_artifact(
-                                    &artifacts,
-                                    &experiment.id,
-                                    "candidate-static-int8",
-                                    &artifact,
+                        store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":"validating","quantized_node_types":result.quantized_node_types})).map_err(|error| (3, error.to_string()))?;
+                        match quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
+                            &result.model_path,
+                            &model,
+                            &dataset,
+                            &preprocessing,
+                            &native,
+                            &cwd,
+                        ) {
+                            Ok(report) => {
+                                candidate.artifact_sha256 = Some(report.model_sha256.clone());
+                                candidate.artifact_bytes = Some(
+                                    report.onnx_file_bytes + report.external_tensor_data_bytes,
+                                );
+                                candidate.artifact_size_complete = report.artifact_size_complete;
+                                candidate.accuracy = Some(report.top1_accuracy);
+                                candidate.accuracy_degradation =
+                                    Some(baseline.top1_accuracy - report.top1_accuracy);
+                                candidate.median_latency_us =
+                                    Some(report.benchmark.p50_latency_ms * 1000.0);
+                                candidate.p95_latency_us =
+                                    Some(report.benchmark.p95_latency_ms * 1000.0);
+                                candidate.benchmark_sample_count =
+                                    Some(report.benchmark.sample_count);
+                                candidate.benchmark_configuration = Some(benchmark(&report));
+                                candidate.hardware_profile = Some(hardware(&report));
+                                candidate.state = CandidateState::Validated;
+                                let report_path = candidate_dir.join("evaluation.json");
+                                std::fs::write(
+                                    &report_path,
+                                    serde_json::to_vec_pretty(&report)
+                                        .map_err(|error| (3, error.to_string()))?,
                                 )
-                                .and_then(|_| {
-                                    store.attach_artifact(
+                                .map_err(|error| (3, error.to_string()))?;
+                                let artifact = artifacts
+                                    .ingest(&result.model_path)
+                                    .map_err(|error| (3, error.to_string()))?;
+                                let report_artifact = artifacts
+                                    .ingest(&report_path)
+                                    .map_err(|error| (3, error.to_string()))?;
+                                store
+                                    .attach_artifact(
                                         &artifacts,
                                         &experiment.id,
-                                        "candidate-static-int8-evaluation",
-                                        &report_artifact,
+                                        "candidate-static-int8",
+                                        &artifact,
                                     )
-                                })
-                                .map_err(|error| (3, error.to_string()))?;
-                            records[1] = candidate.clone();
-                            persist_candidate_records(&store, &experiment.id, &records)
-                                .map_err(|error| (3, error.to_string()))?;
-                            store
+                                    .and_then(|_| {
+                                        store.attach_artifact(
+                                            &artifacts,
+                                            &experiment.id,
+                                            "candidate-static-int8-evaluation",
+                                            &report_artifact,
+                                        )
+                                    })
+                                    .map_err(|error| (3, error.to_string()))?;
+                                records[static_index] = candidate.clone();
+                                persist_candidate_records(&store, &experiment.id, &records)
+                                    .map_err(|error| (3, error.to_string()))?;
+                                store
                             .record_event(
                                 &experiment.id,
                                 &serde_json::json!({"candidate_id":candidate_id,"stage":"validated","artifact_sha256":candidate.artifact_sha256,"artifact_bytes":candidate.artifact_bytes}),
                             )
                             .map_err(|error| (3, error.to_string()))?;
-                            store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":"evaluated_and_benchmarked","accuracy":report.top1_accuracy,"sample_count":report.sample_count})).map_err(|error| (3, error.to_string()))?;
-                        }
-                        Err(error) => {
-                            candidate.state = CandidateState::Failed;
-                            candidate
-                                .rejection_reasons
-                                .push(format!("evaluation failed: {error}"));
+                                store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":"evaluated_and_benchmarked","accuracy":report.top1_accuracy,"sample_count":report.sample_count})).map_err(|error| (3, error.to_string()))?;
+                            }
+                            Err(error) => {
+                                candidate.state = CandidateState::Failed;
+                                candidate
+                                    .rejection_reasons
+                                    .push(format!("evaluation failed: {error}"));
+                            }
                         }
                     }
-                }
-                Err(error) => {
-                    candidate.state = CandidateState::Failed;
-                    candidate
-                        .rejection_reasons
-                        .push(format!("quantization failed: {error}"));
+                    Err(error) => {
+                        candidate.state = CandidateState::Failed;
+                        candidate
+                            .rejection_reasons
+                            .push(format!("quantization failed: {error}"));
+                    }
                 }
             }
+            records[static_index] = candidate.clone();
+            persist_candidate_records(&store, &experiment.id, &records)
+                .map_err(|error| (3, error.to_string()))?;
+            store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":format!("{:?}",records[static_index].state).to_lowercase(),"reasons":records[static_index].rejection_reasons})).map_err(|error| (3, error.to_string()))?;
         }
-        records[1] = candidate.clone();
-        persist_candidate_records(&store, &experiment.id, &records)
+
+        // Dynamic INT8 is an independent candidate. Unsupported models are kept as
+        // an explicit terminal outcome and never abort the static candidate result.
+        if config
+            .candidate_families
+            .iter()
+            .any(|family| family == "dynamic-int8")
+        {
+            let dynamic_id = "dynamic-int8-matmul-gemm".to_owned();
+            let dynamic_dir = output.join("candidates").join("dynamic-int8");
+            std::fs::create_dir_all(&dynamic_dir).map_err(|error| (3, error.to_string()))?;
+            let dynamic_dir = dynamic_dir
+                .canonicalize()
+                .map_err(|error| (3, error.to_string()))?;
+            let mut dynamic_transformation = serde_json::json!({"method":"dynamic_int8","per_channel":false,"reduce_range":false,"op_types_to_quantize":["MatMul","Gemm"]});
+            let mut dynamic_candidate = CandidateRecord {
+                candidate_id: dynamic_id.clone(),
+                parent_model_id: source_artifact.sha256.clone(),
+                transformation_configuration: dynamic_transformation.to_string(),
+                artifact_sha256: None,
+                artifact_bytes: None,
+                artifact_size_complete: false,
+                baseline_accuracy: Some(baseline.top1_accuracy),
+                accuracy: None,
+                accuracy_degradation: None,
+                median_latency_us: None,
+                p95_latency_us: None,
+                benchmark_sample_count: None,
+                finalist_remeasurement_count: 0,
+                benchmark_configuration: None,
+                hardware_profile: None,
+                constraint_outcomes: Vec::new(),
+                rejection_reasons: Vec::new(),
+                state: CandidateState::Pending,
+            };
+            let dynamic_index = records.len();
+            records.push(dynamic_candidate.clone());
+            persist_candidate_records(&store, &experiment.id, &records)
+                .map_err(|error| (3, error.to_string()))?;
+            store
+                .record_event(
+                    &experiment.id,
+                    &serde_json::json!({"candidate_id":dynamic_id,"stage":"pending"}),
+                )
+                .map_err(|error| (3, error.to_string()))?;
+            dynamic_candidate.state = CandidateState::Running;
+            records[dynamic_index] = dynamic_candidate.clone();
+            persist_candidate_records(&store, &experiment.id, &records)
+                .map_err(|error| (3, error.to_string()))?;
+            store
+                .record_event(
+                    &experiment.id,
+                    &serde_json::json!({"candidate_id":dynamic_id,"stage":"quantizing"}),
+                )
+                .map_err(|error| (3, error.to_string()))?;
+            if started.elapsed().as_secs() >= config.time_budget_seconds {
+                dynamic_candidate.state = CandidateState::Cancelled;
+                dynamic_candidate
+                    .rejection_reasons
+                    .push("time budget expired before dynamic quantization".into());
+            } else {
+                let remaining_seconds = config
+                    .time_budget_seconds
+                    .saturating_sub(started.elapsed().as_secs())
+                    .max(1);
+                let dynamic_worker = quantforge_core::worker::WorkerSpec::new(quantizer, &cwd)
+                    .timeout(Duration::from_secs(remaining_seconds));
+                let dynamic_result = quantforge_core::quantization::run_dynamic_quantization(
+                    &dynamic_worker,
+                    &quantforge_core::worker::CancellationToken::default(),
+                    &model,
+                    &dynamic_dir,
+                    &quantforge_core::quantization::DynamicQuantizationSettings::default(),
+                );
+                match dynamic_result {
+                    Ok(result) => {
+                        dynamic_candidate_model_path = Some(result.model_path.clone());
+                        dynamic_transformation["runtime_version"] =
+                            result.runtime_version.clone().into();
+                        dynamic_transformation["quantized_node_types"] =
+                            serde_json::json!(result.quantized_node_types);
+                        dynamic_candidate.transformation_configuration =
+                            dynamic_transformation.to_string();
+                        dynamic_candidate.artifact_sha256 = Some(result.model_sha256.clone());
+                        dynamic_candidate.artifact_bytes = Some(result.model_bytes);
+                        dynamic_candidate.artifact_size_complete = true;
+                        store.record_event(&experiment.id, &serde_json::json!({"candidate_id":dynamic_id,"stage":"validating","quantized_node_types":result.quantized_node_types}))
+                        .map_err(|error| (3, error.to_string()))?;
+                        match quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
+                            &result.model_path,
+                            &model,
+                            &dataset,
+                            &preprocessing,
+                            &native,
+                            &cwd,
+                        ) {
+                            Ok(report) => {
+                                dynamic_candidate.artifact_sha256 =
+                                    Some(report.model_sha256.clone());
+                                dynamic_candidate.artifact_bytes = Some(
+                                    report.onnx_file_bytes + report.external_tensor_data_bytes,
+                                );
+                                dynamic_candidate.artifact_size_complete =
+                                    report.artifact_size_complete;
+                                dynamic_candidate.accuracy = Some(report.top1_accuracy);
+                                dynamic_candidate.accuracy_degradation =
+                                    Some(baseline.top1_accuracy - report.top1_accuracy);
+                                dynamic_candidate.median_latency_us =
+                                    Some(report.benchmark.p50_latency_ms * 1000.0);
+                                dynamic_candidate.p95_latency_us =
+                                    Some(report.benchmark.p95_latency_ms * 1000.0);
+                                dynamic_candidate.benchmark_sample_count =
+                                    Some(report.benchmark.sample_count);
+                                dynamic_candidate.benchmark_configuration =
+                                    Some(benchmark(&report));
+                                dynamic_candidate.hardware_profile = Some(hardware(&report));
+                                dynamic_candidate.state = CandidateState::Validated;
+                                let evaluation_path = dynamic_dir.join("evaluation.json");
+                                std::fs::write(
+                                    &evaluation_path,
+                                    serde_json::to_vec_pretty(&report)
+                                        .map_err(|error| (3, error.to_string()))?,
+                                )
+                                .map_err(|error| (3, error.to_string()))?;
+                                let model_artifact = artifacts
+                                    .ingest(&result.model_path)
+                                    .map_err(|error| (3, error.to_string()))?;
+                                let evaluation_artifact = artifacts
+                                    .ingest(&evaluation_path)
+                                    .map_err(|error| (3, error.to_string()))?;
+                                store
+                                    .attach_artifact(
+                                        &artifacts,
+                                        &experiment.id,
+                                        "candidate-dynamic-int8",
+                                        &model_artifact,
+                                    )
+                                    .and_then(|_| {
+                                        store.attach_artifact(
+                                            &artifacts,
+                                            &experiment.id,
+                                            "candidate-dynamic-int8-evaluation",
+                                            &evaluation_artifact,
+                                        )
+                                    })
+                                    .map_err(|error| (3, error.to_string()))?;
+                                store.record_event(&experiment.id, &serde_json::json!({"candidate_id":dynamic_id,"stage":"evaluated_and_benchmarked","accuracy":report.top1_accuracy,"sample_count":report.sample_count}))
+                                .map_err(|error| (3, error.to_string()))?;
+                            }
+                            Err(error) => {
+                                dynamic_candidate.state = CandidateState::Failed;
+                                dynamic_candidate
+                                    .rejection_reasons
+                                    .push(format!("evaluation failed: {error}"));
+                            }
+                        }
+                    }
+                    Err(quantforge_core::quantization::QuantizationError::WorkerRejected {
+                        code,
+                        message,
+                    }) if matches!(
+                        code,
+                        quantforge_core::protocol::WorkerErrorCode::UnsupportedModel
+                            | quantforge_core::protocol::WorkerErrorCode::UnsupportedOperator
+                    ) =>
+                    {
+                        dynamic_candidate.state = CandidateState::Unsupported;
+                        dynamic_candidate
+                            .rejection_reasons
+                            .push(format!("{code:?}: {message}"));
+                    }
+                    Err(error) => {
+                        dynamic_candidate.state = CandidateState::Failed;
+                        dynamic_candidate
+                            .rejection_reasons
+                            .push(format!("dynamic quantization failed: {error}"));
+                    }
+                }
+            }
+            records[dynamic_index] = dynamic_candidate.clone();
+            persist_candidate_records(&store, &experiment.id, &records)
+                .map_err(|error| (3, error.to_string()))?;
+            store.record_event(&experiment.id, &serde_json::json!({"candidate_id":dynamic_id,"stage":format!("{:?}",dynamic_candidate.state).to_lowercase(),"reasons":dynamic_candidate.rejection_reasons}))
             .map_err(|error| (3, error.to_string()))?;
-        store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":format!("{:?}",records[1].state).to_lowercase(),"reasons":records[1].rejection_reasons})).map_err(|error| (3, error.to_string()))?;
+        }
         let mut comparison = compare_candidates(&mut records, config.constraints(), 0.02);
         if !comparison.finalists_requiring_rebenchmark.is_empty() {
             let finalists = comparison.finalists_requiring_rebenchmark.clone();
@@ -560,7 +758,22 @@ fn optimization_pipeline(
                             &native,
                             &cwd,
                         )
-                    } else if let Some(candidate_model) = &candidate_model_path {
+                    } else if finalist_id == "static-int8-qdq-minmax" {
+                        if let Some(candidate_model) = &candidate_model_path {
+                            quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
+                                candidate_model,
+                                &model,
+                                &dataset,
+                                &preprocessing,
+                                &native,
+                                &cwd,
+                            )
+                        } else {
+                            remeasurement_error =
+                                Some("static candidate model artifact is unavailable".to_owned());
+                            break;
+                        }
+                    } else if let Some(candidate_model) = &dynamic_candidate_model_path {
                         quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1(
                             candidate_model,
                             &model,
@@ -1146,7 +1359,8 @@ fn quantize_command(options: &[String]) -> Result<(), (u8, String)> {
     let worker_path = locate_quantization_worker(worker_path)?;
     let working_directory = env::current_dir()
         .map_err(|error| (3, format!("could not determine current directory: {error}")))?;
-    let worker = quantforge_core::worker::WorkerSpec::new(worker_path, working_directory);
+    let worker = quantforge_core::worker::WorkerSpec::new(worker_path, working_directory)
+        .timeout(Duration::from_secs(3600));
     let cancellation = quantforge_core::worker::CancellationToken::default();
     let result = quantforge_core::quantization::run_dynamic_quantization(
         &worker,
@@ -1289,7 +1503,8 @@ fn static_quantize_command(options: &[String]) -> Result<(), (u8, String)> {
     let worker_path = locate_quantization_worker(worker_path)?;
     let cwd = env::current_dir()
         .map_err(|error| (3, format!("could not determine current directory: {error}")))?;
-    let worker = quantforge_core::worker::WorkerSpec::new(worker_path, cwd);
+    let worker = quantforge_core::worker::WorkerSpec::new(worker_path, cwd)
+        .timeout(Duration::from_secs(3600));
     let result = quantforge_core::quantization::run_static_quantization(
         &worker,
         &quantforge_core::worker::CancellationToken::default(),
