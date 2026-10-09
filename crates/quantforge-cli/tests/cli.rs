@@ -371,3 +371,126 @@ fn inspect_command_runs_the_native_onnx_worker() {
     assert_eq!(response["result"]["inputs"][0]["name"], "x");
     assert_eq!(response["result"]["outputs"][0]["name"], "y");
 }
+
+#[cfg(windows)]
+#[test]
+fn evaluate_tensors_runs_manifest_contract_through_native_inference_and_benchmark() {
+    use quantforge_core::dataset::{DatasetManifest, DatasetSample};
+    use quantforge_core::input_contract::{
+        FeatureOrder, InputContractV1, MissingValuePolicy, PreprocessingPipeline, TargetExtraction,
+        TensorDimension, TensorElementType, TensorSpec,
+    };
+    use std::collections::BTreeMap;
+
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model = repository.join("native/benchmark-worker/tests/fixtures/tiny-classifier-1x3.onnx");
+    let worker =
+        repository.join("build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe");
+    let root = std::env::temp_dir().join(format!(
+        "quantforge-tensor-cli-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let inputs = root.join("inputs");
+    let output_dir = root.join("run");
+    std::fs::create_dir_all(&inputs).expect("create input root");
+    let bytes = [
+        1.0f32.to_le_bytes(),
+        2.0f32.to_le_bytes(),
+        3.0f32.to_le_bytes(),
+    ]
+    .concat();
+    std::fs::write(inputs.join("a.bin"), &bytes).expect("write tensor row");
+    std::fs::write(inputs.join("b.bin"), &bytes).expect("write second tensor row");
+    let (digest, _) =
+        quantforge_core::artifacts::fingerprint_file(&inputs.join("a.bin")).expect("hash sample");
+    let manifest = DatasetManifest {
+        schema_version: 1,
+        dataset_id: "tiny-classifier-data".into(),
+        split: "test".into(),
+        preprocessing_id: "raw-f32-v1".into(),
+        samples: vec![
+            DatasetSample {
+                id: "sample-a".into(),
+                label: 1,
+                input_path: "a.bin".into(),
+                input_sha256: digest.clone(),
+            },
+            DatasetSample {
+                id: "sample-b".into(),
+                label: 1,
+                input_path: "b.bin".into(),
+                input_sha256: digest,
+            },
+        ],
+    };
+    let contract = InputContractV1 {
+        schema_version: 1,
+        dataset_id: "tiny-classifier-data".into(),
+        partition: "test".into(),
+        manifest_sha256: None,
+        tensors: vec![TensorSpec {
+            name: "input".into(),
+            element_type: TensorElementType::Float32,
+            shape: vec![TensorDimension::Fixed(1), TensorDimension::Fixed(3)],
+        }],
+        feature_order: FeatureOrder::RowMajor,
+        feature_names: None,
+        preprocessing: PreprocessingPipeline {
+            id: "raw-f32-v1".into(),
+            operations: vec![],
+        },
+        missing_values: MissingValuePolicy::Reject,
+        categorical_encodings: BTreeMap::new(),
+        target: Some(TargetExtraction {
+            source: "manifest_label".into(),
+            label_mapping: BTreeMap::new(),
+        }),
+    };
+    let manifest_path = root.join("manifest.json");
+    let contract_path = root.join("contract.json");
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).expect("write manifest");
+    std::fs::write(&contract_path, serde_json::to_vec(&contract).unwrap()).expect("write contract");
+
+    let result = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["evaluate", "tensors", "--model"])
+        .arg(model)
+        .args(["--manifest"])
+        .arg(&manifest_path)
+        .args(["--contract"])
+        .arg(&contract_path)
+        .args(["--input-root"])
+        .arg(&inputs)
+        .args(["--output"])
+        .arg(&output_dir)
+        .args(["--worker"])
+        .arg(worker)
+        .arg("--json")
+        .output()
+        .expect("CLI launches");
+    assert!(
+        result.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).expect("JSON report");
+    assert_eq!(report["dataset_id"], "tiny-classifier-data");
+    assert_eq!(report["sample_count"], 2);
+    assert_eq!(report["correct_count"], 2);
+    assert_eq!(report["top1_accuracy"], 1.0);
+    assert_eq!(report["input_sample_shape"], serde_json::json!([3]));
+    assert_eq!(report["benchmark"]["sample_count"], 500);
+    assert_eq!(
+        report["benchmark"]["execution_provider"],
+        "CPUExecutionProvider"
+    );
+    let persisted: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(output_dir.join("tensor-evaluation.json")).expect("persisted report"),
+    )
+    .expect("parse persisted report");
+    assert_eq!(persisted, report);
+    std::fs::remove_dir_all(root).expect("clean up fixture");
+}

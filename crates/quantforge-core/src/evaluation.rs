@@ -42,6 +42,31 @@ pub struct Top1Report {
     pub benchmark: BenchmarkSummary,
 }
 
+/// Reproducible top-1 measurements for the manifest-backed float32 tensor adapter.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct TensorTop1Report {
+    pub schema_version: String,
+    pub task: String,
+    pub metric: String,
+    pub dataset_id: String,
+    pub dataset_partition: String,
+    pub dataset_manifest_sha256: String,
+    pub input_contract_sha256: String,
+    pub preprocessing_id: String,
+    pub model_sha256: String,
+    pub artifact_bytes: u64,
+    pub artifact_size_complete: bool,
+    pub input_name: String,
+    pub input_sample_shape: Vec<usize>,
+    pub sample_count: usize,
+    pub correct_count: usize,
+    pub top1_accuracy: f64,
+    pub execution_provider: String,
+    pub runtime_version: String,
+    pub benchmark: BenchmarkSummary,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct BenchmarkSummary {
@@ -120,6 +145,229 @@ pub fn evaluate_uci_optdigits_top1_controlled(
         None,
         control,
     )
+}
+
+/// Evaluates a manifest of already-preprocessed float32 samples against a generic classifier.
+/// The input contract must declare an empty preprocessing operation list and map labels directly
+/// from `manifest_label`; unsupported preprocessing is rejected before launching the worker.
+pub fn evaluate_tensor_manifest_top1_controlled(
+    model: &Path,
+    manifest: &crate::dataset::DatasetManifest,
+    contract: &crate::input_contract::InputContractV1,
+    input_root: &Path,
+    worker: &Path,
+    working_directory: &Path,
+    control: EvaluationControl<'_>,
+) -> Result<TensorTop1Report, EvaluationError> {
+    use crate::input_contract::{FeatureOrder, MissingValuePolicy};
+    if contract.target.as_ref().map_or(true, |target| {
+        target.source != "manifest_label" || !target.label_mapping.is_empty()
+    }) || contract.feature_order == FeatureOrder::Named
+        || contract.missing_values != MissingValuePolicy::Reject
+        || !contract.categorical_encodings.is_empty()
+    {
+        return Err(EvaluationError::UnsupportedTensorContract(
+            "the tensor evaluator requires direct manifest labels, row/column order, and reject-missing semantics".into(),
+        ));
+    }
+    fs::create_dir_all(working_directory).map_err(EvaluationError::Io)?;
+    let tensor_path = working_directory.join(format!(
+        "tensor-evaluation-{}-{}.f32",
+        std::process::id(),
+        unique_suffix()
+    ));
+    let prepared = crate::tensor_dataset::prepare_float32_dataset(
+        manifest,
+        contract,
+        input_root,
+        &tensor_path,
+    )
+    .map_err(EvaluationError::TensorDataset)?;
+    let tensor_path = TemporaryFile(tensor_path);
+    let model = model.canonicalize().map_err(EvaluationError::Io)?;
+    if !fs::metadata(&model).map_err(EvaluationError::Io)?.is_file() {
+        return Err(EvaluationError::InvalidModelPath);
+    }
+    let artifact = crate::onnx_artifact::inspect_onnx_artifact(&model)
+        .map_err(EvaluationError::ArtifactFootprint)?;
+    if fs::metadata(&model).map_err(EvaluationError::Io)?.len() != artifact.model_bytes {
+        return Err(EvaluationError::ArtifactFootprint(
+            crate::onnx_artifact::OnnxArtifactError::ExternalDataChanged,
+        ));
+    }
+    let model_sha256 = hash_file(&model)?;
+    let model_text = model.to_str().ok_or(EvaluationError::InvalidModelPath)?;
+    let tensor_text = tensor_path
+        .0
+        .to_str()
+        .ok_or(EvaluationError::InvalidTensorPath)?;
+    let mut shape = Vec::with_capacity(prepared.sample_shape.len() + 1);
+    shape.push(1usize);
+    shape.extend_from_slice(&prepared.sample_shape);
+    let inputs = JsonObject::from([
+        ("model_path".to_owned(), model_text.into()),
+        ("input_file_path".to_owned(), tensor_text.into()),
+        ("input_name".to_owned(), prepared.input_name.clone().into()),
+        ("sample_count".to_owned(), prepared.labels.len().into()),
+        (
+            "sample_shape".to_owned(),
+            serde_json::to_value(shape).map_err(|_| EvaluationError::InvalidWorkerResponse)?,
+        ),
+    ]);
+    let timeout_seconds = control.timeout.as_secs().max(1);
+    let request = WorkerRequest::new(
+        format!("tensor-evaluate-{}", std::process::id()),
+        "evaluate_top1",
+        inputs.clone(),
+        JsonObject::from([(
+            "graph_optimization_level".to_owned(),
+            control.graph_optimization_level.into(),
+        )]),
+        timeout_seconds,
+        "runs/tensor-evaluation",
+    )
+    .map_err(EvaluationError::Protocol)?;
+    let spec = WorkerSpec::new(worker, working_directory).timeout(control.timeout);
+    let evaluation = run_protocol_worker(&spec, &request, control.cancellation)
+        .map_err(EvaluationError::Worker)?;
+    let result = match evaluation.response {
+        WorkerResponse::Ok { result, .. } => result,
+        WorkerResponse::Error { error, .. } => {
+            return Err(EvaluationError::WorkerRejected(error.message))
+        }
+        WorkerResponse::Cancelled { .. } => return Err(EvaluationError::WorkerCancelled),
+    };
+    if result
+        .get("execution_provider")
+        .and_then(serde_json::Value::as_str)
+        != Some("CPUExecutionProvider")
+    {
+        return Err(EvaluationError::InvalidWorkerResponse);
+    }
+    let runtime_version = result
+        .get("runtime_version")
+        .and_then(serde_json::Value::as_str)
+        .ok_or(EvaluationError::InvalidWorkerResponse)?
+        .to_owned();
+    let class_count = result
+        .get("class_count")
+        .and_then(serde_json::Value::as_u64)
+        .filter(|count| (2..=u64::from(u32::MAX)).contains(count))
+        .ok_or(EvaluationError::InvalidWorkerResponse)? as u32;
+    let predictions = result
+        .get("predictions")
+        .and_then(serde_json::Value::as_array)
+        .ok_or(EvaluationError::InvalidWorkerResponse)?;
+    if predictions.len() != prepared.labels.len() {
+        return Err(EvaluationError::PredictionCountMismatch {
+            expected: prepared.labels.len(),
+            actual: predictions.len(),
+        });
+    }
+    if prepared.labels.iter().any(|label| *label >= class_count) {
+        return Err(EvaluationError::LabelOutsideClassRange {
+            classes: class_count,
+        });
+    }
+    let mut correct_count = 0usize;
+    for (prediction, label) in predictions.iter().zip(&prepared.labels) {
+        let predicted = prediction
+            .as_u64()
+            .filter(|value| *value < u64::from(class_count))
+            .ok_or(EvaluationError::InvalidWorkerResponse)?;
+        if predicted == u64::from(*label) {
+            correct_count += 1;
+        }
+    }
+    let benchmark_request = WorkerRequest::new(
+        format!("tensor-benchmark-{}", std::process::id()),
+        "benchmark_file",
+        inputs,
+        JsonObject::from([
+            ("warmup_runs".to_owned(), 50.into()),
+            ("rounds".to_owned(), 5.into()),
+            ("runs_per_round".to_owned(), 100.into()),
+            (
+                "intra_op_threads".to_owned(),
+                control.intra_op_threads.into(),
+            ),
+            (
+                "graph_optimization_level".to_owned(),
+                control.graph_optimization_level.into(),
+            ),
+        ]),
+        timeout_seconds,
+        "runs/tensor-evaluation",
+    )
+    .map_err(EvaluationError::Protocol)?;
+    let benchmark_output = run_protocol_worker(&spec, &benchmark_request, control.cancellation)
+        .map_err(EvaluationError::Worker)?;
+    let benchmark_value = match benchmark_output.response {
+        WorkerResponse::Ok { result, .. } => {
+            serde_json::to_value(result).map_err(|_| EvaluationError::InvalidWorkerResponse)?
+        }
+        WorkerResponse::Error { error, .. } => {
+            return Err(EvaluationError::WorkerRejected(error.message))
+        }
+        WorkerResponse::Cancelled { .. } => return Err(EvaluationError::WorkerCancelled),
+    };
+    let benchmark: BenchmarkSummary = serde_json::from_value(benchmark_value)
+        .map_err(|_| EvaluationError::InvalidWorkerResponse)?;
+    if benchmark.runtime_version != runtime_version
+        || benchmark.execution_provider != "CPUExecutionProvider"
+        || !benchmark
+            .available_execution_providers
+            .iter()
+            .any(|provider| provider == "CPUExecutionProvider")
+        || benchmark.os != "Windows"
+        || benchmark.intra_op_threads != control.intra_op_threads
+        || benchmark.graph_optimization_level != control.graph_optimization_level
+        || benchmark.workload_sample_count != prepared.labels.len()
+        || benchmark.sample_count != benchmark.rounds * benchmark.runs_per_round
+        || benchmark.round_latencies_ms.len() != benchmark.rounds
+        || benchmark
+            .round_latencies_ms
+            .iter()
+            .any(|round| round.len() != benchmark.runs_per_round)
+        || benchmark.p50_latency_ms > benchmark.p95_latency_ms
+        || benchmark.p95_latency_ms > benchmark.p99_latency_ms
+        || !benchmark.p50_latency_ms.is_finite()
+        || !benchmark.p95_latency_ms.is_finite()
+    {
+        return Err(EvaluationError::InvalidWorkerResponse);
+    }
+    let contract_sha256 = format!(
+        "{:x}",
+        Sha256::digest(
+            serde_json::to_vec(contract).map_err(|_| EvaluationError::InvalidWorkerResponse)?
+        )
+    );
+    if hash_file(&model)? != model_sha256 {
+        return Err(EvaluationError::ArtifactFootprint(
+            crate::onnx_artifact::OnnxArtifactError::ExternalDataChanged,
+        ));
+    }
+    Ok(TensorTop1Report {
+        schema_version: "1.0".into(),
+        task: "single-label classification".into(),
+        metric: "top1-accuracy".into(),
+        dataset_id: manifest.dataset_id.clone(),
+        dataset_partition: manifest.split.clone(),
+        dataset_manifest_sha256: prepared.manifest_sha256,
+        input_contract_sha256: contract_sha256,
+        preprocessing_id: contract.preprocessing.id.clone(),
+        model_sha256,
+        artifact_bytes: artifact.total_bytes,
+        artifact_size_complete: true,
+        input_name: prepared.input_name,
+        input_sample_shape: prepared.sample_shape,
+        sample_count: prepared.labels.len(),
+        correct_count,
+        top1_accuracy: correct_count as f64 / prepared.labels.len() as f64,
+        execution_provider: "CPUExecutionProvider".into(),
+        runtime_version,
+        benchmark,
+    })
 }
 
 /// Verifies that a held-out manifest fingerprints the exact rows passed to the UCI evaluator.
@@ -635,6 +883,9 @@ pub enum EvaluationError {
     InvalidWorkerResponse,
     PredictionCountMismatch { expected: usize, actual: usize },
     DatasetManifestMismatch { row: usize },
+    TensorDataset(crate::tensor_dataset::TensorDatasetError),
+    UnsupportedTensorContract(String),
+    LabelOutsideClassRange { classes: u32 },
 }
 
 impl std::fmt::Display for EvaluationError {
@@ -695,6 +946,9 @@ impl std::fmt::Display for EvaluationError {
                 formatter,
                 "held-out manifest does not match the dataset rows, labels, and hashes (first mismatch at row {row})"
             ),
+            Self::TensorDataset(error) => write!(formatter, "tensor dataset preparation failed: {error}"),
+            Self::UnsupportedTensorContract(reason) => write!(formatter, "unsupported tensor evaluation contract: {reason}"),
+            Self::LabelOutsideClassRange { classes } => write!(formatter, "manifest label is outside model class range 0..{classes}"),
         }
     }
 }
@@ -704,6 +958,7 @@ impl std::error::Error for EvaluationError {
         match self {
             Self::Io(error) => Some(error),
             Self::ArtifactFootprint(error) => Some(error),
+            Self::TensorDataset(error) => Some(error),
             Self::InvalidPreprocessing(error) => Some(error),
             Self::Protocol(error) => Some(error),
             Self::Worker(error) => Some(error),

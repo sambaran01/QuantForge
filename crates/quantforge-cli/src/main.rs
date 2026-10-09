@@ -109,6 +109,7 @@ Usage:
   quantforge inspect --model PATH [--worker PATH] [--json]
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
   quantforge evaluate candidate --model PATH --baseline-model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
+  quantforge evaluate tensors --model PATH --manifest PATH --contract PATH --input-root DIR --output DIR [--worker PATH] [--json]
   quantforge compare --output DIR --experiment ID [--json]
   quantforge recover --output DIR [--json]
   quantforge gc --output DIR [--minimum-age-hours HOURS] [--json]
@@ -156,7 +157,11 @@ Optimize options:
         }
         Some("evaluate") => {
             let options: Vec<String> = arguments.collect();
-            match evaluate_command(&options) {
+            match if options.first().map(String::as_str) == Some("tensors") {
+                evaluate_tensor_manifest_command(&options)
+            } else {
+                evaluate_command(&options)
+            } {
                 Ok(()) => ExitCode::SUCCESS,
                 Err((code, message)) => {
                     eprintln!("{message}");
@@ -1698,6 +1703,123 @@ fn recover_command(options: &[String]) -> Result<(), (u8, String)> {
         for experiment in recovered {
             println!("{}: failed", experiment.id);
         }
+    }
+    Ok(())
+}
+
+fn evaluate_tensor_manifest_command(options: &[String]) -> Result<(), (u8, String)> {
+    let mut model = None;
+    let mut manifest = None;
+    let mut contract = None;
+    let mut input_root = None;
+    let mut output = None;
+    let mut worker = None;
+    let mut json_output = false;
+    let mut index = 1;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--json" if !json_output => {
+                json_output = true;
+                index += 1;
+            }
+            "--json" => return Err((2, "--json was provided more than once".into())),
+            option @ ("--model" | "--manifest" | "--contract" | "--input-root" | "--output"
+            | "--worker") => {
+                let value = options
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| (2, format!("{option} requires a path")))?;
+                let destination = match option {
+                    "--model" => &mut model,
+                    "--manifest" => &mut manifest,
+                    "--contract" => &mut contract,
+                    "--input-root" => &mut input_root,
+                    "--output" => &mut output,
+                    _ => &mut worker,
+                };
+                if destination.replace(PathBuf::from(value)).is_some() {
+                    return Err((2, format!("{option} was provided more than once")));
+                }
+                index += 2;
+            }
+            other => return Err((2, format!("unknown evaluate tensors option '{other}'"))),
+        }
+    }
+    let model = model.ok_or_else(|| (2, "evaluate tensors requires --model PATH".into()))?;
+    let manifest_path =
+        manifest.ok_or_else(|| (2, "evaluate tensors requires --manifest PATH".into()))?;
+    let contract_path =
+        contract.ok_or_else(|| (2, "evaluate tensors requires --contract PATH".into()))?;
+    let input_root =
+        input_root.ok_or_else(|| (2, "evaluate tensors requires --input-root DIR".into()))?;
+    let output_directory =
+        output.ok_or_else(|| (2, "evaluate tensors requires --output DIR".into()))?;
+    let manifest = quantforge_core::dataset::DatasetManifest::read(&manifest_path)
+        .map_err(|error| (2, format!("invalid tensor dataset manifest: {error}")))?;
+    let contract_bytes = std::fs::read(&contract_path)
+        .map_err(|error| (2, format!("could not read input contract: {error}")))?;
+    let contract: quantforge_core::input_contract::InputContractV1 =
+        serde_json::from_slice(&contract_bytes)
+            .map_err(|error| (2, format!("invalid InputContractV1: {error}")))?;
+    contract
+        .validate()
+        .map_err(|error| (2, format!("invalid InputContractV1: {error}")))?;
+    std::fs::create_dir_all(&output_directory).map_err(|error| {
+        (
+            3,
+            format!("could not create evaluation output directory: {error}"),
+        )
+    })?;
+    let worker = locate_worker(worker)?;
+    let cancellation = quantforge_core::worker::CancellationToken::default();
+    let report = quantforge_core::evaluation::evaluate_tensor_manifest_top1_controlled(
+        &model,
+        &manifest,
+        &contract,
+        &input_root,
+        &worker,
+        &output_directory,
+        quantforge_core::evaluation::EvaluationControl {
+            cancellation: &cancellation,
+            timeout: Duration::from_secs(300),
+            intra_op_threads: 1,
+            graph_optimization_level: "disable",
+        },
+    )
+    .map_err(|error| (3, format!("tensor evaluation failed: {error}")))?;
+    let report_path = output_directory.join("tensor-evaluation.json");
+    let report_bytes = serde_json::to_vec_pretty(&report).map_err(|error| {
+        (
+            3,
+            format!("could not serialize tensor evaluation report: {error}"),
+        )
+    })?;
+    std::fs::write(&report_path, report_bytes).map_err(|error| {
+        (
+            3,
+            format!("could not write tensor evaluation report: {error}"),
+        )
+    })?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&report).map_err(|error| (3, error.to_string()))?
+        );
+    } else {
+        println!("Manifest-backed top-1 evaluation completed");
+        println!(
+            "Dataset: {} ({})",
+            report.dataset_id, report.dataset_partition
+        );
+        println!(
+            "Accuracy: {:.6} ({}/{})",
+            report.top1_accuracy, report.correct_count, report.sample_count
+        );
+        println!(
+            "Latency: {:.6} ms median / {:.6} ms p95",
+            report.benchmark.p50_latency_ms, report.benchmark.p95_latency_ms
+        );
+        println!("Report: {}", report_path.display());
     }
     Ok(())
 }
