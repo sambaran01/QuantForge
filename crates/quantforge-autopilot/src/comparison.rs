@@ -1,10 +1,13 @@
 //! Deterministic candidate evidence validation and latency ranking.
 
 use crate::{ConstraintDecision, Constraints};
+use quantforge_core::store::{ExperimentStore, StoreError};
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 /// Persisted lifecycle state used by candidate comparison reports.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CandidateState {
     Pending,
     Running,
@@ -16,7 +19,8 @@ pub enum CandidateState {
 }
 
 /// Hardware identity captured alongside a benchmark; performance is machine-specific.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct HardwareProfile {
     pub cpu_vendor: String,
     pub cpu_model: String,
@@ -28,7 +32,8 @@ pub struct HardwareProfile {
 }
 
 /// Reproducible settings under which the serial benchmark ran.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct BenchmarkConfiguration {
     pub intra_op_threads: u32,
     pub warmup_count: u32,
@@ -38,7 +43,8 @@ pub struct BenchmarkConfiguration {
 }
 
 /// Full evaluation record consumed by candidate comparison.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct CandidateRecord {
     pub candidate_id: String,
     pub parent_model_id: String,
@@ -57,6 +63,21 @@ pub struct CandidateRecord {
     pub constraint_outcomes: Vec<String>,
     pub rejection_reasons: Vec<String>,
     pub state: CandidateState,
+}
+
+/// Persists the current evidence snapshot for every candidate in an experiment.
+/// The store uses the candidate ID as a stable key, so replaying a comparison pass
+/// updates records deterministically without duplicating rows.
+pub fn persist_candidate_records(
+    store: &ExperimentStore,
+    experiment_id: &str,
+    candidates: &[CandidateRecord],
+) -> Result<(), StoreError> {
+    for candidate in candidates {
+        let record = serde_json::to_value(candidate).map_err(StoreError::Serialization)?;
+        store.save_candidate_record(experiment_id, &candidate.candidate_id, &record)?;
+    }
+    Ok(())
 }
 
 /// Ranking and required finalist work for one comparison pass.
@@ -354,5 +375,42 @@ mod tests {
         let report = compare_candidates(&mut values, Constraints::default(), 0.0);
         assert_eq!(report.selected_candidate_id.as_deref(), Some("feasible"));
         assert_eq!(report.ranked_candidate_ids, ["feasible"]);
+    }
+
+    #[test]
+    fn comparison_records_roundtrip_through_experiment_store() {
+        use quantforge_core::store::{ExperimentSpec, ExperimentStore};
+        use serde_json::json;
+
+        let path = std::env::temp_dir().join(format!(
+            "quantforge-comparison-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ExperimentStore::open(&path).expect("store");
+        store
+            .create(&ExperimentSpec {
+                id: "comparison-run".into(),
+                configuration: json!({"objective":"median_latency"}),
+                source_model_sha256: "a".repeat(64),
+                validation_manifest_sha256: "b".repeat(64),
+                calibration_manifest_sha256: None,
+            })
+            .expect("experiment");
+        let values = vec![candidate("candidate-a", 10.0, 500)];
+        persist_candidate_records(&store, "comparison-run", &values).expect("persist");
+        let decoded: CandidateRecord = serde_json::from_value(
+            store
+                .candidate_records("comparison-run")
+                .expect("load")
+                .remove(0),
+        )
+        .expect("decode");
+        assert_eq!(decoded, values[0]);
+        drop(store);
+        let _ = std::fs::remove_file(path);
     }
 }

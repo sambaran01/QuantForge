@@ -609,6 +609,8 @@ name = "quantforge-autopilot"
 version = "0.1.0"
 dependencies = [
  "quantforge-core",
+ "serde",
+ "serde_json",
  "sha2",
 ]
 

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// A validated input used to create a persisted experiment.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -318,6 +318,78 @@ impl ExperimentStore {
             .map_err(StoreError::Sqlite)
     }
 
+    /// Saves a validated candidate comparison snapshot for an existing experiment.
+    /// Re-saving the same candidate ID replaces its current snapshot atomically.
+    pub fn save_candidate_record(
+        &self,
+        experiment_id: &str,
+        candidate_id: &str,
+        record: &Value,
+    ) -> Result<(), StoreError> {
+        if !valid_store_id(candidate_id)
+            || !record.is_object()
+            || record.get("candidate_id").and_then(Value::as_str) != Some(candidate_id)
+            || !record
+                .get("state")
+                .and_then(Value::as_str)
+                .is_some_and(|state| {
+                    matches!(
+                        state,
+                        "pending"
+                            | "running"
+                            | "validated"
+                            | "feasible"
+                            | "rejected"
+                            | "failed"
+                            | "cancelled"
+                    )
+                })
+        {
+            return Err(StoreError::InvalidCandidateRecord);
+        }
+        let encoded = serde_json::to_string(record).map_err(StoreError::Serialization)?;
+        let timestamp = now_unix_ms()?;
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction().map_err(StoreError::Sqlite)?;
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM experiments WHERE id = ?1)",
+                [experiment_id],
+                |row| row.get(0),
+            )
+            .map_err(StoreError::Sqlite)?;
+        if !exists {
+            return Err(StoreError::UnknownExperiment);
+        }
+        transaction.execute(
+            "INSERT INTO candidate_records (experiment_id, candidate_id, record_json, updated_at_unix_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(experiment_id, candidate_id) DO UPDATE SET record_json = excluded.record_json, updated_at_unix_ms = excluded.updated_at_unix_ms",
+            params![experiment_id, candidate_id, encoded, timestamp],
+        ).map_err(StoreError::Sqlite)?;
+        transaction.commit().map_err(StoreError::Sqlite)
+    }
+
+    /// Loads candidate snapshots in stable candidate ID order.
+    pub fn candidate_records(&self, experiment_id: &str) -> Result<Vec<Value>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT record_json FROM candidate_records WHERE experiment_id = ?1 ORDER BY candidate_id",
+        ).map_err(StoreError::Sqlite)?;
+        let rows = statement
+            .query_map([experiment_id], |row| {
+                let value: String = row.get(0)?;
+                serde_json::from_str(&value).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .map_err(StoreError::Sqlite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::Sqlite)
+    }
+
     /// Verifies a digest-derived object and atomically associates it with one experiment role.
     pub fn attach_artifact(
         &self,
@@ -568,6 +640,20 @@ fn migrate(connection: Connection) -> Result<ExperimentStore, StoreError> {
             )
             .map_err(StoreError::Sqlite)?;
     }
+    if version < 3 {
+        connection.execute_batch(
+            "BEGIN IMMEDIATE;
+            CREATE TABLE candidate_records (
+                experiment_id TEXT NOT NULL REFERENCES experiments(id) ON DELETE CASCADE,
+                candidate_id TEXT NOT NULL CHECK (length(candidate_id) BETWEEN 1 AND 128),
+                record_json TEXT NOT NULL CHECK (json_valid(record_json) AND json_type(record_json) = 'object'),
+                updated_at_unix_ms INTEGER NOT NULL,
+                PRIMARY KEY (experiment_id, candidate_id)
+            );
+            PRAGMA user_version = 3;
+            COMMIT;"
+        ).map_err(StoreError::Sqlite)?;
+    }
     Ok(ExperimentStore {
         connection: Mutex::new(connection),
     })
@@ -653,6 +739,14 @@ fn is_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
+fn valid_store_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
 #[derive(Debug)]
 pub enum StoreError {
     Io(std::io::Error),
@@ -668,6 +762,7 @@ pub enum StoreError {
     ArtifactRoleAlreadyBound,
     CalibrationValidationManifestSame,
     EventDetailsMustBeObject,
+    InvalidCandidateRecord,
     UnknownExperiment,
     InvalidTransition {
         from: ExperimentStatus,
@@ -696,6 +791,7 @@ impl std::fmt::Display for StoreError {
             Self::ArtifactRoleAlreadyBound => f.write_str("artifact role is already bound to another digest for this experiment"),
             Self::CalibrationValidationManifestSame => f.write_str("calibration and validation manifests must have different hashes"),
             Self::EventDetailsMustBeObject => f.write_str("experiment event details must be a JSON object"),
+            Self::InvalidCandidateRecord => f.write_str("candidate record must be an object with a matching candidate_id and supported state"),
             Self::UnknownExperiment => f.write_str("experiment ID does not exist"),
             Self::InvalidTransition { from, to } => write!(f, "experiment cannot transition from {from:?} to {to:?}"),
             Self::UnsupportedSchema(version) => write!(f, "database schema version {version} is newer than supported version {SCHEMA_VERSION}"),
@@ -772,6 +868,52 @@ mod tests {
         assert!(store.list_incomplete().expect("incomplete").is_empty());
         assert_eq!(store.events("run-1").expect("events").len(), 3);
         drop(store);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn candidate_snapshots_roundtrip_upsert_and_require_experiment() {
+        let path = temp_db();
+        let store = ExperimentStore::open(&path).expect("open store");
+        store.create(&spec("run-candidates")).expect("create");
+        let first = json!({"candidate_id":"dynamic-1","state":"validated","latency":12.0});
+        store
+            .save_candidate_record("run-candidates", "dynamic-1", &first)
+            .expect("save");
+        let updated = json!({"candidate_id":"dynamic-1","state":"feasible","latency":10.0});
+        store
+            .save_candidate_record("run-candidates", "dynamic-1", &updated)
+            .expect("upsert");
+        let second = json!({"candidate_id":"static-2","state":"rejected"});
+        store
+            .save_candidate_record("run-candidates", "static-2", &second)
+            .expect("save second");
+        assert_eq!(
+            store.candidate_records("run-candidates").expect("load"),
+            vec![updated, second]
+        );
+        assert!(matches!(
+            store.save_candidate_record(
+                "missing",
+                "id",
+                &json!({"candidate_id":"id","state":"pending"})
+            ),
+            Err(StoreError::UnknownExperiment)
+        ));
+        assert!(matches!(
+            store.save_candidate_record("run-candidates", "different", &first),
+            Err(StoreError::InvalidCandidateRecord)
+        ));
+        drop(store);
+        let reopened = ExperimentStore::open(&path).expect("reopen");
+        assert_eq!(
+            reopened
+                .candidate_records("run-candidates")
+                .expect("persisted")
+                .len(),
+            2
+        );
+        drop(reopened);
         let _ = std::fs::remove_file(path);
     }
 
