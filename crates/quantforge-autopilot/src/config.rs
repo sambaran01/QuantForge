@@ -35,7 +35,7 @@ pub struct OptimizationConfig {
     pub candidate_families: Vec<String>,
     pub time_budget_seconds: u64,
     pub candidate_timeout_seconds: u64,
-    pub intra_op_threads: u32,
+    pub thread_counts: Vec<u32>,
     pub seed: u64,
 }
 
@@ -87,6 +87,7 @@ impl OptimizationConfig {
             "--time-budget",
             "--candidate-timeout",
             "--intra-op-threads",
+            "--thread-counts",
             "--seed",
         ]
         .into_iter()
@@ -119,6 +120,18 @@ impl OptimizationConfig {
                 .copied()
                 .unwrap_or("baseline,static-int8,dynamic-int8"),
         )?;
+        if values.contains_key("--intra-op-threads") && values.contains_key("--thread-counts") {
+            return Err(ConfigError::new(
+                "use only one of --intra-op-threads and --thread-counts",
+            ));
+        }
+        let thread_counts = if let Some(value) = values.get("--thread-counts") {
+            parse_thread_counts(value)?
+        } else if let Some(value) = values.get("--intra-op-threads") {
+            vec![parse_positive_u32(value, "intra-op thread count")?]
+        } else {
+            vec![1]
+        };
         let max_candidates = values.get("--max-candidates").map_or(Ok(40), |value| {
             let count = parse_positive_integer(value, "candidate count")?;
             u32::try_from(count).map_err(|_| ConfigError::new("candidate count is too large"))
@@ -126,6 +139,16 @@ impl OptimizationConfig {
         if candidate_families.len().saturating_sub(1) > max_candidates as usize {
             return Err(ConfigError::new(
                 "--max-candidates is smaller than the explicitly requested candidate families",
+            ));
+        }
+        let configurations = thread_counts
+            .len()
+            .checked_mul(candidate_families.len())
+            .map(|count| count.saturating_sub(1))
+            .ok_or_else(|| ConfigError::new("thread candidate count is too large"))?;
+        if configurations > max_candidates as usize {
+            return Err(ConfigError::new(
+                "--max-candidates is smaller than the requested thread and family configurations",
             ));
         }
         Ok(Self {
@@ -153,11 +176,7 @@ impl OptimizationConfig {
             candidate_timeout_seconds: values
                 .get("--candidate-timeout")
                 .map_or(Ok(600), |value| parse_duration(value))?,
-            intra_op_threads: values.get("--intra-op-threads").map_or(Ok(1), |value| {
-                let count = parse_positive_integer(value, "intra-op thread count")?;
-                u32::try_from(count)
-                    .map_err(|_| ConfigError::new("intra-op thread count is too large"))
-            })?,
+            thread_counts,
             seed: values
                 .get("--seed")
                 .map_or(Ok(42), |value| parse_integer(value, "seed"))?,
@@ -171,6 +190,27 @@ impl OptimizationConfig {
             max_accuracy_loss: f64::from(self.max_accuracy_loss_basis_points) / 10_000.0,
         }
     }
+}
+
+fn parse_positive_u32(value: &str, label: &str) -> Result<u32, ConfigError> {
+    let count = parse_positive_integer(value, label)?;
+    u32::try_from(count).map_err(|_| ConfigError::new(format!("{label} is too large")))
+}
+
+fn parse_thread_counts(value: &str) -> Result<Vec<u32>, ConfigError> {
+    let mut counts = BTreeSet::new();
+    for raw in value.split(',') {
+        let count = parse_positive_u32(raw.trim(), "thread count")?;
+        if !counts.insert(count) {
+            return Err(ConfigError::new(
+                "--thread-counts contains a duplicate count",
+            ));
+        }
+    }
+    if counts.is_empty() {
+        return Err(ConfigError::new("--thread-counts must not be empty"));
+    }
+    Ok(counts.into_iter().collect())
 }
 
 fn parse_candidate_families(value: &str) -> Result<Vec<String>, ConfigError> {
@@ -406,7 +446,7 @@ mod tests {
         );
         assert_eq!(config.time_budget_seconds, 1_800);
         assert_eq!(config.candidate_timeout_seconds, 600);
-        assert_eq!(config.intra_op_threads, 1);
+        assert_eq!(config.thread_counts, [1]);
         assert_eq!(config.seed, 42);
     }
 
@@ -427,7 +467,7 @@ mod tests {
         assert_eq!(config.max_candidates, 12);
         assert_eq!(config.time_budget_seconds, 7_200);
         assert_eq!(config.candidate_timeout_seconds, 900);
-        assert_eq!(config.intra_op_threads, 6);
+        assert_eq!(config.thread_counts, [6]);
         assert_eq!(config.seed, 7);
     }
 
@@ -503,6 +543,27 @@ mod tests {
         );
         set_option(&mut args, "--max-candidates", "1");
         assert!(OptimizationConfig::parse_args(&args).is_err());
+    }
+
+    #[test]
+    fn thread_count_sweep_is_positive_unique_and_deterministically_sorted() {
+        let mut args = base_args();
+        set_option(&mut args, "--thread-counts", "4,1,2");
+        let config = OptimizationConfig::parse_args(&args).expect("valid thread sweep");
+        assert_eq!(config.thread_counts, [1, 2, 4]);
+        set_option(&mut args, "--max-candidates", "4");
+        assert!(OptimizationConfig::parse_args(&args).is_err());
+
+        for value in ["", "1,0", "1,1", "1,4294967296"] {
+            let mut invalid = base_args();
+            set_option(&mut invalid, "--thread-counts", value);
+            assert!(OptimizationConfig::parse_args(&invalid).is_err(), "{value}");
+        }
+
+        let mut conflicting = base_args();
+        set_option(&mut conflicting, "--thread-counts", "1,2");
+        set_option(&mut conflicting, "--intra-op-threads", "1");
+        assert!(OptimizationConfig::parse_args(&conflicting).is_err());
     }
 
     #[test]

@@ -126,6 +126,7 @@ Optimize options:
   --time-budget DURATION     Default 30m; units s, m, h
   --candidate-timeout DURATION Default 10m per candidate worker stage
   --intra-op-threads COUNT   Default 1; cannot exceed detected logical processors
+  --thread-counts LIST       Serial sweep, for example 1,2,4; sorted and deduplicated
   --seed INTEGER             Default 42");
             ExitCode::SUCCESS
         }
@@ -311,12 +312,16 @@ fn optimization_pipeline(
     };
     use quantforge_core::store::{ExperimentSpec, ExperimentStatus};
     let detected_hardware = quantforge_core::hardware::detect();
-    if config.intra_op_threads > detected_hardware.logical_processors {
+    if let Some(unsupported) = config
+        .thread_counts
+        .iter()
+        .find(|threads| **threads > detected_hardware.logical_processors)
+    {
         return Err((
             2,
             format!(
-                "--intra-op-threads {} exceeds the detected {} logical processors",
-                config.intra_op_threads, detected_hardware.logical_processors
+                "thread count {unsupported} exceeds the detected {} logical processors",
+                detected_hardware.logical_processors
             ),
         ));
     }
@@ -405,7 +410,7 @@ fn optimization_pipeline(
     );
     let experiment = store.create(&ExperimentSpec {
         id: experiment_id.clone(),
-        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-family-order-v1","candidate_families":config.candidate_families,"intra_op_threads":config.intra_op_threads,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
+        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-thread-family-grid-v1","candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
         source_model_sha256: source_artifact.sha256.clone(), validation_manifest_sha256: validation_hash.clone(), calibration_manifest_sha256: Some(calibration_hash.clone()),
     }).map_err(|error| (3, format!("could not create experiment: {error}")))?;
     store
@@ -434,7 +439,7 @@ fn optimization_pipeline(
             quantforge_core::evaluation::EvaluationControl {
                 cancellation,
                 timeout: baseline_timeout,
-                intra_op_threads: config.intra_op_threads as usize,
+                intra_op_threads: config.thread_counts[0] as usize,
             },
         )
         .map_err(|error| (3, format!("baseline evaluation failed: {error}")))?;
@@ -479,7 +484,9 @@ fn optimization_pipeline(
         let mut records = vec![CandidateRecord {
             candidate_id: "baseline".into(),
             parent_model_id: "baseline".into(),
-            transformation_configuration: "{}".into(),
+            transformation_configuration:
+                serde_json::json!({"benchmark_intra_op_threads":config.thread_counts[0]})
+                    .to_string(),
             artifact_sha256: Some(baseline.model_sha256.clone()),
             artifact_bytes: Some(baseline.onnx_file_bytes + baseline.external_tensor_data_bytes),
             artifact_size_complete: baseline.artifact_size_complete,
@@ -496,6 +503,28 @@ fn optimization_pipeline(
             rejection_reasons: Vec::new(),
             state: CandidateState::Validated,
         }];
+        let baseline_variants = measure_thread_variants(
+            &records[0],
+            &config.thread_counts[1..],
+            cancellation,
+            &benchmark,
+            &hardware,
+            |threads| {
+                quantforge_core::evaluation::evaluate_uci_optdigits_top1_controlled(
+                    &model,
+                    &dataset,
+                    &preprocessing,
+                    &native,
+                    &cwd,
+                    quantforge_core::evaluation::EvaluationControl {
+                        cancellation,
+                        timeout: remaining_duration(started, config.time_budget_seconds),
+                        intra_op_threads: threads as usize,
+                    },
+                )
+            },
+        );
+        records.extend(baseline_variants);
         persist_candidate_records(&store, &experiment.id, &records)
             .map_err(|error| (3, error.to_string()))?;
         let base_report_path = output.join("baseline.json");
@@ -558,6 +587,10 @@ fn optimization_pipeline(
                 .canonicalize()
                 .map_err(|error| (3, error.to_string()))?;
             candidate.state = CandidateState::Running;
+            candidate.transformation_configuration = thread_configuration(
+                &candidate.transformation_configuration,
+                config.thread_counts[0],
+            );
             records[static_index] = candidate.clone();
             persist_candidate_records(&store, &experiment.id, &records)
                 .map_err(|error| (3, error.to_string()))?;
@@ -648,7 +681,7 @@ fn optimization_pipeline(
                                     config.time_budget_seconds,
                                     config.candidate_timeout_seconds,
                                 ),
-                                intra_op_threads: config.intra_op_threads as usize,
+                                intra_op_threads: config.thread_counts[0] as usize,
                             },
                         ) {
                             Ok(report) => {
@@ -746,6 +779,36 @@ fn optimization_pipeline(
                 }
             }
             records[static_index] = candidate.clone();
+            if let Some(candidate_model) = candidate_model_path.as_deref() {
+                let variants = measure_thread_variants(
+                    &records[static_index],
+                    &config.thread_counts[1..],
+                    cancellation,
+                    &benchmark,
+                    &hardware,
+                    |threads| {
+                        quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
+                            candidate_model,
+                            &model,
+                            &dataset,
+                            &preprocessing,
+                            &native,
+                            &cwd,
+                            quantforge_core::evaluation::EvaluationControl {
+                                cancellation,
+                                timeout: remaining_candidate_duration(
+                                    candidate_started,
+                                    started,
+                                    config.time_budget_seconds,
+                                    config.candidate_timeout_seconds,
+                                ),
+                                intra_op_threads: threads as usize,
+                            },
+                        )
+                    },
+                );
+                records.extend(variants);
+            }
             persist_candidate_records(&store, &experiment.id, &records)
                 .map_err(|error| (3, error.to_string()))?;
             store.record_event(&experiment.id, &serde_json::json!({"candidate_id":candidate_id,"stage":format!("{:?}",records[static_index].state).to_lowercase(),"reasons":records[static_index].rejection_reasons})).map_err(|error| (3, error.to_string()))?;
@@ -862,7 +925,7 @@ fn optimization_pipeline(
                                     config.time_budget_seconds,
                                     config.candidate_timeout_seconds,
                                 ),
-                                intra_op_threads: config.intra_op_threads as usize,
+                                intra_op_threads: config.thread_counts[0] as usize,
                             },
                         ) {
                             Ok(report) => {
@@ -968,6 +1031,40 @@ fn optimization_pipeline(
                     }
                 }
             }
+            dynamic_candidate.transformation_configuration = thread_configuration(
+                &dynamic_candidate.transformation_configuration,
+                config.thread_counts[0],
+            );
+            if let Some(candidate_model) = dynamic_candidate_model_path.as_deref() {
+                let variants = measure_thread_variants(
+                    &dynamic_candidate,
+                    &config.thread_counts[1..],
+                    cancellation,
+                    &benchmark,
+                    &hardware,
+                    |threads| {
+                        quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
+                            candidate_model,
+                            &model,
+                            &dataset,
+                            &preprocessing,
+                            &native,
+                            &cwd,
+                            quantforge_core::evaluation::EvaluationControl {
+                                cancellation,
+                                timeout: remaining_candidate_duration(
+                                    candidate_started,
+                                    started,
+                                    config.time_budget_seconds,
+                                    config.candidate_timeout_seconds,
+                                ),
+                                intra_op_threads: threads as usize,
+                            },
+                        )
+                    },
+                );
+                records.extend(variants);
+            }
             records[dynamic_index] = dynamic_candidate.clone();
             persist_candidate_records(&store, &experiment.id, &records)
                 .map_err(|error| (3, error.to_string()))?;
@@ -987,6 +1084,12 @@ fn optimization_pipeline(
                 else {
                     continue;
                 };
+                let finalist_threads = records[record_index]
+                    .benchmark_configuration
+                    .as_ref()
+                    .map_or(config.thread_counts[0] as usize, |configuration| {
+                        configuration.intra_op_threads as usize
+                    });
                 let mut medians = Vec::new();
                 let mut p95s = Vec::new();
                 let mut extra_samples = 0_usize;
@@ -994,7 +1097,7 @@ fn optimization_pipeline(
                 let mut remeasurement_error = None;
                 let candidate_started = Instant::now();
                 for _ in 0..3 {
-                    let measured = if finalist_id == "baseline" {
+                    let measured = if finalist_id.starts_with("baseline") {
                         quantforge_core::evaluation::evaluate_uci_optdigits_top1_controlled(
                             &model,
                             &dataset,
@@ -1004,10 +1107,10 @@ fn optimization_pipeline(
                             quantforge_core::evaluation::EvaluationControl {
                                 cancellation,
                                 timeout: remaining_duration(started, config.time_budget_seconds),
-                                intra_op_threads: config.intra_op_threads as usize,
+                                intra_op_threads: finalist_threads,
                             },
                         )
-                    } else if finalist_id == "static-int8-qdq-minmax" {
+                    } else if finalist_id.starts_with("static-int8") {
                         if let Some(candidate_model) = &candidate_model_path {
                             quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
                                 candidate_model,
@@ -1024,7 +1127,7 @@ fn optimization_pipeline(
                                         config.time_budget_seconds,
                                         config.candidate_timeout_seconds,
                                     ),
-                                    intra_op_threads: config.intra_op_threads as usize,
+                                    intra_op_threads: finalist_threads,
                                 },
                             )
                         } else {
@@ -1048,7 +1151,7 @@ fn optimization_pipeline(
                                     config.time_budget_seconds,
                                     config.candidate_timeout_seconds,
                                 ),
-                                intra_op_threads: config.intra_op_threads as usize,
+                                intra_op_threads: finalist_threads,
                             },
                         )
                     } else {
@@ -1099,7 +1202,7 @@ fn optimization_pipeline(
         persist_candidate_records(&store, &experiment.id, &records)
             .map_err(|error| (3, error.to_string()))?;
         Ok(
-            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"workflow":workflow,"search_strategy":"deterministic-family-order-v1","candidate_families":config.candidate_families,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"intra_op_threads":config.intra_op_threads,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
+            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"workflow":workflow,"search_strategy":"deterministic-thread-family-grid-v1","candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
         )
     })();
     if started.elapsed() >= Duration::from_secs(config.time_budget_seconds) {
@@ -1227,6 +1330,117 @@ fn remaining_candidate_duration(
         candidate_started,
         candidate_budget_seconds,
     ))
+}
+
+fn measure_thread_variants<E, B, H>(
+    base: &quantforge_autopilot::comparison::CandidateRecord,
+    thread_counts: &[u32],
+    cancellation: &quantforge_core::worker::CancellationToken,
+    benchmark: &B,
+    hardware: &H,
+    mut evaluate: E,
+) -> Vec<quantforge_autopilot::comparison::CandidateRecord>
+where
+    E: FnMut(
+        u32,
+    ) -> Result<
+        quantforge_core::evaluation::Top1Report,
+        quantforge_core::evaluation::EvaluationError,
+    >,
+    B: Fn(
+        &quantforge_core::evaluation::Top1Report,
+    ) -> quantforge_autopilot::comparison::BenchmarkConfiguration,
+    H: Fn(
+        &quantforge_core::evaluation::Top1Report,
+    ) -> quantforge_autopilot::comparison::HardwareProfile,
+{
+    use quantforge_autopilot::comparison::CandidateState;
+
+    thread_counts
+        .iter()
+        .copied()
+        .map(|threads| {
+            let mut variant = base.clone();
+            variant.candidate_id = format!("{}-threads-{threads}", base.candidate_id);
+            variant.transformation_configuration =
+                thread_configuration(&base.transformation_configuration, threads);
+            variant.constraint_outcomes.clear();
+            variant.rejection_reasons.clear();
+            variant.finalist_remeasurement_count = 0;
+            match if cancellation.is_cancelled() {
+                None
+            } else {
+                Some(evaluate(threads))
+            } {
+                Some(Ok(report)) => {
+                    variant.artifact_sha256 = Some(report.model_sha256.clone());
+                    variant.artifact_bytes =
+                        Some(report.onnx_file_bytes + report.external_tensor_data_bytes);
+                    variant.artifact_size_complete = report.artifact_size_complete;
+                    variant.accuracy = Some(report.top1_accuracy);
+                    variant.accuracy_degradation = variant
+                        .baseline_accuracy
+                        .map(|baseline| baseline - report.top1_accuracy);
+                    variant.median_latency_us = Some(report.benchmark.p50_latency_ms * 1000.0);
+                    variant.p95_latency_us = Some(report.benchmark.p95_latency_ms * 1000.0);
+                    variant.benchmark_sample_count = Some(report.benchmark.sample_count);
+                    variant.benchmark_configuration = Some(benchmark(&report));
+                    variant.hardware_profile = Some(hardware(&report));
+                    variant.state = CandidateState::Validated;
+                }
+                Some(Err(error)) => {
+                    let worker_timed_out = matches!(
+                        error,
+                        quantforge_core::evaluation::EvaluationError::Worker(
+                            quantforge_core::worker::ProtocolWorkerError::Terminated(
+                                quantforge_core::worker::WorkerTermination::TimedOut
+                            )
+                        )
+                    );
+                    variant.state = classify_candidate_error(cancellation, worker_timed_out);
+                    variant.accuracy = None;
+                    variant.accuracy_degradation = None;
+                    variant.median_latency_us = None;
+                    variant.p95_latency_us = None;
+                    variant.benchmark_sample_count = None;
+                    variant.benchmark_configuration = None;
+                    variant.hardware_profile = None;
+                    variant
+                        .rejection_reasons
+                        .push(format!("thread configuration evaluation failed: {error}"));
+                }
+                None => {
+                    variant.state = interrupted_candidate_state(cancellation);
+                    variant.accuracy = None;
+                    variant.accuracy_degradation = None;
+                    variant.median_latency_us = None;
+                    variant.p95_latency_us = None;
+                    variant.benchmark_sample_count = None;
+                    variant.benchmark_configuration = None;
+                    variant.hardware_profile = None;
+                    variant
+                        .rejection_reasons
+                        .push(interruption_reason(cancellation));
+                }
+            }
+            variant
+        })
+        .collect()
+}
+
+fn thread_configuration(configuration: &str, threads: u32) -> String {
+    let mut value = serde_json::from_str::<serde_json::Value>(configuration)
+        .unwrap_or_else(|_| serde_json::json!({}));
+    if !value.is_object() {
+        value = serde_json::json!({"transformation":value});
+    }
+    if let Some(object) = value.as_object_mut() {
+        object.insert(
+            "benchmark_intra_op_threads".into(),
+            serde_json::json!(threads),
+        );
+    }
+    value.to_string()
 }
 
 fn interrupted_candidate_state(
