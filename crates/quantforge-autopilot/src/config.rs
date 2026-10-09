@@ -36,7 +36,7 @@ pub struct OptimizationConfig {
     pub time_budget_seconds: u64,
     pub candidate_timeout_seconds: u64,
     pub thread_counts: Vec<u32>,
-    pub graph_optimization_level: String,
+    pub graph_optimization_levels: Vec<String>,
     pub seed: u64,
 }
 
@@ -90,6 +90,7 @@ impl OptimizationConfig {
             "--intra-op-threads",
             "--thread-counts",
             "--graph-optimization-level",
+            "--graph-optimization-levels",
             "--seed",
         ]
         .into_iter()
@@ -134,16 +135,28 @@ impl OptimizationConfig {
         } else {
             vec![1]
         };
-        let graph_optimization_level = values
-            .get("--graph-optimization-level")
-            .copied()
-            .unwrap_or("disable")
-            .to_owned();
-        if !["disable", "basic", "extended", "all"].contains(&graph_optimization_level.as_str()) {
+        if values.contains_key("--graph-optimization-level")
+            && values.contains_key("--graph-optimization-levels")
+        {
             return Err(ConfigError::new(
-                "--graph-optimization-level must be disable, basic, extended, or all",
+                "use only one of --graph-optimization-level and --graph-optimization-levels",
             ));
         }
+        if values
+            .get("--graph-optimization-level")
+            .is_some_and(|value| value.contains(','))
+        {
+            return Err(ConfigError::new(
+                "--graph-optimization-level accepts one value; use --graph-optimization-levels for a list",
+            ));
+        }
+        let graph_optimization_levels = parse_graph_optimization_levels(
+            values
+                .get("--graph-optimization-levels")
+                .or_else(|| values.get("--graph-optimization-level"))
+                .copied()
+                .unwrap_or("disable"),
+        )?;
         let max_candidates = values.get("--max-candidates").map_or(Ok(40), |value| {
             let count = parse_positive_integer(value, "candidate count")?;
             u32::try_from(count).map_err(|_| ConfigError::new("candidate count is too large"))
@@ -155,12 +168,13 @@ impl OptimizationConfig {
         }
         let configurations = thread_counts
             .len()
-            .checked_mul(candidate_families.len())
+            .checked_mul(graph_optimization_levels.len())
+            .and_then(|count| count.checked_mul(candidate_families.len()))
             .map(|count| count.saturating_sub(1))
             .ok_or_else(|| ConfigError::new("thread candidate count is too large"))?;
         if configurations > max_candidates as usize {
             return Err(ConfigError::new(
-                "--max-candidates is smaller than the requested thread and family configurations",
+                "--max-candidates is smaller than the requested thread, graph-level, and family configurations",
             ));
         }
         Ok(Self {
@@ -189,7 +203,7 @@ impl OptimizationConfig {
                 .get("--candidate-timeout")
                 .map_or(Ok(600), |value| parse_duration(value))?,
             thread_counts,
-            graph_optimization_level,
+            graph_optimization_levels,
             seed: values
                 .get("--seed")
                 .map_or(Ok(42), |value| parse_integer(value, "seed"))?,
@@ -203,6 +217,33 @@ impl OptimizationConfig {
             max_accuracy_loss: f64::from(self.max_accuracy_loss_basis_points) / 10_000.0,
         }
     }
+}
+
+fn parse_graph_optimization_levels(value: &str) -> Result<Vec<String>, ConfigError> {
+    let requested: BTreeSet<&str> = value.split(',').map(str::trim).collect();
+    if requested.is_empty() || requested.contains("") {
+        return Err(ConfigError::new(
+            "--graph-optimization-levels must contain at least one level",
+        ));
+    }
+    if requested
+        .iter()
+        .any(|level| !["disable", "basic", "extended", "all"].contains(level))
+    {
+        return Err(ConfigError::new(
+            "supported graph optimization levels are disable, basic, extended, and all",
+        ));
+    }
+    if requested.len() != value.split(',').count() {
+        return Err(ConfigError::new(
+            "--graph-optimization-levels contains a duplicate level",
+        ));
+    }
+    Ok(["disable", "basic", "extended", "all"]
+        .into_iter()
+        .filter(|level| requested.contains(level))
+        .map(str::to_owned)
+        .collect())
 }
 
 fn parse_positive_u32(value: &str, label: &str) -> Result<u32, ConfigError> {
@@ -460,7 +501,7 @@ mod tests {
         assert_eq!(config.time_budget_seconds, 1_800);
         assert_eq!(config.candidate_timeout_seconds, 600);
         assert_eq!(config.thread_counts, [1]);
-        assert_eq!(config.graph_optimization_level, "disable");
+        assert_eq!(config.graph_optimization_levels, ["disable"]);
         assert_eq!(config.seed, 42);
     }
 
@@ -483,7 +524,7 @@ mod tests {
         assert_eq!(config.time_budget_seconds, 7_200);
         assert_eq!(config.candidate_timeout_seconds, 900);
         assert_eq!(config.thread_counts, [6]);
-        assert_eq!(config.graph_optimization_level, "extended");
+        assert_eq!(config.graph_optimization_levels, ["extended"]);
         assert_eq!(config.seed, 7);
     }
 
@@ -513,6 +554,31 @@ mod tests {
                 "unexpectedly accepted graph level {unsupported:?}"
             );
         }
+    }
+
+    #[test]
+    fn graph_levels_are_canonical_unique_and_included_in_candidate_budget() {
+        let mut args = base_args();
+        set_option(
+            &mut args,
+            "--graph-optimization-levels",
+            "all,disable,extended",
+        );
+        set_option(&mut args, "--thread-counts", "2,1");
+        set_option(&mut args, "--max-candidates", "17");
+        let config = OptimizationConfig::parse_args(&args).expect("valid grid");
+        assert_eq!(
+            config.graph_optimization_levels,
+            ["disable", "extended", "all"]
+        );
+        set_option(&mut args, "--max-candidates", "16");
+        assert!(OptimizationConfig::parse_args(&args).is_err());
+
+        let mut duplicate = base_args();
+        set_option(&mut duplicate, "--graph-optimization-levels", "all,all");
+        assert!(OptimizationConfig::parse_args(&duplicate).is_err());
+        set_option(&mut duplicate, "--graph-optimization-level", "basic");
+        assert!(OptimizationConfig::parse_args(&duplicate).is_err());
     }
 
     #[test]

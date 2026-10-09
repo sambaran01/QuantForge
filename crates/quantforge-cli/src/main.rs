@@ -127,7 +127,8 @@ Optimize options:
   --candidate-timeout DURATION Default 10m per candidate worker stage
   --intra-op-threads COUNT   Default 1; cannot exceed detected logical processors
   --thread-counts LIST       Serial sweep, for example 1,2,4; sorted and deduplicated
-  --graph-optimization-level LEVEL  disable, basic, extended, or all (default disable)
+  --graph-optimization-level LEVEL  Single graph level; compatibility option
+  --graph-optimization-levels LIST  Deterministic search, for example disable,basic,extended,all
   --seed INTEGER             Default 42");
             ExitCode::SUCCESS
         }
@@ -411,7 +412,7 @@ fn optimization_pipeline(
     );
     let experiment = store.create(&ExperimentSpec {
         id: experiment_id.clone(),
-        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-thread-family-grid-v1","candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_level":config.graph_optimization_level,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
+        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-runtime-family-grid-v2","candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
         source_model_sha256: source_artifact.sha256.clone(), validation_manifest_sha256: validation_hash.clone(), calibration_manifest_sha256: Some(calibration_hash.clone()),
     }).map_err(|error| (3, format!("could not create experiment: {error}")))?;
     store
@@ -441,7 +442,7 @@ fn optimization_pipeline(
                 cancellation,
                 timeout: baseline_timeout,
                 intra_op_threads: config.thread_counts[0] as usize,
-                graph_optimization_level: &config.graph_optimization_level,
+                graph_optimization_level: &config.graph_optimization_levels[0],
             },
         )
         .map_err(|error| (3, format!("baseline evaluation failed: {error}")))?;
@@ -492,7 +493,7 @@ fn optimization_pipeline(
             candidate_id: "baseline".into(),
             parent_model_id: "baseline".into(),
             transformation_configuration:
-                serde_json::json!({"benchmark_intra_op_threads":config.thread_counts[0],"graph_optimization_level":config.graph_optimization_level})
+                serde_json::json!({"benchmark_intra_op_threads":config.thread_counts[0],"graph_optimization_level":config.graph_optimization_levels[0]})
                     .to_string(),
             artifact_sha256: Some(baseline.model_sha256.clone()),
             artifact_bytes: Some(baseline.onnx_file_bytes + baseline.external_tensor_data_bytes),
@@ -510,13 +511,14 @@ fn optimization_pipeline(
             rejection_reasons: Vec::new(),
             state: CandidateState::Validated,
         }];
-        let baseline_variants = measure_thread_variants(
+        let baseline_variants = measure_configuration_variants(
             &records[0],
-            &config.thread_counts[1..],
+            &config.thread_counts,
+            &config.graph_optimization_levels,
             cancellation,
             &benchmark,
             &hardware,
-            |threads| {
+            |threads, graph_level| {
                 quantforge_core::evaluation::evaluate_uci_optdigits_top1_controlled(
                     &model,
                     &dataset,
@@ -527,7 +529,7 @@ fn optimization_pipeline(
                         cancellation,
                         timeout: remaining_duration(started, config.time_budget_seconds),
                         intra_op_threads: threads as usize,
-                        graph_optimization_level: &config.graph_optimization_level,
+                        graph_optimization_level: graph_level,
                     },
                 )
             },
@@ -557,7 +559,7 @@ fn optimization_pipeline(
         {
             let candidate_started = Instant::now();
             let candidate_id = "static-int8-qdq-minmax".to_owned();
-            let mut transformation = serde_json::json!({"method":"static_int8","quant_format":"QDQ","calibration_method":"MinMax","per_channel":false,"reduce_range":false,"op_types_to_quantize":["MatMul","Gemm"],"graph_optimization_level":config.graph_optimization_level});
+            let mut transformation = serde_json::json!({"method":"static_int8","quant_format":"QDQ","calibration_method":"MinMax","per_channel":false,"reduce_range":false,"op_types_to_quantize":["MatMul","Gemm"]});
             let mut candidate = CandidateRecord {
                 candidate_id: candidate_id.clone(),
                 parent_model_id: source_artifact.sha256.clone(),
@@ -598,6 +600,7 @@ fn optimization_pipeline(
             candidate.transformation_configuration = thread_configuration(
                 &candidate.transformation_configuration,
                 config.thread_counts[0],
+                &config.graph_optimization_levels[0],
             );
             records[static_index] = candidate.clone();
             persist_candidate_records(&store, &experiment.id, &records)
@@ -690,7 +693,7 @@ fn optimization_pipeline(
                                     config.candidate_timeout_seconds,
                                 ),
                                 intra_op_threads: config.thread_counts[0] as usize,
-                graph_optimization_level: &config.graph_optimization_level,
+                graph_optimization_level: &config.graph_optimization_levels[0],
                             },
                         ) {
                             Ok(report) => {
@@ -789,13 +792,14 @@ fn optimization_pipeline(
             }
             records[static_index] = candidate.clone();
             if let Some(candidate_model) = candidate_model_path.as_deref() {
-                let variants = measure_thread_variants(
+                let variants = measure_configuration_variants(
                     &records[static_index],
-                    &config.thread_counts[1..],
+                    &config.thread_counts,
+                    &config.graph_optimization_levels,
                     cancellation,
                     &benchmark,
                     &hardware,
-                    |threads| {
+                    |threads, graph_level| {
                         quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
                             candidate_model,
                             &model,
@@ -812,7 +816,7 @@ fn optimization_pipeline(
                                     config.candidate_timeout_seconds,
                                 ),
                                 intra_op_threads: threads as usize,
-                graph_optimization_level: &config.graph_optimization_level,
+                                graph_optimization_level: graph_level,
                             },
                         )
                     },
@@ -838,7 +842,7 @@ fn optimization_pipeline(
             let dynamic_dir = dynamic_dir
                 .canonicalize()
                 .map_err(|error| (3, error.to_string()))?;
-            let mut dynamic_transformation = serde_json::json!({"method":"dynamic_int8","per_channel":false,"reduce_range":false,"op_types_to_quantize":["MatMul","Gemm"],"graph_optimization_level":config.graph_optimization_level});
+            let mut dynamic_transformation = serde_json::json!({"method":"dynamic_int8","per_channel":false,"reduce_range":false,"op_types_to_quantize":["MatMul","Gemm"]});
             let mut dynamic_candidate = CandidateRecord {
                 candidate_id: dynamic_id.clone(),
                 parent_model_id: source_artifact.sha256.clone(),
@@ -936,7 +940,7 @@ fn optimization_pipeline(
                                     config.candidate_timeout_seconds,
                                 ),
                                 intra_op_threads: config.thread_counts[0] as usize,
-                graph_optimization_level: &config.graph_optimization_level,
+                graph_optimization_level: &config.graph_optimization_levels[0],
                             },
                         ) {
                             Ok(report) => {
@@ -1045,15 +1049,17 @@ fn optimization_pipeline(
             dynamic_candidate.transformation_configuration = thread_configuration(
                 &dynamic_candidate.transformation_configuration,
                 config.thread_counts[0],
+                &config.graph_optimization_levels[0],
             );
             if let Some(candidate_model) = dynamic_candidate_model_path.as_deref() {
-                let variants = measure_thread_variants(
+                let variants = measure_configuration_variants(
                     &dynamic_candidate,
-                    &config.thread_counts[1..],
+                    &config.thread_counts,
+                    &config.graph_optimization_levels,
                     cancellation,
                     &benchmark,
                     &hardware,
-                    |threads| {
+                    |threads, graph_level| {
                         quantforge_core::evaluation::evaluate_uci_optdigits_candidate_top1_controlled(
                             candidate_model,
                             &model,
@@ -1070,7 +1076,7 @@ fn optimization_pipeline(
                                     config.candidate_timeout_seconds,
                                 ),
                                 intra_op_threads: threads as usize,
-                graph_optimization_level: &config.graph_optimization_level,
+                                graph_optimization_level: graph_level,
                             },
                         )
                     },
@@ -1102,6 +1108,13 @@ fn optimization_pipeline(
                     .map_or(config.thread_counts[0] as usize, |configuration| {
                         configuration.intra_op_threads as usize
                     });
+                let finalist_graph_level = records[record_index]
+                    .benchmark_configuration
+                    .as_ref()
+                    .map_or(
+                        config.graph_optimization_levels[0].as_str(),
+                        |configuration| configuration.graph_optimization_level.as_str(),
+                    );
                 let mut medians = Vec::new();
                 let mut p95s = Vec::new();
                 let mut extra_samples = 0_usize;
@@ -1120,7 +1133,7 @@ fn optimization_pipeline(
                                 cancellation,
                                 timeout: remaining_duration(started, config.time_budget_seconds),
                                 intra_op_threads: finalist_threads,
-                                graph_optimization_level: &config.graph_optimization_level,
+                                graph_optimization_level: finalist_graph_level,
                             },
                         )
                     } else if finalist_id.starts_with("static-int8") {
@@ -1141,7 +1154,7 @@ fn optimization_pipeline(
                                         config.candidate_timeout_seconds,
                                     ),
                                     intra_op_threads: finalist_threads,
-                graph_optimization_level: &config.graph_optimization_level,
+                                    graph_optimization_level: finalist_graph_level,
                                 },
                             )
                         } else {
@@ -1166,7 +1179,7 @@ fn optimization_pipeline(
                                     config.candidate_timeout_seconds,
                                 ),
                                 intra_op_threads: finalist_threads,
-                graph_optimization_level: &config.graph_optimization_level,
+                                graph_optimization_level: finalist_graph_level,
                             },
                         )
                     } else {
@@ -1217,7 +1230,7 @@ fn optimization_pipeline(
         persist_candidate_records(&store, &experiment.id, &records)
             .map_err(|error| (3, error.to_string()))?;
         Ok(
-            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"workflow":workflow,"search_strategy":"deterministic-thread-family-grid-v1","candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
+            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"workflow":workflow,"search_strategy":"deterministic-runtime-family-grid-v2","candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
         )
     })();
     if started.elapsed() >= Duration::from_secs(config.time_budget_seconds) {
@@ -1347,9 +1360,10 @@ fn remaining_candidate_duration(
     ))
 }
 
-fn measure_thread_variants<E, B, H>(
+fn measure_configuration_variants<E, B, H>(
     base: &quantforge_autopilot::comparison::CandidateRecord,
     thread_counts: &[u32],
+    graph_levels: &[String],
     cancellation: &quantforge_core::worker::CancellationToken,
     benchmark: &B,
     hardware: &H,
@@ -1358,6 +1372,7 @@ fn measure_thread_variants<E, B, H>(
 where
     E: FnMut(
         u32,
+        &str,
     ) -> Result<
         quantforge_core::evaluation::Top1Report,
         quantforge_core::evaluation::EvaluationError,
@@ -1371,21 +1386,38 @@ where
 {
     use quantforge_autopilot::comparison::CandidateState;
 
+    let base_threads = base
+        .benchmark_configuration
+        .as_ref()
+        .map_or(thread_counts[0], |configuration| {
+            configuration.intra_op_threads
+        });
+    let base_graph_level = base
+        .benchmark_configuration
+        .as_ref()
+        .map_or(graph_levels[0].as_str(), |configuration| {
+            configuration.graph_optimization_level.as_str()
+        });
     thread_counts
         .iter()
         .copied()
-        .map(|threads| {
+        .flat_map(|threads| graph_levels.iter().map(move |level| (threads, level)))
+        .filter(|(threads, level)| *threads != base_threads || level.as_str() != base_graph_level)
+        .map(|(threads, graph_level)| {
             let mut variant = base.clone();
-            variant.candidate_id = format!("{}-threads-{threads}", base.candidate_id);
+            variant.candidate_id = format!(
+                "{}-threads-{threads}-graph-{graph_level}",
+                base.candidate_id
+            );
             variant.transformation_configuration =
-                thread_configuration(&base.transformation_configuration, threads);
+                thread_configuration(&base.transformation_configuration, threads, graph_level);
             variant.constraint_outcomes.clear();
             variant.rejection_reasons.clear();
             variant.finalist_remeasurement_count = 0;
             match if cancellation.is_cancelled() {
                 None
             } else {
-                Some(evaluate(threads))
+                Some(evaluate(threads, graph_level))
             } {
                 Some(Ok(report)) => {
                     variant.artifact_sha256 = Some(report.model_sha256.clone());
@@ -1443,7 +1475,7 @@ where
         .collect()
 }
 
-fn thread_configuration(configuration: &str, threads: u32) -> String {
+fn thread_configuration(configuration: &str, threads: u32, graph_level: &str) -> String {
     let mut value = serde_json::from_str::<serde_json::Value>(configuration)
         .unwrap_or_else(|_| serde_json::json!({}));
     if !value.is_object() {
@@ -1453,6 +1485,10 @@ fn thread_configuration(configuration: &str, threads: u32) -> String {
         object.insert(
             "benchmark_intra_op_threads".into(),
             serde_json::json!(threads),
+        );
+        object.insert(
+            "graph_optimization_level".into(),
+            serde_json::json!(graph_level),
         );
     }
     value.to_string()
