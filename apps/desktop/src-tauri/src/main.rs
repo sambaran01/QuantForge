@@ -107,27 +107,61 @@ fn canonical_file(path: &str, label: &str) -> Result<PathBuf, String> {
 }
 
 fn cli_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let current_executable = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.canonicalize().ok());
     if let Some(override_path) = std::env::var_os("QUANTFORGE_CLI_PATH") {
         let path = PathBuf::from(override_path)
             .canonicalize()
             .map_err(|error| format!("could not resolve QUANTFORGE_CLI_PATH: {error}"))?;
-        return Ok(path);
+        return validate_cli_candidate(path, current_executable.as_deref());
     }
     if let Ok(resources) = app.path().resource_dir() {
-        for name in ["quantforge-cli.exe", "quantforge.exe"] {
-            let candidate = resources.join(name);
+        // A portable layout keeps Tauri's resources in a subdirectory, while a
+        // bundled install exposes its resource directory directly. Never probe
+        // `quantforge.exe`: Windows treats it as the same filename as the GUI's
+        // `QuantForge.exe`, which recursively launched the desktop app on IPC.
+        for candidate in [
+            resources.join("quantforge-cli.exe"),
+            resources.join("resources").join("quantforge-cli.exe"),
+        ] {
             if candidate.is_file() {
-                return Ok(candidate);
+                return validate_cli_candidate(candidate, current_executable.as_deref());
             }
         }
     }
-    let development_binary = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../../target/release/quantforge.exe")
-        .canonicalize()
-        .map_err(|_| {
-            "QuantForge CLI was not found; set QUANTFORGE_CLI_PATH for development".to_owned()
-        })?;
-    Ok(development_binary)
+    #[cfg(debug_assertions)]
+    {
+        let development_binary = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../target/release/quantforge.exe")
+            .canonicalize()
+            .map_err(|_| {
+                "QuantForge CLI was not found; set QUANTFORGE_CLI_PATH for development".to_owned()
+            })?;
+        validate_cli_candidate(development_binary, current_executable.as_deref())
+    }
+    #[cfg(not(debug_assertions))]
+    Err("QuantForge CLI was not found in the application resources".to_owned())
+}
+
+fn validate_cli_candidate(
+    path: PathBuf,
+    current_executable: Option<&Path>,
+) -> Result<PathBuf, String> {
+    if !path.is_file() {
+        return Err(format!(
+            "QuantForge CLI is not a regular file: {}",
+            path.display()
+        ));
+    }
+    if current_executable.is_some_and(|current| {
+        current
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&path.to_string_lossy())
+    }) {
+        return Err("QuantForge CLI path resolves to the desktop executable".to_owned());
+    }
+    Ok(path)
 }
 
 async fn cli_json(app: &tauri::AppHandle, args: &[&str]) -> Result<Value, String> {
@@ -469,7 +503,10 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{export_report, journal_candidate_progress, read_report, reserve_inactive};
+    use super::{
+        export_report, journal_candidate_progress, read_report, reserve_inactive,
+        validate_cli_candidate,
+    };
     use quantforge_core::store::{ExperimentSpec, ExperimentStatus, ExperimentStore};
     use serde_json::json;
     use std::collections::HashSet;
@@ -485,6 +522,34 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn rejects_desktop_executable_as_its_own_cli() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        let desktop = root.join("QuantForge.exe");
+        fs::write(&desktop, b"test executable").unwrap();
+        let canonical = desktop.canonicalize().unwrap();
+        assert!(validate_cli_candidate(canonical.clone(), Some(&canonical)).is_err());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn accepts_a_distinct_packaged_cli_executable() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        let desktop = root.join("QuantForge.exe");
+        let cli = root.join("quantforge-cli.exe");
+        fs::write(&desktop, b"desktop executable").unwrap();
+        fs::write(&cli, b"cli executable").unwrap();
+        let canonical_desktop = desktop.canonicalize().unwrap();
+        let canonical_cli = cli.canonicalize().unwrap();
+        assert_eq!(
+            validate_cli_candidate(canonical_cli.clone(), Some(&canonical_desktop)).unwrap(),
+            canonical_cli
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[tokio::test]
