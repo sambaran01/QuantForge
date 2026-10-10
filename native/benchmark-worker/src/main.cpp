@@ -499,7 +499,7 @@ TypedInputTensor parse_typed_input(const Ort::Session& session, std::size_t inde
     return tensor;
 }
 
-Json typed_infer_model(const Json& request) {
+Json typed_infer_model(const Json& request, bool benchmark = false) {
     require_exact_keys(request.at("inputs"), {"model_path", "tensors"}, "typed inference inputs");
     const auto model_text = required_string(request.at("inputs"), "model_path");
     const auto tensors_json = request.at("inputs").find("tensors");
@@ -511,10 +511,24 @@ Json typed_infer_model(const Json& request) {
     Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "QuantForgeTyped");
     Ort::SessionOptions options;
     options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
-    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
-    options.SetIntraOpNumThreads(1);
+    std::uint64_t warmup_runs = 0, rounds = 0, runs_per_round = 0, intra_op_threads = 1;
+    auto graph_level = GraphOptimizationLevel::ORT_DISABLE_ALL;
+    if (benchmark) {
+        const auto& settings = request.at("settings");
+        if (!settings.is_object()) throw RequestError("typed benchmark settings must be an object");
+        warmup_runs = bounded_setting(settings, "warmup_runs", 50, 1, 10000);
+        rounds = bounded_setting(settings, "rounds", 5, 1, 50);
+        runs_per_round = bounded_setting(settings, "runs_per_round", 100, 1, 2000);
+        intra_op_threads = bounded_setting(settings, "intra_op_threads", 1, 1, 256);
+        if (!settings.contains("graph_optimization_level") || !settings.at("graph_optimization_level").is_string()) throw RequestError("typed benchmark requires graph_optimization_level");
+        graph_level = graph_optimization_level(settings);
+    }
+    options.SetGraphOptimizationLevel(graph_level);
+    options.SetIntraOpNumThreads(static_cast<int>(intra_op_threads));
     options.SetInterOpNumThreads(1);
+    const auto load_start = std::chrono::steady_clock::now();
     Ort::Session session(environment, model.c_str(), options);
+    const auto load_duration_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
     if (tensors_json->size() != session.GetInputCount()) throw RequestError("v2 must provide exactly one tensor for every ONNX input");
     std::vector<TypedInputTensor> tensors;
     std::set<std::string> seen;
@@ -537,7 +551,24 @@ Json typed_infer_model(const Json& request) {
         output_name_owners.push_back(session.GetOutputNameAllocated(index, allocator));
         output_names.push_back(output_name_owners.back().get());
     }
-    auto outputs = session.Run(Ort::RunOptions{}, input_names.data(), input_values.data(), input_values.size(), output_names.data(), output_names.size());
+    std::vector<double> all_samples;
+    Json round_samples = Json::array();
+    auto run_once = [&]() { return session.Run(Ort::RunOptions{}, input_names.data(), input_values.data(), input_values.size(), output_names.data(), output_names.size()); };
+    if (benchmark) {
+        for (std::uint64_t index = 0; index < warmup_runs; ++index) (void)run_once();
+        all_samples.reserve(static_cast<std::size_t>(rounds * runs_per_round));
+        for (std::uint64_t round = 0; round < rounds; ++round) {
+            Json samples = Json::array();
+            for (std::uint64_t index = 0; index < runs_per_round; ++index) {
+                const auto begin = std::chrono::steady_clock::now();
+                (void)run_once();
+                const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count();
+                all_samples.push_back(elapsed); samples.push_back(elapsed);
+            }
+            round_samples.push_back(std::move(samples));
+        }
+    }
+    auto outputs = run_once();
     Json result = Json::array();
     for (std::size_t index = 0; index < outputs.size(); ++index) {
         if (!outputs[index].IsTensor()) throw RequestError("typed inference supports tensor outputs only");
@@ -572,7 +603,16 @@ Json typed_infer_model(const Json& request) {
         }
         result.push_back(Json{{"name", output_names[index]}, {"element_type", element_type_name(type)}, {"shape", std::move(shape)}, {"data", std::move(data)}});
     }
-    return Json{{"runtime_version", Ort::GetVersionString()}, {"execution_provider", "CPUExecutionProvider"}, {"inputs", tensors_json->size()}, {"outputs", std::move(result)}};
+    Json response{{"runtime_version", Ort::GetVersionString()}, {"execution_provider", "CPUExecutionProvider"}, {"inputs", tensors_json->size()}, {"outputs", std::move(result)}};
+    if (benchmark) {
+        auto sorted = all_samples; std::sort(sorted.begin(), sorted.end());
+        const auto batch = tensors.empty() || tensors.front().shape.empty() ? 1 : static_cast<std::size_t>(tensors.front().shape.front());
+        char* cpu_text = nullptr; std::size_t cpu_size = 0; (void)_dupenv_s(&cpu_text, &cpu_size, "PROCESSOR_IDENTIFIER");
+        const std::unique_ptr<char, decltype(&std::free)> cpu(cpu_text, &std::free);
+        const auto available_providers = Ort::GetAvailableProviders();
+        response["benchmark"] = Json{{"runtime_version", Ort::GetVersionString()}, {"execution_provider", "CPUExecutionProvider"}, {"available_execution_providers", available_providers}, {"graph_optimization_level", required_string(request.at("settings"), "graph_optimization_level")}, {"os", "Windows"}, {"cpu", cpu == nullptr ? "unknown" : cpu.get()}, {"logical_processors", std::thread::hardware_concurrency()}, {"intra_op_threads", intra_op_threads}, {"batch_size", batch}, {"workload_sample_count", batch}, {"warmup_runs", warmup_runs}, {"rounds", rounds}, {"runs_per_round", runs_per_round}, {"sample_count", all_samples.size()}, {"load_duration_ms", load_duration_ms}, {"p50_latency_ms", percentile(sorted, .50)}, {"p95_latency_ms", percentile(sorted, .95)}, {"p99_latency_ms", percentile(sorted, .99)}, {"throughput_items_per_second", std::accumulate(all_samples.begin(), all_samples.end(), 0.0) > 0.0 ? 1000.0 * all_samples.size() * batch / std::accumulate(all_samples.begin(), all_samples.end(), 0.0) : 0.0}, {"round_latencies_ms", std::move(round_samples)}};
+    }
+    return response;
 }
 
 Json evaluate_top1_model(const Json& request) {
@@ -1060,11 +1100,14 @@ void validate_request(const Json& request) {
         throw RequestError("inputs and settings must be JSON objects");
     }
     const auto version = request.at("protocol_version").get<std::uint64_t>();
-    if (version == kTypedProtocolVersion && request.at("operation") != "typed_infer") {
-        throw RequestError("protocol v2 currently supports only typed_infer; use protocol v1 for existing operations");
+    if (version == kTypedProtocolVersion && request.at("operation") != "typed_infer" && request.at("operation") != "typed_benchmark") {
+        throw RequestError("protocol v2 supports typed_infer and typed_benchmark");
     }
     if (request.at("operation") == "typed_infer" && version != kTypedProtocolVersion) {
         throw RequestError("typed_infer requires protocol_version 2");
+    }
+    if (request.at("operation") == "typed_benchmark" && version != kTypedProtocolVersion) {
+        throw RequestError("typed_benchmark requires protocol_version 2");
     }
     require_exact_keys(request.at("limits"), {"timeout_seconds"}, "limits");
     const auto timeout = request.at("limits").at("timeout_seconds");
@@ -1127,6 +1170,8 @@ int main() {
             result = inspect_model(request);
         } else if (request.at("operation") == "typed_infer") {
             result = typed_infer_model(request);
+        } else if (request.at("operation") == "typed_benchmark") {
+            result = typed_infer_model(request, true);
         } else if (request.at("operation") == "infer") {
             result = infer_model(request);
         } else if (request.at("operation") == "benchmark") {

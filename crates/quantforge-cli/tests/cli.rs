@@ -589,6 +589,8 @@ fn typed_dataset_manifest_evaluates_multiple_inputs_through_real_onnx_runtime() 
             working_directory: &repository,
             timeout: Duration::from_secs(30),
             requested_batch_size: 0,
+            benchmark_settings: None,
+            cancellation: None,
         },
     )
     .expect("dataset tensors run through ORT");
@@ -1117,4 +1119,253 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
         "persisted comparison must preserve the measured Autopilot winner"
     );
     std::fs::remove_dir_all(root).expect("remove integration run");
+}
+
+#[cfg(windows)]
+#[test]
+fn typed_dataset_runs_through_autopilot_and_persists_restorable_contract() {
+    use quantforge_core::dataset::{DatasetInput, DatasetManifest, DatasetSample};
+    use quantforge_core::input_contract::{
+        ModelTensorElementType as DType, ModelTensorSpec, OutputAdapterV2, TensorContractV2,
+        TensorDimension as Dim, TensorLayout as Layout,
+    };
+    use std::collections::BTreeMap;
+
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model = repository.join("native/benchmark-worker/tests/fixtures/typed-two-input.onnx");
+    let native =
+        repository.join("build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe");
+    let root = std::env::temp_dir().join(format!(
+        "quantforge-typed-autopilot-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let samples_root = root.join("samples");
+    std::fs::create_dir_all(&samples_root).unwrap();
+    let model_hash = quantforge_core::artifacts::fingerprint_file(&model)
+        .unwrap()
+        .0;
+    let mut partitions = Vec::new();
+    for (split, indices) in [("calibration", vec![0usize, 1]), ("test", vec![2usize, 3])] {
+        let mut samples = Vec::new();
+        for index in indices {
+            let id = format!("row-{index}");
+            let left = (index as f32 + 3.0).to_le_bytes();
+            let right = (index as i64 + 1).to_le_bytes();
+            let left_path = samples_root.join(format!("{id}-left.bin"));
+            let right_path = samples_root.join(format!("{id}-right.bin"));
+            std::fs::write(&left_path, left).unwrap();
+            std::fs::write(&right_path, right).unwrap();
+            let left_hash = quantforge_core::artifacts::fingerprint_file(&left_path)
+                .unwrap()
+                .0;
+            let right_hash = quantforge_core::artifacts::fingerprint_file(&right_path)
+                .unwrap()
+                .0;
+            let inputs = BTreeMap::from([
+                (
+                    "left".into(),
+                    DatasetInput {
+                        path: format!("samples/{id}-left.bin"),
+                        sha256: left_hash.clone(),
+                        element_type: DType::Float32,
+                        shape: vec![1],
+                    },
+                ),
+                (
+                    "right".into(),
+                    DatasetInput {
+                        path: format!("samples/{id}-right.bin"),
+                        sha256: right_hash.clone(),
+                        element_type: DType::Int64,
+                        shape: vec![1],
+                    },
+                ),
+            ]);
+            samples.push(DatasetSample {
+                id,
+                label: 0,
+                input_path: format!("samples/{index}-left.bin"),
+                input_sha256: left_hash,
+                inputs: Some(inputs),
+            });
+        }
+        partitions.push(DatasetManifest {
+            schema_version: 2,
+            dataset_id: "typed-two-input-data".into(),
+            split: split.into(),
+            preprocessing_id: "typed-map-v1".into(),
+            samples,
+        });
+    }
+    let calibration_manifest = &partitions[0];
+    let validation_manifest = &partitions[1];
+    let contract = TensorContractV2 {
+        schema_version: 2,
+        inputs: vec![
+            ModelTensorSpec {
+                name: "left".into(),
+                element_type: DType::Float32,
+                shape: vec![Dim::Dynamic("batch".into()), Dim::Fixed(1)],
+                layout: Layout::Nc,
+                source: Some("left_value".into()),
+            },
+            ModelTensorSpec {
+                name: "right".into(),
+                element_type: DType::Int64,
+                shape: vec![Dim::Dynamic("batch".into()), Dim::Fixed(1)],
+                layout: Layout::Nc,
+                source: Some("right_value".into()),
+            },
+        ],
+        outputs: vec![
+            ModelTensorSpec {
+                name: "sum".into(),
+                element_type: DType::Float32,
+                shape: vec![Dim::Dynamic("batch".into()), Dim::Fixed(1)],
+                layout: Layout::Nc,
+                source: None,
+            },
+            ModelTensorSpec {
+                name: "scores".into(),
+                element_type: DType::Float32,
+                shape: vec![Dim::Dynamic("batch".into()), Dim::Fixed(2)],
+                layout: Layout::Nc,
+                source: None,
+            },
+        ],
+        output_adapter: OutputAdapterV2::Scores {
+            tensor: "scores".into(),
+            class_dimension: 1,
+            labels: vec!["a".into(), "b".into()],
+            logits: true,
+            top_k: 1,
+        },
+    };
+    std::fs::write(
+        root.join("calibration-manifest.json"),
+        serde_json::to_vec(calibration_manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("validation-manifest.json"),
+        serde_json::to_vec(validation_manifest).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("input-contract.json"),
+        serde_json::to_vec(&contract).unwrap(),
+    )
+    .unwrap();
+    std::fs::write(root.join("calibration-contract.json"), serde_json::to_vec(&serde_json::json!({"schema_version":2,"model_sha256":model_hash,"dataset_id":"typed-two-input-data","split":"calibration","quantization_eligible":false,"quantization_reason":"typed test model is inference-only"})).unwrap()).unwrap();
+    let run = root.join("experiment");
+    let result = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["autopilot", "--model"])
+        .arg(&model)
+        .args(["--dataset"])
+        .arg(&root)
+        .args(["--calibration"])
+        .arg(root.join("calibration-contract.json"))
+        .args(["--validation"])
+        .arg(root.join("validation-manifest.json"))
+        .args(["--preprocess"])
+        .arg(root.join("input-contract.json"))
+        .args([
+            "--metric",
+            "top1-accuracy",
+            "--candidates",
+            "baseline,static-int8,dynamic-int8",
+            "--max-candidates",
+            "3",
+            "--thread-counts",
+            "1",
+            "--graph-optimization-levels",
+            "disable",
+            "--output",
+        ])
+        .arg(&run)
+        .arg("--json")
+        .env("QUANTFORGE_BENCHMARK_WORKER", &native)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["baseline"]["top1_accuracy"], 1.0);
+    assert_eq!(report["baseline"]["benchmark"]["sample_count"], 500);
+    assert_eq!(report["quantization_eligibility"]["eligible"], false);
+    assert_eq!(report["reproducibility"]["protocol_version"], 2);
+    let store =
+        quantforge_core::store::ExperimentStore::open(&run.join("experiments.sqlite")).unwrap();
+    let experiment = store
+        .get(report["experiment_id"].as_str().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(experiment.protocol_version, 2);
+    assert_eq!(
+        experiment.tensor_contract.as_ref().unwrap()["inputs"][1]["element_type"],
+        "int64"
+    );
+    drop(store);
+    let reopened =
+        quantforge_core::store::ExperimentStore::open(&run.join("experiments.sqlite")).unwrap();
+    let restored = reopened.get(&experiment.id).unwrap().unwrap();
+    assert_eq!(restored.tensor_contract, experiment.tensor_contract);
+    assert_eq!(
+        restored.validation_manifest_sha256,
+        experiment.validation_manifest_sha256
+    );
+    let saved = &restored.configuration;
+    let rerun_dir = root.join("rerun");
+    let rerun = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["autopilot", "--model"])
+        .arg(saved["source_model_path"].as_str().unwrap())
+        .args(["--dataset"])
+        .arg(saved["dataset_root"].as_str().unwrap())
+        .args(["--calibration"])
+        .arg(saved["calibration_contract_path"].as_str().unwrap())
+        .args(["--validation"])
+        .arg(saved["validation_manifest_path"].as_str().unwrap())
+        .args(["--preprocess"])
+        .arg(saved["preprocessing_contract_path"].as_str().unwrap())
+        .args([
+            "--metric",
+            "top1-accuracy",
+            "--candidates",
+            "baseline,static-int8,dynamic-int8",
+            "--max-candidates",
+            "3",
+            "--thread-counts",
+            "1",
+            "--graph-optimization-levels",
+            "disable",
+            "--output",
+        ])
+        .arg(&rerun_dir)
+        .arg("--json")
+        .env("QUANTFORGE_BENCHMARK_WORKER", &native)
+        .output()
+        .unwrap();
+    assert!(
+        rerun.status.success(),
+        "restored run failed: {}",
+        String::from_utf8_lossy(&rerun.stderr)
+    );
+    let rerun_report: serde_json::Value = serde_json::from_slice(&rerun.stdout).unwrap();
+    assert_eq!(
+        rerun_report["baseline"]["top1_accuracy"],
+        report["baseline"]["top1_accuracy"]
+    );
+    assert_eq!(
+        rerun_report["baseline"]["dataset_sha256"],
+        report["baseline"]["dataset_sha256"]
+    );
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
 }

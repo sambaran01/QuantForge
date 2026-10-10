@@ -518,7 +518,16 @@ fn optimization_pipeline(
         &std::fs::read(&calibration).map_err(|error| (3, error.to_string()))?,
     )
     .map_err(|error| (2, format!("invalid calibration JSON: {error}")))?;
-    if calibration_json.get("input_contract").is_none() {
+    if calibration_json.get("input_contract").is_none()
+        && !(calibration_json
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            == Some(2)
+            && calibration_json
+                .get("quantization_eligible")
+                .and_then(serde_json::Value::as_bool)
+                == Some(false))
+    {
         return Err((2, "optimize requires calibration InputContractV1".into()));
     }
     let manifest: quantforge_core::dataset::DatasetManifest = serde_json::from_slice(
@@ -529,7 +538,27 @@ fn optimization_pipeline(
         &std::fs::read(&preprocessing).map_err(|error| (3, error.to_string()))?,
     )
     .map_err(|error| (2, format!("invalid preprocessing JSON: {error}")))?;
-    let tensor_contract = if prep_json.get("schema_version").is_some() {
+    let typed_contract = if prep_json
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        == Some(2)
+    {
+        let contract: quantforge_core::input_contract::TensorContractV2 = serde_json::from_slice(
+            &std::fs::read(&preprocessing).map_err(|error| (3, error.to_string()))?,
+        )
+        .map_err(|error| (2, format!("invalid typed evaluation contract: {error}")))?;
+        contract
+            .validate()
+            .map_err(|error| (2, format!("invalid typed evaluation contract: {error}")))?;
+        Some(contract)
+    } else {
+        None
+    };
+    let tensor_contract = if prep_json
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        == Some(1)
+    {
         let contract: quantforge_core::input_contract::InputContractV1 = serde_json::from_slice(
             &std::fs::read(&preprocessing).map_err(|error| (3, error.to_string()))?,
         )
@@ -541,6 +570,95 @@ fn optimization_pipeline(
     } else {
         None
     };
+    if let Some(contract) = &typed_contract {
+        let source_hash = quantforge_core::artifacts::fingerprint_file(&model)
+            .map_err(|error| (3, error.to_string()))?
+            .0;
+        if calibration_json
+            .get("model_sha256")
+            .and_then(serde_json::Value::as_str)
+            != Some(&source_hash)
+            || calibration_json
+                .get("dataset_id")
+                .and_then(serde_json::Value::as_str)
+                != Some(manifest.dataset_id.as_str())
+            || calibration_json
+                .get("split")
+                .and_then(serde_json::Value::as_str)
+                != Some("calibration")
+            || calibration_json
+                .get("quantization_eligible")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+        {
+            return Err((
+                2,
+                "typed calibration provenance is invalid or is not marked quantization-ineligible"
+                    .into(),
+            ));
+        }
+        if contract.inputs.is_empty() || manifest.schema_version != 2 {
+            return Err((
+                2,
+                "typed optimization requires a schema-v2 named-tensor validation manifest".into(),
+            ));
+        }
+        manifest
+            .verify_typed_inputs(preprocessing.parent().unwrap_or(&dataset))
+            .map_err(|error| {
+                (
+                    2,
+                    format!("typed validation payload verification failed: {error}"),
+                )
+            })?;
+        let calibration_manifest_path = calibration
+            .parent()
+            .unwrap_or(&calibration)
+            .join("calibration-manifest.json");
+        let calibration_manifest: quantforge_core::dataset::DatasetManifest =
+            serde_json::from_slice(
+                &std::fs::read(&calibration_manifest_path).map_err(|error| {
+                    (2, format!("typed calibration manifest is missing: {error}"))
+                })?,
+            )
+            .map_err(|error| (2, format!("typed calibration manifest is invalid: {error}")))?;
+        if calibration_manifest.dataset_id != manifest.dataset_id
+            || calibration_manifest.preprocessing_id != manifest.preprocessing_id
+            || calibration_manifest.split != "calibration"
+        {
+            return Err((
+                2,
+                "typed calibration and validation provenance do not match".into(),
+            ));
+        }
+        calibration_manifest
+            .verify_typed_inputs(preprocessing.parent().unwrap_or(&dataset))
+            .map_err(|error| {
+                (
+                    2,
+                    format!("typed calibration payload verification failed: {error}"),
+                )
+            })?;
+        quantforge_core::dataset::ensure_disjoint_splits(&calibration_manifest, &manifest)
+            .map_err(|error| {
+                (
+                    2,
+                    format!("typed calibration and validation splits overlap: {error}"),
+                )
+            })?;
+        for spec in &contract.inputs {
+            if calibration_manifest.samples.iter().chain(manifest.samples.iter()).any(|sample| {
+                sample.inputs.as_ref().and_then(|inputs| inputs.get(&spec.name)).map_or(true, |input| {
+                    input.element_type != spec.element_type
+                        || input.shape.len() + 1 != spec.shape.len()
+                        || input.shape.iter().zip(&spec.shape[1..]).any(|(actual, dimension)|
+                            matches!(dimension, quantforge_core::input_contract::TensorDimension::Fixed(expected) if *actual != u64::from(*expected)))
+                })
+            }) {
+                return Err((2, format!("saved mapping for input '{}' does not match calibration and validation tensors", spec.name)));
+            }
+        }
+    }
     if let Some(evaluation_contract) = &tensor_contract {
         validate_tensor_calibration_contract(
             &calibration_json,
@@ -555,9 +673,10 @@ fn optimization_pipeline(
             )
         })?;
     }
-    let prep_id = match &tensor_contract {
-        Some(contract) => contract.preprocessing.id.as_str(),
-        None => prep_json
+    let prep_id = match (&tensor_contract, &typed_contract) {
+        (Some(contract), _) => contract.preprocessing.id.as_str(),
+        (_, Some(_)) => manifest.preprocessing_id.as_str(),
+        _ => prep_json
             .get("id")
             .and_then(serde_json::Value::as_str)
             .ok_or_else(|| (2, "preprocessing id is missing".into()))?,
@@ -576,7 +695,7 @@ fn optimization_pipeline(
                 format!("held-out tensor inputs do not match their manifest: {error}"),
             )
         })?;
-    } else {
+    } else if typed_contract.is_none() {
         quantforge_core::evaluation::validate_uci_optdigits_manifest(&dataset, &manifest).map_err(
             |error| {
                 (
@@ -587,7 +706,11 @@ fn optimization_pipeline(
         )?;
     }
     let native = locate_worker(None)?;
-    let quantizer = locate_quantization_worker(quantization_worker_override)?;
+    let quantizer = if typed_contract.is_some() {
+        std::path::PathBuf::new()
+    } else {
+        locate_quantization_worker(quantization_worker_override)?
+    };
     let cwd = env::current_dir().map_err(|error| (3, error.to_string()))?;
     let store = quantforge_core::store::ExperimentStore::open(&output.join("experiments.sqlite"))
         .map_err(|error| (3, error.to_string()))?;
@@ -600,7 +723,7 @@ fn optimization_pipeline(
         .map_err(|error| (3, error.to_string()))?;
     let (validation_hash, _) = quantforge_core::artifacts::fingerprint_file(&validation)
         .map_err(|error| (3, error.to_string()))?;
-    let dataset_hash = if tensor_contract.is_some() {
+    let dataset_hash = if tensor_contract.is_some() || typed_contract.is_some() {
         manifest.sha256().map_err(|error| (2, error.to_string()))?
     } else {
         quantforge_core::artifacts::fingerprint_file(&dataset)
@@ -617,7 +740,7 @@ fn optimization_pipeline(
     );
     let experiment = store.create(&ExperimentSpec {
         id: experiment_id.clone(),
-        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
+        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"source_model_path":model,"dataset_root":preprocessing.parent().unwrap_or(&dataset),"calibration_contract_path":calibration,"validation_manifest_path":validation,"preprocessing_contract_path":preprocessing,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"preprocessing_config":{"preprocessing_id":prep_id,"typed_input_mappings":calibration_json.get("inputs")},"tensor_contract":typed_contract,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
         source_model_sha256: source_artifact.sha256.clone(), validation_manifest_sha256: validation_hash.clone(), calibration_manifest_sha256: Some(calibration_hash.clone()),
     }).map_err(|error| (3, format!("could not create experiment: {error}")))?;
     store
@@ -769,6 +892,7 @@ fn optimization_pipeline(
             .candidate_families
             .iter()
             .any(|family| family == "static-int8")
+            && typed_contract.is_none()
         {
             let candidate_started = Instant::now();
             let candidate_id = "static-int8-qdq-minmax".to_owned();
@@ -1048,6 +1172,7 @@ fn optimization_pipeline(
             .candidate_families
             .iter()
             .any(|family| family == "dynamic-int8")
+            && typed_contract.is_none()
         {
             let candidate_started = Instant::now();
             let dynamic_id = "dynamic-int8-matmul-gemm".to_owned();
@@ -1458,7 +1583,7 @@ fn optimization_pipeline(
         persist_candidate_records(&store, &experiment.id, &records)
             .map_err(|error| (3, error.to_string()))?;
         Ok(
-            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"reproducibility":{"workflow":workflow,"search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
+            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"quantization_eligibility":{"eligible":typed_contract.is_none(),"reason":if typed_contract.is_some(){Some("The existing calibration and quantization worker only supports the legacy single float32 input contract.".to_owned())}else{None}},"reproducibility":{"workflow":workflow,"protocol_version":if typed_contract.is_some(){2}else{1},"tensor_contract":typed_contract,"search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
         )
     })();
     if started.elapsed() >= Duration::from_secs(config.time_budget_seconds) {
@@ -1982,6 +2107,8 @@ fn evaluate_typed_manifest_command(options: &[String]) -> Result<(), (u8, String
             working_directory: &working_directory,
             timeout: Duration::from_secs(300),
             requested_batch_size: batch_size,
+            benchmark_settings: None,
+            cancellation: None,
         },
     )
     .map_err(|error| (1, format!("typed dataset evaluation failed: {error}")))?;

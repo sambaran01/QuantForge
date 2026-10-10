@@ -110,6 +110,12 @@ if(BUILD_TESTING)
             "-DREQUEST=${TYPED_FIXTURE_DIR}/typed-two-input-request.json"
             "-DMODEL_PATH=${TYPED_FIXTURE_DIR}/typed-two-input.onnx"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_benchmarks_typed_two_input_tensors
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${TYPED_FIXTURE_DIR}/typed-benchmark-request.json"
+            "-DMODEL_PATH=${TYPED_FIXTURE_DIR}/typed-two-input.onnx"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
     add_test(NAME worker_runs_dynamic_batch_inference
         COMMAND ${CMAKE_COMMAND}
             "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"

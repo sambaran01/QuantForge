@@ -396,6 +396,103 @@ pub fn evaluate_supported_manifest_top1_controlled(
 ) -> Result<Top1Report, EvaluationError> {
     let document = read_limited(context.preprocessing_document, 1024 * 1024)?;
     if let Ok(contract) =
+        serde_json::from_slice::<crate::input_contract::TensorContractV2>(&document)
+    {
+        contract
+            .validate()
+            .map_err(|error| EvaluationError::UnsupportedTensorContract(error.to_string()))?;
+        let root = context
+            .preprocessing_document
+            .parent()
+            .unwrap_or(context.dataset_or_input_root);
+        let model = model.canonicalize().map_err(EvaluationError::Io)?;
+        let model_sha256_before = hash_file(&model)?;
+        let benchmark_settings = JsonObject::from([
+            ("warmup_runs".into(), 50.into()),
+            ("rounds".into(), 5.into()),
+            ("runs_per_round".into(), 100.into()),
+            (
+                "intra_op_threads".into(),
+                context.control.intra_op_threads.into(),
+            ),
+            (
+                "graph_optimization_level".into(),
+                context.control.graph_optimization_level.into(),
+            ),
+        ]);
+        let evaluated = crate::typed_inference::evaluate_manifest(
+            crate::typed_inference::TypedDatasetEvaluationContext {
+                model: &model,
+                contract: &contract,
+                manifest: context.manifest,
+                input_root: root,
+                worker: context.worker,
+                working_directory: context.working_directory,
+                timeout: context.control.timeout,
+                requested_batch_size: 0,
+                benchmark_settings: Some(&benchmark_settings),
+                cancellation: Some(context.control.cancellation),
+            },
+        )
+        .map_err(|error| EvaluationError::UnsupportedTensorContract(error.to_string()))?;
+        let benchmark_value = evaluated
+            .benchmark
+            .ok_or(EvaluationError::InvalidWorkerResponse)?;
+        let benchmark: BenchmarkSummary = serde_json::from_value(benchmark_value)
+            .map_err(|_| EvaluationError::InvalidWorkerResponse)?;
+        if benchmark.runtime_version.is_empty()
+            || benchmark.execution_provider != "CPUExecutionProvider"
+            || benchmark.sample_count != benchmark.rounds.saturating_mul(benchmark.runs_per_round)
+            || benchmark.round_latencies_ms.len() != benchmark.rounds
+            || benchmark
+                .round_latencies_ms
+                .iter()
+                .any(|round| round.len() != benchmark.runs_per_round)
+            || benchmark.os != "Windows"
+            || benchmark.intra_op_threads != context.control.intra_op_threads
+            || benchmark.graph_optimization_level != context.control.graph_optimization_level
+            || !benchmark.p50_latency_ms.is_finite()
+            || !benchmark.p95_latency_ms.is_finite()
+            || !benchmark.p99_latency_ms.is_finite()
+        {
+            return Err(EvaluationError::InvalidWorkerResponse);
+        }
+        let artifact = crate::onnx_artifact::inspect_onnx_artifact(&model)
+            .map_err(EvaluationError::ArtifactFootprint)?;
+        let model_sha256 = hash_file(&model)?;
+        if model_sha256 != model_sha256_before {
+            return Err(EvaluationError::ArtifactFootprint(
+                crate::onnx_artifact::OnnxArtifactError::ExternalDataChanged,
+            ));
+        }
+        return Ok(Top1Report {
+            schema_version: "1.0".into(),
+            product: "QuantForge".into(),
+            task: "single-label classification".into(),
+            metric: "top1-accuracy".into(),
+            evaluation_scope: "typed named-tensor manifest using ONNX Runtime protocol v2".into(),
+            uncertainty_method:
+                "accuracy is an empirical point estimate; latency raw samples retained".into(),
+            dataset_id: context.manifest.dataset_id.clone(),
+            dataset_split: context.manifest.split.clone(),
+            dataset_sha256: evaluated.manifest_sha256,
+            preprocessing_id: context.manifest.preprocessing_id.clone(),
+            preprocessing_sha256: evaluated.contract_sha256,
+            model_sha256,
+            onnx_file_bytes: artifact.model_bytes,
+            external_tensor_data_bytes: artifact.total_bytes - artifact.model_bytes,
+            external_tensor_data: artifact.external_data_files.clone(),
+            artifact_size_method: artifact.method.to_owned(),
+            artifact_size_complete: true,
+            sample_count: evaluated.sample_count,
+            correct_count: evaluated.correct_count,
+            top1_accuracy: evaluated.top1_accuracy,
+            execution_provider: benchmark.execution_provider.clone(),
+            runtime_version: benchmark.runtime_version.clone(),
+            benchmark,
+        });
+    }
+    if let Ok(contract) =
         serde_json::from_slice::<crate::input_contract::InputContractV1>(&document)
     {
         let report = evaluate_tensor_manifest_top1_controlled(

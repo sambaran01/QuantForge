@@ -77,6 +77,12 @@ def main() -> None:
         "inputs": {"model_path": "", "tensors": [{"name": "left", "element_type": "float32", "shape": [1,1], "layout": "nc", "data": [3.0]}, {"name": "right", "element_type": "int64", "shape": [1,1], "layout": "nc", "data": [2]}]},
         "settings": {}, "limits": {"timeout_seconds": 30}, "output_dir": "runs/test",
     }, separators=(",", ":")) + "\n")
+    (requests_dir / "typed-benchmark-request.json").write_text(json.dumps({
+        "protocol_version": 2, "request_id": "ctest-typed-benchmark", "operation": "typed_benchmark",
+        "inputs": {"model_path": "", "tensors": [{"name": "left", "element_type": "float32", "shape": [1,1], "layout": "nc", "data": [3.0]}, {"name": "right", "element_type": "int64", "shape": [1,1], "layout": "nc", "data": [2]}]},
+        "settings": {"warmup_runs": 2, "rounds": 3, "runs_per_round": 4, "intra_op_threads": 1, "graph_optimization_level": "disable"},
+        "limits": {"timeout_seconds": 30}, "output_dir": "runs/test",
+    }, separators=(",", ":")) + "\n")
     (requests_dir / "typed-dynamic-batch-request.json").write_text(json.dumps({
         "protocol_version": 2, "request_id": "ctest-typed-dynamic-batch", "operation": "typed_infer",
         "inputs": {"model_path": "", "tensors": [{"name": "x", "element_type": "float32", "shape": [3,1], "layout": "nc", "data": [1.0,2.0,3.0]}]},

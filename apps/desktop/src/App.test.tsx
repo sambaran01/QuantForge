@@ -1,4 +1,4 @@
-import { act, cleanup, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
@@ -234,14 +234,17 @@ describe("QuantForge desktop navigation", () => {
     await user.type(screen.getByRole("textbox", { name: "Configuration name" }), "Reusable table");
     await user.type(screen.getByRole("textbox", { name: "Ordered feature columns" }), "f2, f0, f1");
     await user.type(screen.getByRole("textbox", { name: "Target column" }), "class");
+    const typedContract = '{"schema_version":2,"inputs":[{"name":"features","element_type":"float32","shape":["batch",3],"layout":"nc","source":"f0,f1,f2"}],"outputs":[{"name":"scores","element_type":"float32","shape":["batch",2],"layout":"nc"}],"output_adapter":{"kind":"scores","tensor":"scores","class_dimension":1,"labels":["no","yes"],"logits":true,"top_k":1}}';
+    fireEvent.change(screen.getByRole("textbox", { name: "Typed tensor mapping contract JSON" }), { target: { value: typedContract } });
     await user.click(screen.getByRole("button", { name: "Save dataset configuration" }));
-    expect(JSON.parse(localStorage.getItem("qf-dataset-configurations") ?? "[]")).toMatchObject([{ name: "Reusable table", source: "C:\\datasets\\reusable.csv", settings: { feature_columns: ["f2", "f0", "f1"], target_column: "class" } }]);
+    expect(JSON.parse(localStorage.getItem("qf-dataset-configurations") ?? "[]")).toMatchObject([{ name: "Reusable table", source: "C:\\datasets\\reusable.csv", settings: { feature_columns: ["f2", "f0", "f1"], target_column: "class", typed_contract: { schema_version: 2, inputs: [{ name: "features", source: "f0,f1,f2" }] } } }]);
 
     first.unmount();
     render(<App />);
     await user.click(within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("button", { name: /Autopilot/ }));
     await user.selectOptions(screen.getByRole("combobox", { name: "Saved dataset configuration" }), "Reusable table");
     expect(await screen.findByDisplayValue("f2, f0, f1")).toBeTruthy();
+    expect((screen.getByRole("textbox", { name: "Typed tensor mapping contract JSON" }) as HTMLTextAreaElement).value).toContain('"schema_version": 2');
     expect(screen.getByDisplayValue("class")).toBeTruthy();
     expect(screen.getByText("Loaded saved dataset configuration “Reusable table”.")).toBeTruthy();
   });

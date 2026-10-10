@@ -78,11 +78,20 @@ impl WorkerRequest {
         if self.operation.is_empty() {
             return Err(ProtocolViolation::EmptyOperation);
         }
-        if self.protocol_version == TYPED_WORKER_PROTOCOL_VERSION && self.operation != "typed_infer"
+        if self.protocol_version == TYPED_WORKER_PROTOCOL_VERSION
+            && !matches!(self.operation.as_str(), "typed_infer" | "typed_benchmark")
         {
             return Err(ProtocolViolation::OperationNotSupportedByVersion);
         }
-        if self.protocol_version == TYPED_WORKER_PROTOCOL_VERSION && !self.settings.is_empty() {
+        if self.protocol_version == TYPED_WORKER_PROTOCOL_VERSION
+            && self.operation == "typed_infer"
+            && !self.settings.is_empty()
+        {
+            return Err(ProtocolViolation::OperationNotSupportedByVersion);
+        }
+        if matches!(self.operation.as_str(), "typed_infer" | "typed_benchmark")
+            && self.protocol_version != TYPED_WORKER_PROTOCOL_VERSION
+        {
             return Err(ProtocolViolation::OperationNotSupportedByVersion);
         }
         if self.output_dir.is_empty() {
@@ -517,6 +526,8 @@ mod tests {
         );
         let typed_json = json!({"protocol_version":2,"request_id":"typed","operation":"typed_infer","inputs":{"model_path":"model.onnx","tensors":[{"name":"x","element_type":"int64","shape":[1,3],"layout":"nc","data":[1,2,3]}]},"settings":{},"limits":{"timeout_seconds":1},"output_dir":"out"});
         assert!(typed_schema_validator().is_valid(&typed_json));
+        let benchmark_json = json!({"protocol_version":2,"request_id":"typed-bench","operation":"typed_benchmark","inputs":{"model_path":"model.onnx","tensors":[{"name":"x","element_type":"float32","shape":[1,1],"layout":"nc","data":[1.0]}]},"settings":{"warmup_runs":2,"rounds":3,"runs_per_round":4,"intra_op_threads":1,"graph_optimization_level":"disable"},"limits":{"timeout_seconds":30},"output_dir":"runs/bench"});
+        assert!(typed_schema_validator().is_valid(&benchmark_json));
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub struct TypedDatasetEvaluation {
     pub predictions: Vec<u32>,
     pub manifest_sha256: String,
     pub contract_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub benchmark: Option<Value>,
 }
 
 pub struct TypedDatasetEvaluationContext<'a> {
@@ -31,6 +33,8 @@ pub struct TypedDatasetEvaluationContext<'a> {
     pub working_directory: &'a Path,
     pub timeout: Duration,
     pub requested_batch_size: usize,
+    pub benchmark_settings: Option<&'a JsonObject>,
+    pub cancellation: Option<&'a CancellationToken>,
 }
 
 /// Evaluates hash-verified named tensor files from a dataset manifest in bounded batches.
@@ -47,6 +51,8 @@ pub fn evaluate_manifest(
         working_directory,
         timeout,
         requested_batch_size,
+        benchmark_settings,
+        cancellation,
     } = context;
     contract
         .validate()
@@ -86,6 +92,7 @@ pub fn evaluate_manifest(
     let mut correct_count = 0usize;
     let mut top_k_correct = 0usize;
     let mut top_k = None;
+    let mut benchmark_payload = None;
     for start in (0..manifest.samples.len()).step_by(batch_size) {
         let rows = &manifest.samples[start..start + batch_size];
         let mut tensors = Vec::with_capacity(contract.inputs.len());
@@ -179,7 +186,14 @@ pub fn evaluate_manifest(
             });
         }
         let labels = rows.iter().map(|row| row.label).collect::<Vec<_>>();
-        let result = infer(
+        if benchmark_payload.is_none() {
+            benchmark_payload = Some(TypedInferencePayload {
+                contract: contract.clone(),
+                tensors: tensors.clone(),
+                labels: None,
+            });
+        }
+        let result = infer_controlled(
             model,
             &TypedInferencePayload {
                 contract: contract.clone(),
@@ -189,6 +203,9 @@ pub fn evaluate_manifest(
             worker,
             working_directory,
             timeout,
+            "typed_infer",
+            &JsonObject::new(),
+            cancellation.unwrap_or(&CancellationToken::default()),
         )?;
         let evaluation = &result["evaluation"];
         let batch_accuracy = evaluation["top1_accuracy"]
@@ -237,6 +254,21 @@ pub fn evaluate_manifest(
         );
     }
     let count = manifest.samples.len();
+    let benchmark =
+        if let (Some(payload), Some(settings)) = (benchmark_payload.as_ref(), benchmark_settings) {
+            let result = benchmark(
+                model,
+                payload,
+                worker,
+                working_directory,
+                timeout,
+                settings,
+                cancellation.unwrap_or(&CancellationToken::default()),
+            )?;
+            result.get("benchmark").cloned()
+        } else {
+            None
+        };
     Ok(TypedDatasetEvaluation {
         sample_count: count,
         correct_count,
@@ -246,6 +278,7 @@ pub fn evaluate_manifest(
         predictions,
         manifest_sha256: manifest_digest,
         contract_sha256: contract_digest,
+        benchmark,
     })
 }
 
@@ -363,6 +396,50 @@ pub fn infer(
     working_directory: &Path,
     timeout: Duration,
 ) -> Result<Value, TypedInferenceError> {
+    infer_controlled(
+        model,
+        payload,
+        worker,
+        working_directory,
+        timeout,
+        "typed_infer",
+        &JsonObject::new(),
+        &CancellationToken::default(),
+    )
+}
+
+pub fn benchmark(
+    model: &Path,
+    payload: &TypedInferencePayload,
+    worker: &Path,
+    working_directory: &Path,
+    timeout: Duration,
+    settings: &JsonObject,
+    cancellation: &CancellationToken,
+) -> Result<Value, TypedInferenceError> {
+    infer_controlled(
+        model,
+        payload,
+        worker,
+        working_directory,
+        timeout,
+        "typed_benchmark",
+        settings,
+        cancellation,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_controlled(
+    model: &Path,
+    payload: &TypedInferencePayload,
+    worker: &Path,
+    working_directory: &Path,
+    timeout: Duration,
+    operation: &str,
+    settings: &JsonObject,
+    cancellation: &CancellationToken,
+) -> Result<Value, TypedInferenceError> {
     payload
         .contract
         .validate()
@@ -457,12 +534,12 @@ pub fn infer(
     let request = WorkerRequest::new_versioned(
         TYPED_WORKER_PROTOCOL_VERSION,
         format!("typed-infer-{}", std::process::id()),
-        "typed_infer",
+        operation,
         JsonObject::from([
             ("model_path".into(), Value::String(model_path.to_owned())),
             ("tensors".into(), Value::Array(request_tensors)),
         ]),
-        JsonObject::new(),
+        settings.clone(),
         timeout.as_secs().max(1),
         "runs/typed-inference",
     )
@@ -470,7 +547,7 @@ pub fn infer(
     let output = run_protocol_worker(
         &WorkerSpec::new(worker, working_directory).timeout(timeout),
         &request,
-        &CancellationToken::default(),
+        cancellation,
     )
     .map_err(|error| TypedInferenceError::Worker(error.to_string()))?;
     let result = match output.response {
