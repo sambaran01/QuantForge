@@ -2180,6 +2180,21 @@ fn evaluate_typed_manifest_command(options: &[String]) -> Result<(), (u8, String
         &std::fs::read(&contract_path).map_err(|error| (3, error.to_string()))?,
     )
     .map_err(|error| (2, format!("invalid typed tensor contract: {error}")))?;
+    // Stream manifests use the native worker's protocol-v2 session and return
+    // benchmark evidence alongside incremental metrics. Keep this standalone
+    // command on the same conservative CPU configuration used by evaluation.
+    let benchmark_settings: quantforge_core::protocol::JsonObject = [
+        ("warmup_runs".to_owned(), serde_json::json!(50)),
+        ("rounds".to_owned(), serde_json::json!(5)),
+        ("runs_per_round".to_owned(), serde_json::json!(100)),
+        ("intra_op_threads".to_owned(), serde_json::json!(1)),
+        (
+            "graph_optimization_level".to_owned(),
+            serde_json::json!("disable"),
+        ),
+    ]
+    .into_iter()
+    .collect();
     let working_directory = std::env::current_dir().map_err(|error| (3, error.to_string()))?;
     let result = quantforge_core::typed_inference::evaluate_manifest(
         quantforge_core::typed_inference::TypedDatasetEvaluationContext {
@@ -2191,7 +2206,7 @@ fn evaluate_typed_manifest_command(options: &[String]) -> Result<(), (u8, String
             working_directory: &working_directory,
             timeout: Duration::from_secs(300),
             requested_batch_size: batch_size,
-            benchmark_settings: None,
+            benchmark_settings: Some(&benchmark_settings),
             cancellation: None,
         },
     )
