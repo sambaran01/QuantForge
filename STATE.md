@@ -1,9 +1,28 @@
 # STATE.md — QuantForge current project state
 
+## Current continuation plan and fresh baseline (2026-10-10)
+
+1. Fix and verify xtask packaging with a process-scoped PowerShell policy for repository-local scripts; preserve the current release until staged output validates.
+2. Add general dataset ingestion and compatible ONNX classification evaluation, reusing the existing versioned tensor contracts and native evaluation worker.
+3. Connect dataset configuration to the existing Models/Autopilot UI and persisted experiment inputs.
+4. Add a reusable ONNX graph inspection API and an interactive Models-screen graph explorer.
+5. Rebuild, package, and verify the production application; record exact verified scope and limitations.
+
+Fresh baseline: `cargo xtask test` passed (root Rust 103 tests, desktop Rust 8 tests, frontend lint/typecheck/Vitest 5 tests/production build, native CTest 9/9, Python worker 11/11). `cargo` was not on this shell's PATH, so the command was invoked as `%USERPROFILE%\\.cargo\\bin\\cargo.exe xtask test`. Windows host policy scopes: MachinePolicy/UserPolicy/Process Undefined; LocalMachine RemoteSigned. No execution-policy setting was changed. Dataset baseline inspection found existing CSV/Optdigits and single-input float32 tensor-manifest paths; the project Python environment has NumPy and ONNX but no Parquet reader. Graph inspection currently returns ONNX Runtime I/O metadata only; no node/edge graph API exists.
+
 **Last reviewed:** 2026-10-10
-**Phase:** Cargo xtask committed; dataset generalization and Graph Explorer pending (Windows packaging script execution is blocked by host policy)
+**Phase:** Windows xtask packaging repaired and package/verification passed from current source; general dataset support and Graph Explorer remain pending
 **Overall status:** Windows CLI optimization and deterministic Autopilot are implemented for the pinned Optdigits workflow and a narrow manifest-backed single-input float32 adapter. A packaged production Tauri application has now been interactively exercised outside the source repository: it imported and inspected an ONNX model, ran a real 25-candidate Autopilot experiment, rendered the persisted comparison and measured feasible winner, exported a hash-matched ONNX model and report, restored the SQLite experiment after restart, and cancelled a separate UI experiment. The release UI used Tauri's bundled `tauri.localhost` origin with no Vite listener. A model-export metadata defect found during that run was fixed in the current working tree and retested against the rebuilt portable package. Cancellation state persisted as `cancelled`, and no CLI/benchmark/quantization worker process remained. NSIS installation, clean-machine validation, and network-isolated offline workflows remain unverified; the NSIS loader error and exact DLL/root cause remain unknown.
 **Latest verified implementation commit:** `86166d7` — `feat(build): add Windows cargo xtask orchestration`.
+
+## Phase 1 — Cargo xtask packaging repair (verified 2026-10-10)
+
+- `cargo xtask package --allow-dirty` now succeeds from current repository source without changing persistent PowerShell policy. It scopes `-ExecutionPolicy Bypass` to the xtask script process and its repository-local child-script processes. The host has no MachinePolicy/UserPolicy override. PowerShell scripts use streaming .NET hashes and Windows PowerShell 5.1-compatible path handling. Fixed the provisioning script's parameter-default `$PSScriptRoot` evaluation and replaced a newer `.NET Path.GetRelativePath` use that prevented the existing quantization worker build script from running under Windows PowerShell 5.1.
+- Package execution built the native MSVC worker, CTest passed 9/9, the packaged quantizer static/dynamic smoke passed, the React production bundle and Tauri release executable built, and the portable package staged/promoted to `releases/windows-x64`. Package inventory: 134 hashed files; 96 x64 PE files; total 129,138,217 bytes. The package startup guard verified the exact local executable remained alive for 6 seconds with Vite port 1420 unbound (PID 19036).
+- `cargo xtask verify` passed on the promoted release: all 134 file sizes/hashes matched, all 96 PE files were x64, and startup/no-Vite check passed (PID 17352). The generated executable hash is in `releases/windows-x64/manifest.json` (SHA-256 `0ef0bc529328b670615f95625301035918b1739067a800d95cf4dea0d4da216e`). This run used `--allow-dirty`; the manifest correctly records dirty source and base commit `03b392e`. A clean-source package run remains necessary after commit.
+- Final verification: `cargo xtask test` passed root (103 tests), desktop backend (8), frontend lint/typecheck/Vitest (5)/production build, native CTest 9/9, Python quantization worker tests 11/11. Root and desktop Rust locked offline release builds passed. `cargo fmt --all -- --check`, warning-free Clippy, `git diff --check`, and PowerShell parser checks passed. MSBuild emitted existing CMake `MSB8028` shared-intermediate warning; the worker build and tests passed.
+- During repair, the first invocation exposed and fixed three concrete Windows compatibility issues before succeeding: extended `\\?\\` paths from Rust canonicalization, PowerShell 5.1's delayed `$PSScriptRoot` initialization in parameter defaults, and unavailable hash/path helper methods in PowerShell child processes. The existing release was preserved until verified staging completed.
+- **Next:** commit this verified packaging repair, run a clean-source `cargo xtask package` plus verify, then implement custom dataset formats using the existing input contract and native evaluation boundary. Graph extraction and the interactive explorer follow the dataset/API work.
 
 ## Cargo xtask build system — implemented; package command externally blocked (2026-10-10)
 

@@ -80,6 +80,11 @@ impl Context {
             .join("..")
             .canonicalize()
             .map_err(|error| format!("cannot resolve repository root: {error}"))?;
+        // Rust's Windows canonicalize can return the extended-length `\\?\\`
+        // form. Several project PowerShell scripts and Visual Studio CMake
+        // generators expect ordinary drive paths, so normalize this trusted
+        // repository path once before passing it to child tools.
+        let root = strip_verbatim_prefix(root);
         let windows_powershell = env::var_os("SystemRoot")
             .map(PathBuf::from)
             .map(|root| root.join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
@@ -184,6 +189,11 @@ impl Context {
     ) -> Result<(), String> {
         let mut args = vec![
             OsString::from("-NoProfile"),
+            // The packaging scripts are repository-local and may carry the
+            // Mark-of-the-Web from an archive/download. Keep this exception
+            // scoped to the child PowerShell process; never persist policy.
+            OsString::from("-ExecutionPolicy"),
+            OsString::from("Bypass"),
             OsString::from("-File"),
             self.path(script).into_os_string(),
         ];
@@ -486,6 +496,14 @@ impl Context {
     }
 }
 
+fn strip_verbatim_prefix(path: PathBuf) -> PathBuf {
+    let display = path.as_os_str().to_string_lossy();
+    display
+        .strip_prefix(r"\\?\")
+        .map(PathBuf::from)
+        .unwrap_or(path)
+}
+
 fn verify_startup(release: &Path) -> Result<(), String> {
     let address: SocketAddr = "127.0.0.1:1420".parse().expect("literal socket address");
     if TcpStream::connect_timeout(&address, Duration::from_millis(250)).is_ok() {
@@ -737,6 +755,16 @@ mod tests {
     #[test]
     fn help_is_available_without_arguments() {
         assert_eq!(parse(&[]).unwrap(), Action::Help);
+    }
+
+    #[test]
+    fn normalizes_extended_windows_paths_for_child_tools() {
+        assert_eq!(
+            strip_verbatim_prefix(PathBuf::from(r"\\?\C:\repo\QuantForge")),
+            PathBuf::from(r"C:\repo\QuantForge")
+        );
+        let ordinary = PathBuf::from(r"C:\repo\QuantForge");
+        assert_eq!(strip_verbatim_prefix(ordinary.clone()), ordinary);
     }
 
     #[test]

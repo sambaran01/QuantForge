@@ -1,11 +1,29 @@
 [CmdletBinding()]
 param(
-    [string]$DependencyRoot = (Join-Path $PSScriptRoot '..\build\deps')
+    [string]$DependencyRoot = ''
 )
 
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($DependencyRoot)) {
+    # Windows PowerShell 5.1 evaluates parameter defaults before initializing
+    # $PSScriptRoot. Resolve this default in the script body instead.
+    $DependencyRoot = Join-Path $PSScriptRoot '..\build\deps'
+}
 $dependencyRoot = [System.IO.Path]::GetFullPath($DependencyRoot)
 $null = New-Item -ItemType Directory -Path $dependencyRoot -Force
+
+function Get-HashHex([string]$Path, [string]$Algorithm) {
+    $stream = [IO.File]::OpenRead($Path)
+    $hasher = [Security.Cryptography.HashAlgorithm]::Create($Algorithm)
+    if ($null -eq $hasher) { $stream.Dispose(); throw "Hash algorithm is unavailable: $Algorithm" }
+    try {
+        return [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $hasher.Dispose()
+        $stream.Dispose()
+    }
+}
 
 $ortVersion = '1.30.0'
 $ortPackageName = "microsoft.ml.onnxruntime.$ortVersion.nupkg"
@@ -21,8 +39,8 @@ if (-not (Test-Path -LiteralPath $ortPackagePath -PathType Leaf)) {
     }
 }
 
-$actualSha512 = (Get-FileHash -LiteralPath $ortPackagePath -Algorithm SHA512).Hash
-$expectedSha512 = [Convert]::ToHexString([Convert]::FromBase64String($ortSha512Base64))
+$actualSha512 = Get-HashHex $ortPackagePath 'SHA512'
+$expectedSha512 = [BitConverter]::ToString([Convert]::FromBase64String($ortSha512Base64)).Replace('-', '').ToLowerInvariant()
 if ($actualSha512 -ne $expectedSha512) {
     throw "ONNX Runtime $ortVersion package SHA-512 mismatch"
 }
@@ -35,7 +53,7 @@ if (-not (Test-Path -LiteralPath $runtimeDll -PathType Leaf)) {
 
 $jsonHeader = Join-Path $PSScriptRoot '..\native\third_party\nlohmann\json.hpp'
 $expectedJsonHash = 'AAF127C04CB31C406E5B04A63F1AE89369FCCDE6D8FA7CDDA1ED4F32DFC5DE63'
-if ((Get-FileHash -LiteralPath $jsonHeader -Algorithm SHA256).Hash -ne $expectedJsonHash) {
+if ((Get-HashHex $jsonHeader 'SHA256') -ne $expectedJsonHash.ToLowerInvariant()) {
     throw 'Vendored nlohmann/json v3.12.0 header SHA-256 mismatch'
 }
 

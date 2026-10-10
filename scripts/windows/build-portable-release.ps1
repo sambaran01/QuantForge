@@ -55,6 +55,18 @@ function Invoke-Checked([string]$Executable, [string[]]$Arguments, [string]$Desc
     if ($LASTEXITCODE -ne 0) { throw "$Description failed with exit code $LASTEXITCODE" }
 }
 
+function Get-Sha256Hex([string]$Path) {
+    $stream = [IO.File]::OpenRead($Path)
+    $sha256 = [Security.Cryptography.SHA256]::Create()
+    try {
+        return [BitConverter]::ToString($sha256.ComputeHash($stream)).Replace('-', '').ToLowerInvariant()
+    }
+    finally {
+        $sha256.Dispose()
+        $stream.Dispose()
+    }
+}
+
 function Assert-ManagedRelease([string]$Path) {
     $manifestPath = Join-Path $Path 'manifest.json'
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
@@ -81,7 +93,7 @@ function Assert-ManagedRelease([string]$Path) {
             throw "Existing release file is missing; preserving directory: $relative"
         }
         $file = Get-Item -LiteralPath $fullPath
-        if ($file.Length -ne [long]$entry.bytes -or (Get-FileHash -LiteralPath $fullPath -Algorithm SHA256).Hash -ne [string]$entry.sha256) {
+        if ($file.Length -ne [long]$entry.bytes -or (Get-Sha256Hex $fullPath) -ne [string]$entry.sha256) {
             throw "Existing release file was modified; preserving directory: $relative"
         }
     }
@@ -135,7 +147,11 @@ try {
         Assert-ManagedRelease $releaseDirectory
     }
 
-    Invoke-Checked $powershellPath @('-NoProfile', '-File', (Join-Path $repositoryRoot 'scripts\Provision-WindowsNative.ps1')) 'Provision and verify pinned native dependencies'
+    # These are trusted, repository-local build scripts. Scope the policy
+    # exception to each child process; never change the user's persistent
+    # PowerShell execution policy.
+    $scriptPolicy = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File')
+    Invoke-Checked $powershellPath @($scriptPolicy + (Join-Path $repositoryRoot 'scripts\Provision-WindowsNative.ps1')) 'Provision and verify pinned native dependencies'
 
     $nativeBuildDirectory = Join-Path $repositoryRoot 'build\native\benchmark-worker'
     Invoke-Checked $CMakeExecutable @('-S', (Join-Path $repositoryRoot 'native\benchmark-worker'), '-B', $nativeBuildDirectory, '-G', 'Visual Studio 17 2022', '-A', 'x64') 'Configure native ONNX Runtime worker'
@@ -143,7 +159,7 @@ try {
     Invoke-Checked $ctest @('--test-dir', $nativeBuildDirectory, '-C', 'Release', '--output-on-failure') 'Run native CTest suite'
 
     Invoke-Checked $cargo @('build', '--manifest-path', (Join-Path $repositoryRoot 'Cargo.toml'), '--package', 'quantforge-cli', '--release', '--locked', '--offline') 'Build release CLI'
-    Invoke-Checked $powershellPath @('-NoProfile', '-File', (Join-Path $repositoryRoot 'workers\quantization\build_worker.ps1')) 'Build and smoke-test packaged quantization worker'
+    Invoke-Checked $powershellPath @($scriptPolicy + (Join-Path $repositoryRoot 'workers\quantization\build_worker.ps1')) 'Build and smoke-test packaged quantization worker'
 
     Push-Location (Join-Path $repositoryRoot 'apps\desktop')
     try {
@@ -156,7 +172,7 @@ try {
     $desktopExecutable = Join-Path $repositoryRoot 'apps\desktop\src-tauri\target\release\QuantForge.exe'
     $cliExecutable = Join-Path $repositoryRoot 'target\release\quantforge.exe'
     Invoke-Checked $powershellPath @(
-        '-NoProfile', '-File', (Join-Path $repositoryRoot 'scripts\windows\package-portable.ps1'),
+        $scriptPolicy + (Join-Path $repositoryRoot 'scripts\windows\package-portable.ps1'),
         '-DesktopExecutable', $desktopExecutable,
         '-OutputDirectory', $stagingDirectory,
         '-CliExecutable', $cliExecutable,
@@ -170,7 +186,7 @@ try {
     $promoted = $true
 
     Invoke-Checked $powershellPath @(
-        '-NoProfile', '-File', (Join-Path $repositoryRoot 'scripts\windows\verify-portable-startup.ps1'),
+        $scriptPolicy + (Join-Path $repositoryRoot 'scripts\windows\verify-portable-startup.ps1'),
         '-BundleDirectory', $releaseDirectory,
         '-StartupSeconds', '6',
         '-AllowRepositoryRelease'

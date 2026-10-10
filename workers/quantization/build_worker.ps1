@@ -8,8 +8,8 @@ $repositoryRoot = (Resolve-Path (Join-Path $PSScriptRoot "../..")).Path
 $outputPath = Join-Path $repositoryRoot $OutputDirectory
 $resolvedBuildRoot = [System.IO.Path]::GetFullPath((Join-Path $repositoryRoot "build"))
 $resolvedOutputPath = [System.IO.Path]::GetFullPath($outputPath)
-$relativeOutputPath = [System.IO.Path]::GetRelativePath($resolvedBuildRoot, $resolvedOutputPath)
-if ([System.IO.Path]::IsPathRooted($relativeOutputPath) -or $relativeOutputPath -eq ".." -or $relativeOutputPath.StartsWith("..\", [System.StringComparison]::Ordinal)) {
+$buildRootPrefix = $resolvedBuildRoot.TrimEnd('\') + '\'
+if (-not $resolvedOutputPath.StartsWith($buildRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
     throw "Quantization worker output must stay under the repository build directory."
 }
 

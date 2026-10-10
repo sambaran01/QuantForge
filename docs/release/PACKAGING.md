@@ -6,6 +6,8 @@ The repository provides a native Windows x64 Cargo xtask alias. From the reposit
 
 `cargo xtask verify` checks manifest paths, sizes and SHA-256 hashes, required runtime files, x64 PE architecture, then launches the release executable directly and verifies a six-second startup with the Vite port unbound. `cargo xtask clean --dry-run` previews deletion of a small allowlist of generated build directories; the release directory, datasets and experiments are never cleanup targets. `cargo xtask doctor` reports visible prerequisites but does not install tools or change machine policy.
 
+`cargo xtask package` launches the repository-local build script with `-ExecutionPolicy Bypass` scoped to that child PowerShell process. The builder applies the same process-only setting when it launches the repository's pinned native provisioning, worker build, packaging, and startup-check scripts. It does not change CurrentUser, LocalMachine, or Group Policy settings. This is needed for local scripts marked as downloaded/unsigned on hosts whose effective policy blocks them; machine/user Group Policy still takes precedence. Packaging uses .NET streaming SHA-256/SHA-512 implementations and Windows PowerShell 5.1-compatible path checks so integrity verification does not depend on optional module autoloading or newer .NET path APIs.
+
 ## Current target
 
 Windows x64 is the current target. An initial Tauri NSIS x64 installer was generated locally (33.98 MiB), but Windows returned “Illegal System DLL Relocation” before a silent-install process started; installed launch and worker discovery are unverified. The exact failing DLL and root cause remain unknown; do not claim NSIS is repaired.
