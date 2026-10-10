@@ -15,6 +15,7 @@ MAX_SOURCE_BYTES = 512 * 1024 * 1024
 MAX_ROWS = 100_000
 MAX_FEATURES = 65_536
 MAX_TENSOR_BYTES = 512 * 1024 * 1024
+IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 
 
 class DatasetFailure(Exception):
@@ -57,8 +58,13 @@ def _format(path: Path) -> str:
 
 def inspect_dataset(source_path: str, settings: dict[str, Any]) -> dict[str, Any]:
     """Return actual source schema and a small preview; never infers a target column."""
+    source_candidate = Path(source_path).resolve(strict=True)
+    if source_candidate.is_dir():
+        return _inspect_image_folder(source_candidate)
     path = _safe_file(source_path, "dataset")
     file_format = _format(path)
+    if file_format == "csv" and settings.get("image_manifest"):
+        return _inspect_image_manifest(path, settings)
     if file_format == "csv":
         return _inspect_csv(path)
     if file_format == "parquet":
@@ -80,6 +86,87 @@ def inspect_dataset(source_path: str, settings: dict[str, Any]) -> dict[str, Any
         except (OSError, ValueError, TypeError, KeyError) as error:
             raise DatasetFailure("INVALID_INPUT", f"could not inspect NPZ arrays: {error}") from error
     return _inspect_numpy(path, None, feature_array, label_array, "npz")
+
+
+def _image_files(root: Path) -> list[Path]:
+    files = []
+    for path in root.rglob("*"):
+        if path.suffix.lower() not in IMAGE_EXTENSIONS:
+            continue
+        resolved = path.resolve(strict=True)
+        if not resolved.is_relative_to(root):
+            raise DatasetFailure("INVALID_INPUT", "image dataset contains a path outside its root")
+        if not resolved.is_file():
+            raise DatasetFailure("INVALID_INPUT", "image dataset entry is not a regular file")
+        files.append(resolved)
+    return sorted(files, key=lambda path: path.relative_to(root).as_posix().casefold())
+
+
+def _image_source_digest(root: Path, files: list[Path]) -> tuple[str, int]:
+    digest = hashlib.sha256()
+    total = 0
+    for path in files:
+        relative = path.relative_to(root).as_posix().encode("utf-8")
+        digest.update(len(relative).to_bytes(8, "little")); digest.update(relative)
+        with path.open("rb") as stream:
+            while chunk := stream.read(1024 * 1024):
+                total += len(chunk)
+                digest.update(chunk)
+    return digest.hexdigest(), total
+
+
+def _inspect_image_folder(root: Path) -> dict[str, Any]:
+    classes = sorted((path for path in root.iterdir() if path.is_dir()), key=lambda path: path.name.casefold())
+    if len(classes) < 2:
+        raise DatasetFailure("INVALID_INPUT", "image folder must contain at least two class directories")
+    files = _image_files(root)
+    counts = {path.name: 0 for path in classes}
+    for path in files:
+        relative = path.relative_to(root)
+        if relative.parts[0] in counts:
+            counts[relative.parts[0]] += 1
+    if not files or any(count == 0 for count in counts.values()):
+        raise DatasetFailure("INVALID_INPUT", "every image class directory must contain at least one JPEG or PNG")
+    digest, total = _image_source_digest(root, files)
+    return {"schema_version": 1, "format": "image_folder", "source_path": str(root), "row_count": len(files),
+            "classes": list(counts), "class_counts": counts, "sha256": digest, "source_bytes": total,
+            "preview": [{"path": str(path.relative_to(root)), "label": path.relative_to(root).parts[0]} for path in files[:8]]}
+
+
+def _inspect_image_manifest(manifest: Path, settings: dict[str, Any]) -> dict[str, Any]:
+    root = Path(settings.get("image_root", manifest.parent)).resolve(strict=True)
+    path_column, label_column = settings.get("image_path_column", "image_path"), settings.get("image_label_column", "label")
+    try:
+        with manifest.open("r", encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if not reader.fieldnames or path_column not in reader.fieldnames or label_column not in reader.fieldnames:
+                raise DatasetFailure("INVALID_INPUT", "image manifest must include configured image path and label columns")
+            rows = []
+            labels = {}
+            for index, row in enumerate(reader):
+                raw = Path(row[path_column])
+                image = (root / raw).resolve(strict=True) if not raw.is_absolute() else raw.resolve(strict=True)
+                if not image.is_relative_to(root) or image.suffix.lower() not in IMAGE_EXTENSIONS or not image.is_file():
+                    raise DatasetFailure("INVALID_INPUT", f"image manifest row {index + 2} has an invalid or out-of-root JPEG/PNG path")
+                label = row[label_column]
+                if not label:
+                    raise DatasetFailure("INVALID_INPUT", f"image manifest row {index + 2} has an empty label")
+                labels[label] = labels.get(label, 0) + 1
+                rows.append((image, label))
+    except (OSError, UnicodeError, csv.Error) as error:
+        raise DatasetFailure("INVALID_INPUT", f"could not read image manifest: {error}") from error
+    if len(rows) < 2 or len(labels) < 2:
+        raise DatasetFailure("INVALID_INPUT", "image manifest requires at least two samples and two classes")
+    digest = hashlib.sha256()
+    total = 0
+    manifest_hash, manifest_size = _hash_file(manifest)
+    digest.update(manifest_hash.encode("ascii")); total += manifest_size
+    for image, _ in rows:
+        image_hash, size = _hash_file(image); digest.update(image_hash.encode("ascii")); total += size
+    return {"schema_version": 1, "format": "image_manifest", "source_path": str(manifest), "image_root": str(root),
+            "row_count": len(rows), "classes": sorted(labels, key=str.casefold), "class_counts": labels,
+            "sha256": digest.hexdigest(), "source_bytes": total,
+            "preview": [{"path": str(image.relative_to(root)), "label": label} for image, label in rows[:8]]}
 
 
 def _inspect_csv(path: Path) -> dict[str, Any]:
@@ -531,14 +618,23 @@ def prepare_dataset(source_path: str, output_directory: str, model_path: str,
 
 def _prepare_typed_dataset(source_path: str, output_directory: str, model_path: str,
                            model_sha256: str, settings: dict[str, Any]) -> dict[str, Any]:
-    """Prepare schema-v2, hash-bound named tensor rows from existing numeric readers."""
+    """Prepare schema-v2, hash-bound named tensor rows from numeric or image readers."""
     import numpy as np
-    source = _safe_file(source_path, "dataset")
+    source = Path(source_path).resolve(strict=True)
+    image_mode = source.is_dir() or bool(settings.get("image_manifest"))
+    if not image_mode and not source.is_file():
+        raise DatasetFailure("INVALID_INPUT", "dataset source must be a regular file or an image folder")
     output = Path(output_directory).resolve(strict=True)
     if not output.is_dir() or any(output.iterdir()):
         raise DatasetFailure("INVALID_INPUT", "dataset output directory must exist and be empty")
-    source_sha256, source_bytes = _hash_file(source)
-    if settings.get("source_sha256") != source_sha256:
+    if image_mode:
+        image_rows = _read_image_rows(source, settings)
+        source_sha256, _manifest_bytes = (image_rows["sha256"], image_rows["source_bytes"]) if source.is_dir() else _hash_file(source)
+        source_bytes = image_rows["source_bytes"]
+        image_rows["dataset_fingerprint"] = image_rows["sha256"]
+    else:
+        source_sha256, source_bytes = _hash_file(source)
+    if settings.get("source_sha256") != source_sha256 and not (source.is_dir() and settings.get("source_sha256") == "image-folder"):
         raise DatasetFailure("INVALID_INPUT", "dataset source SHA-256 does not match request")
     labels_path = _safe_file(settings.get("labels_path", ""), "labels") if settings.get("labels_path") else None
     labels_sha256 = _hash_file(labels_path)[0] if labels_path else None
@@ -572,7 +668,11 @@ def _prepare_typed_dataset(source_path: str, output_directory: str, model_path: 
                  "tensor(int8)": "int8", "tensor(bool)": "bool"}
     numpy_types = {"float32": "<f4", "float16": "<f2", "float64": "<f8", "int32": "<i4",
                    "int64": "<i8", "uint8": "u1", "int8": "i1", "bool": "?"}
-    _, features, labels, feature_names, row_indices = _read_records(source, settings)
+    if image_mode:
+        features, labels, feature_names = image_rows["features"], image_rows["labels"], ["image"]
+        row_indices = list(range(len(labels)))
+    else:
+        _, features, labels, feature_names, row_indices = _read_records(source, settings)
     name_index = {name: index for index, name in enumerate(feature_names)}
     converted: dict[str, Any] = {}
     mapping_meta = []
@@ -600,12 +700,17 @@ def _prepare_typed_dataset(source_path: str, output_directory: str, model_path: 
         if not isinstance(source_fields, str) or not source_fields:
             raise DatasetFailure("INVALID_INPUT", f"input {name} requires source with comma-separated dataset fields")
         fields = [part.strip() for part in source_fields.split(",")]
-        if any(field not in name_index for field in fields):
+        if image_mode:
+            if fields != ["image"] or len(tensors) != 1:
+                raise DatasetFailure("INVALID_INPUT", "image datasets require one image tensor input mapped from source 'image'")
+        elif any(field not in name_index for field in fields):
             raise DatasetFailure("INVALID_INPUT", f"input {name} source references an unavailable dataset field")
         expected = math.prod(sample_shape)
-        if len(fields) != expected:
+        if image_mode and features.shape[1] != expected:
+            raise DatasetFailure("INVALID_INPUT", f"preprocessed image contains {features.shape[1]} values but input {name} shape requires {expected}")
+        if not image_mode and len(fields) != expected:
             raise DatasetFailure("INVALID_INPUT", f"input {name} maps {len(fields)} fields but its sample shape requires {expected} elements")
-        values = np.asarray(features[:, [name_index[field] for field in fields]], dtype=np.float64)
+        values = np.asarray(features if image_mode else features[:, [name_index[field] for field in fields]], dtype=np.float64)
         if not np.isfinite(values).all():
             raise DatasetFailure("INVALID_INPUT", f"input {name} contains non-finite values")
         if dtype.startswith("int") or dtype == "uint8" or dtype == "bool":
@@ -641,8 +746,11 @@ def _prepare_typed_dataset(source_path: str, output_directory: str, model_path: 
     validation_rows = [row for row in row_indices if row in validation]
     if not calibration_rows or not validation_rows:
         raise DatasetFailure("INVALID_INPUT", "typed split must leave calibration and validation samples")
-    dataset_id = f"dataset-{hashlib.sha256((source_sha256 + (labels_sha256 or '')).encode()).hexdigest()[:24]}"
-    preprocess_id = hashlib.sha256(json.dumps({"source_sha256": source_sha256, "mappings": mapping_meta, "seed": seed, "validation_fraction": float(fraction)}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    provenance_hash = image_rows.get("dataset_fingerprint", source_sha256) if image_mode else source_sha256
+    dataset_id = f"dataset-{hashlib.sha256((provenance_hash + (labels_sha256 or '')).encode()).hexdigest()[:24]}"
+    preprocess_id = hashlib.sha256(json.dumps({"source_sha256": provenance_hash, "mappings": mapping_meta,
+        "image_preprocessing": image_rows.get("preprocessing") if image_mode else None,
+        "seed": seed, "validation_fraction": float(fraction)}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     samples_dir = output / "samples"
     samples_dir.mkdir()
     manifests = {}
@@ -673,17 +781,116 @@ def _prepare_typed_dataset(source_path: str, output_directory: str, model_path: 
         "dataset_id": dataset_id, "split": "calibration", "preprocessing_id": preprocess_id,
         "inputs": mapping_meta, "samples": calibration_contract_samples, "quantization_eligible": False,
         "quantization_reason": "Current calibration and quantization strategies require the legacy single float32 input contract."})
-    config = {"schema_version": 2, "source_path": str(source), "format": _format(source), "source_sha256": source_sha256,
+    config = {"schema_version": 2, "source_path": str(source), "format": "image_folder" if source.is_dir() else "image_manifest" if image_mode else _format(source), "source_sha256": source_sha256,
         "source_bytes": source_bytes, "labels_source_sha256": labels_sha256, "model_sha256": model_sha256,
         "dataset_id": dataset_id, "preprocessing_id": preprocess_id, "sample_count": len(labels),
         "calibration_count": len(calibration_rows), "evaluation_count": len(validation_rows), "seed": seed,
-        "tensor_contract": contract, "input_mappings": mapping_meta, "quantization_eligible": False}
+        "tensor_contract": contract, "input_mappings": mapping_meta, "image_preprocessing": image_rows.get("preprocessing") if image_mode else None,
+        "dataset_fingerprint": image_rows.get("dataset_fingerprint") if image_mode else None, "quantization_eligible": False}
     _write_json(output / "dataset-config.json", config)
-    return {"dataset_id": dataset_id, "format": _format(source), "sample_count": len(labels),
+    return {"dataset_id": dataset_id, "format": "image_folder" if source.is_dir() else "image_manifest" if image_mode else _format(source), "sample_count": len(labels),
         "calibration_count": len(calibration_rows), "evaluation_count": len(validation_rows),
         "source_sha256": source_sha256, "labels_sha256": labels_sha256, "preprocessing_id": preprocess_id,
-        "input_mappings": mapping_meta, "quantization_eligible": False,
+        "input_mappings": mapping_meta, "image_preprocessing": image_rows.get("preprocessing") if image_mode else None,
+        "dataset_fingerprint": image_rows.get("dataset_fingerprint") if image_mode else None, "quantization_eligible": False,
         "output_files": ["calibration-manifest.json", "validation-manifest.json", "calibration-contract.json", "input-contract.json", "dataset-config.json"]}
+
+
+def _read_image_rows(source: Path, settings: dict[str, Any]) -> dict[str, Any]:
+    """Decode and preprocess a small image dataset deterministically; reject any corrupt sample."""
+    import numpy as np
+    try:
+        from PIL import Image, ImageOps
+    except ImportError as error:
+        raise DatasetFailure("UNSUPPORTED_MODEL", "image datasets require the bundled Pillow decoder") from error
+    if source.is_dir():
+        root = source
+        classes = sorted((path.name for path in root.iterdir() if path.is_dir()), key=str.casefold)
+        if len(classes) < 2:
+            raise DatasetFailure("INVALID_INPUT", "image folder must contain at least two class directories")
+        records = [(path, path.relative_to(root).parts[0]) for path in _image_files(root)]
+        digest, source_bytes = _image_source_digest(root, [path for path, _ in records])
+    else:
+        preview = _inspect_image_manifest(source, settings)
+        root = Path(preview["image_root"])
+        records = []
+        with source.open("r", encoding="utf-8-sig", newline="") as stream:
+            for row in csv.DictReader(stream):
+                raw = Path(row[settings.get("image_path_column", "image_path")])
+                image = raw.resolve(strict=True) if raw.is_absolute() else (root / raw).resolve(strict=True)
+                records.append((image, row[settings.get("image_label_column", "label")]))
+        classes = preview["classes"]
+        digest, source_bytes = preview["sha256"], preview["source_bytes"]
+    config = settings.get("image_preprocessing")
+    if not isinstance(config, dict):
+        raise DatasetFailure("INVALID_INPUT", "image_preprocessing must explicitly configure resize, color, layout, and dtype")
+    preset = config.get("preset")
+    defaults = {"mnist": {"color": "grayscale", "mean": [0.0], "std": [1.0]},
+                "imagenet": {"color": "rgb", "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]}}
+    merged = {**defaults.get(preset, {}), **config}
+    color = merged.get("color")
+    layout = merged.get("layout")
+    dtype = merged.get("dtype", "float32")
+    size = merged.get("resize")
+    if color not in {"rgb", "grayscale"} or layout not in {"nchw", "nhwc"} or dtype not in {"float32", "uint8"}:
+        raise DatasetFailure("INVALID_INPUT", "image color must be rgb/grayscale, layout nchw/nhwc, and dtype float32/uint8")
+    if not isinstance(size, list) or len(size) != 2 or any(type(value) is not int or value < 1 or value > 4096 for value in size):
+        raise DatasetFailure("INVALID_INPUT", "image_preprocessing.resize must be [height,width] in 1..=4096")
+    crop = merged.get("center_crop")
+    if crop is not None and (not isinstance(crop, list) or len(crop) != 2 or any(type(v) is not int or v < 1 or v > min(size) for v in crop)):
+        raise DatasetFailure("INVALID_INPUT", "center_crop must be a valid [height,width] within resized image")
+    interpolation = merged.get("interpolation", "bilinear")
+    resampling = {"nearest": Image.Resampling.NEAREST, "bilinear": Image.Resampling.BILINEAR,
+                  "bicubic": Image.Resampling.BICUBIC, "lanczos": Image.Resampling.LANCZOS}.get(interpolation)
+    if resampling is None:
+        raise DatasetFailure("INVALID_INPUT", "image interpolation must be nearest, bilinear, bicubic, or lanczos")
+    channels = 1 if color == "grayscale" else 3
+    mean = np.asarray(merged.get("mean", [0.0] * channels), dtype=np.float32)
+    std = np.asarray(merged.get("std", [1.0] * channels), dtype=np.float32)
+    if mean.shape != (channels,) or std.shape != (channels,) or not np.isfinite(mean).all() or not np.isfinite(std).all() or np.any(std <= 0):
+        raise DatasetFailure("INVALID_INPUT", f"image mean/std must each contain {channels} finite values and std must be positive")
+    if dtype == "uint8" and (np.any(mean != 0) or np.any(std != 1) or merged.get("scale", "none") != "none"):
+        raise DatasetFailure("INVALID_INPUT", "uint8 image output supports only scale='none', mean=0, and std=1")
+    if dtype == "float32" and merged.get("scale", "zero_one") not in {"none", "zero_one"}:
+        raise DatasetFailure("INVALID_INPUT", "float32 image scale must be none or zero_one")
+    if len(records) < 2 or len(records) > MAX_ROWS:
+        raise DatasetFailure("RESOURCE_LIMIT", f"image dataset sample count must be in 2..={MAX_ROWS} for this materialized preparation path")
+    mapping = {label: index for index, label in enumerate(classes)}
+    output = np.empty((len(records), channels * (crop or size)[0] * (crop or size)[1]), dtype=np.uint8 if dtype == "uint8" else np.float32)
+    labels = np.empty(len(records), dtype=np.uint32)
+    for index, (path, label) in enumerate(records):
+        if label not in mapping:
+            raise DatasetFailure("INVALID_INPUT", f"image dataset label '{label}' is not in the deterministic class mapping")
+        try:
+            with Image.open(path) as opened:
+                image = ImageOps.exif_transpose(opened).convert("RGB" if color == "rgb" else "L")
+                image = image.resize((size[1], size[0]), resampling)
+                if crop:
+                    left, top = (size[1] - crop[1]) // 2, (size[0] - crop[0]) // 2
+                    image = image.crop((left, top, left + crop[1], top + crop[0]))
+                array = np.asarray(image)
+        except (OSError, ValueError, Image.DecompressionBombError) as error:
+            raise DatasetFailure("INVALID_INPUT", f"cannot decode image '{path.name}': {error}") from error
+        if channels == 1:
+            array = array[..., None]
+        if layout == "nchw":
+            array = np.transpose(array, (2, 0, 1))
+        if dtype == "float32":
+            array = array.astype(np.float32)
+            if merged.get("scale", "zero_one") == "zero_one":
+                array /= 255.0
+            shape = (channels, *(crop or size)) if layout == "nchw" else (*(crop or size), channels)
+            reshape = (channels, -1) if layout == "nchw" else (-1, channels)
+            if layout == "nchw":
+                array = (array.reshape(reshape) - mean[:, None]) / std[:, None]
+            else:
+                array = (array.reshape(reshape) - mean) / std
+        output[index] = array.reshape(-1)
+        labels[index] = mapping[label]
+    if output.nbytes > MAX_TENSOR_BYTES:
+        raise DatasetFailure("RESOURCE_LIMIT", "preprocessed image tensors exceed 512 MiB")
+    return {"features": output, "labels": labels, "sha256": digest, "source_bytes": source_bytes,
+            "preprocessing": {**merged, "class_mapping": mapping, "sample_count": len(records)}}
 
 
 def _write_partition(directory: Path, indices: list[int], features: Any, labels: Any, input_name: str) -> list[dict[str, Any]]:

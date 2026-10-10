@@ -503,9 +503,12 @@ def _dataset_operation(request: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(inputs["source_path"], str) or not isinstance(inputs["source_sha256"], str):
             raise WorkerFailure("INVALID_INPUT", "source_path and source_sha256 must be strings")
         source = Path(inputs["source_path"]).resolve(strict=True)
-        if _hash_file(source)[0] != inputs["source_sha256"]:
+        if source.is_dir():
+            if inputs["source_sha256"] != "image-folder":
+                raise WorkerFailure("INVALID_INPUT", "image-folder source marker is invalid")
+        elif _hash_file(source)[0] != inputs["source_sha256"]:
             raise WorkerFailure("INVALID_INPUT", "dataset source SHA-256 does not match the request")
-        settings = _object(request["settings"], set(), {"labels_path", "feature_array", "label_array"}, "settings")
+        settings = _object(request["settings"], set(), {"labels_path", "feature_array", "label_array", "image_manifest", "image_root", "image_path_column", "image_label_column"}, "settings")
         if inputs.get("labels_path"):
             labels = Path(inputs["labels_path"]).resolve(strict=True)
             if not isinstance(inputs.get("labels_sha256"), str) or _hash_file(labels)[0] != inputs["labels_sha256"]:
@@ -524,10 +527,13 @@ def _dataset_operation(request: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(inputs[name], str) or not inputs[name]:
             raise WorkerFailure("INVALID_INPUT", f"{name} must be a non-empty path or digest")
     settings = _object(request["settings"], {"seed", "validation_fraction", "preprocessing"},
-                       {"source_sha256", "labels_path", "labels_sha256", "feature_columns", "target_column", "feature_array", "label_array", "label_mapping", "missing_value_policy", "impute_value"},
+                       {"source_sha256", "labels_path", "labels_sha256", "feature_columns", "target_column", "feature_array", "label_array", "label_mapping", "missing_value_policy", "impute_value", "typed_contract", "image_manifest", "image_root", "image_path_column", "image_label_column", "image_preprocessing"},
                        "settings")
     source = Path(inputs["source_path"]).resolve(strict=True)
-    if _hash_file(source)[0] != inputs["source_sha256"]:
+    if source.is_dir():
+        if inputs["source_sha256"] != "image-folder" or not settings.get("typed_contract") or not settings.get("image_preprocessing"):
+            raise WorkerFailure("INVALID_INPUT", "image folders require typed_contract, image_preprocessing, and the image-folder source marker")
+    elif _hash_file(source)[0] != inputs["source_sha256"]:
         raise WorkerFailure("INVALID_INPUT", "dataset source SHA-256 does not match the request")
     if settings.get("source_sha256") != inputs["source_sha256"]:
         raise WorkerFailure("INVALID_INPUT", "dataset settings source SHA-256 does not match the request")

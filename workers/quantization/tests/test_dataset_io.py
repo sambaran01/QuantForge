@@ -198,6 +198,47 @@ class DatasetReaderTests(unittest.TestCase):
             right = np.fromfile(output / sample["inputs"]["right"]["path"], dtype="<i8").reshape(1, 1)
             self.assertEqual(int(np.argmax(session.run(["scores"], {"left": left, "right": right})[0][0])), sample["label"])
 
+    def test_raw_jpeg_png_image_folder_preprocesses_and_runs_real_onnx(self) -> None:
+        from PIL import Image
+        from dataset_io import _read_image_rows
+        root = self.root / "images"
+        for label, pixel in (("cat", (255, 0, 0)), ("dog", (0, 0, 255))):
+            (root / label).mkdir(parents=True)
+            Image.new("RGB", (3, 2), pixel).save(root / label / "sample.png")
+            Image.new("RGB", (3, 2), pixel).save(root / label / "sample.jpg")
+        config = {"image_preprocessing": {"resize": [1, 1], "color": "rgb", "layout": "nchw", "dtype": "float32", "scale": "zero_one"}}
+        first = _read_image_rows(root, config)
+        second = _read_image_rows(root, config)
+        self.assertEqual(first["sha256"], second["sha256"])
+        np.testing.assert_array_equal(first["features"], second["features"])
+        self.assertEqual(first["features"].shape, (4, 3))
+        self.assertGreater(first["features"][0, 0], 0.9)
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "input", "element_type": "float32", "shape": ["batch", 3], "layout": "explicit", "source": "image"}],
+            "outputs": [{"name": "output", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "output", "class_dimension": 1, "labels": [], "logits": True, "top_k": 1}}
+        settings = {"source_sha256": "image-folder", "seed": 7, "validation_fraction": 0.5,
+            "preprocessing": {"kind": "none"}, "typed_contract": contract, **config}
+        output = self.root / "prepared-images"; output.mkdir()
+        prepare_dataset(str(root), str(output), str(MODEL), hashlib.sha256(MODEL.read_bytes()).hexdigest(), settings)
+        manifest = json.loads((output / "validation-manifest.json").read_text())
+        session = ort.InferenceSession(str(MODEL), providers=["CPUExecutionProvider"])
+        correct = 0
+        for sample in manifest["samples"]:
+            tensor = np.fromfile(output / sample["inputs"]["input"]["path"], dtype="<f4").reshape(1, 3)
+            prediction = int(np.argmax(session.run(None, {"input": tensor})[0][0]))
+            correct += prediction == sample["label"]
+        self.assertEqual(correct, len(manifest["samples"]))
+
+    def test_corrupt_image_is_not_silently_skipped(self) -> None:
+        from dataset_io import _read_image_rows
+        root = self.root / "corrupt"
+        for label in ("a", "b"):
+            (root / label).mkdir(parents=True)
+            (root / label / "bad.png").write_bytes(b"not a PNG")
+        with self.assertRaisesRegex(DatasetFailure, "cannot decode image"):
+            _read_image_rows(root, {"image_preprocessing": {"resize": [1, 1], "color": "grayscale", "layout": "nchw", "dtype": "float32"}})
+
 
 if __name__ == "__main__":
     unittest.main()

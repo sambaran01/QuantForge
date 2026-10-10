@@ -111,6 +111,16 @@ fn canonical_file(path: &str, label: &str) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
+fn canonical_dataset(path: &str) -> Result<PathBuf, String> {
+    let canonical = Path::new(path)
+        .canonicalize()
+        .map_err(|error| format!("cannot access dataset source: {error}"))?;
+    if !canonical.is_file() && !canonical.is_dir() {
+        return Err("dataset source must be a regular file or directory".into());
+    }
+    Ok(canonical)
+}
+
 fn cli_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let current_executable = std::env::current_exe()
         .ok()
@@ -304,7 +314,7 @@ async fn inspect_dataset(
     labels_path: Option<String>,
     settings: Value,
 ) -> Result<Value, String> {
-    let source = canonical_file(&source_path, "dataset source")?;
+    let source = canonical_dataset(&source_path)?;
     let labels = labels_path
         .map(|path| canonical_file(&path, "dataset labels"))
         .transpose()?;
@@ -335,7 +345,7 @@ async fn prepare_dataset(
     output_path: String,
     settings: Value,
 ) -> Result<Value, String> {
-    let source = canonical_file(&source_path, "dataset source")?;
+    let source = canonical_dataset(&source_path)?;
     let model = canonical_file(&model_path, "ONNX model")?;
     let labels = labels_path
         .map(|path| canonical_file(&path, "dataset labels"))

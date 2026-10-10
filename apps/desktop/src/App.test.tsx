@@ -161,7 +161,7 @@ describe("QuantForge desktop navigation", () => {
     await user.click(navigation.getByRole("button", { name: /Autopilot/ }));
     await user.click(screen.getByRole("button", { name: "Browse ONNX model" }));
     await user.click(screen.getByRole("button", { name: "Browse Experiment output folder" }));
-    await user.click(screen.getByRole("button", { name: "Browse Dataset file" }));
+    await user.click(screen.getByRole("button", { name: "Browse Dataset file or image manifest" }));
     expect(await screen.findByText("CSV · 12 rows")).toBeTruthy();
     await user.clear(screen.getByRole("textbox", { name: "Ordered feature columns" }));
     await user.type(screen.getByRole("textbox", { name: "Ordered feature columns" }), "f0, f1");
@@ -205,7 +205,7 @@ describe("QuantForge desktop navigation", () => {
     openMock.mockResolvedValueOnce("C:\\datasets\\classes.npz");
     render(<App />);
     await user.click(within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("button", { name: /Autopilot/ }));
-    await user.click(screen.getByRole("button", { name: "Browse Dataset file" }));
+    await user.click(screen.getByRole("button", { name: "Browse Dataset file or image manifest" }));
     expect(await screen.findByText("NPZ · null rows")).toBeTruthy();
     await user.type(screen.getByRole("textbox", { name: "Feature array key" }), "features");
     await user.type(screen.getByRole("textbox", { name: "Label array key" }), "labels");
@@ -230,7 +230,7 @@ describe("QuantForge desktop navigation", () => {
     const first = render(<App />);
     const navigation = within(screen.getByRole("navigation", { name: "Main navigation" }));
     await user.click(navigation.getByRole("button", { name: /Autopilot/ }));
-    await user.click(screen.getByRole("button", { name: "Browse Dataset file" }));
+    await user.click(screen.getByRole("button", { name: "Browse Dataset file or image manifest" }));
     await user.type(screen.getByRole("textbox", { name: "Configuration name" }), "Reusable table");
     await user.type(screen.getByRole("textbox", { name: "Ordered feature columns" }), "f2, f0, f1");
     await user.type(screen.getByRole("textbox", { name: "Target column" }), "class");

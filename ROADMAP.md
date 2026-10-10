@@ -50,3 +50,9 @@ Linux builds and packages are deferred beyond the current release target. Existi
 ## Release gates
 
 See `docs/development/TESTING.md`, `docs/engineering/BENCHMARKING.md`, `docs/release/PACKAGING.md` and `DEMO.md`. No public speedup claims until supported by repeatable real-device results.
+
+## vNext phase evidence (2026-10-10)
+
+- [ ] Phase 2 image data: initial raw JPEG/PNG folder and CSV manifest reader, preprocessing, typed manifest generation, and real ONNX fixture tests are present. Autopilot/package/UI end-to-end acceptance has not been verified; current materialized size limits still apply.
+- [ ] Phase 3 out-of-core reader: not started; existing preparation limits remain.
+- [ ] Phase 4 ONNX Runtime operator profiling and Graph Explorer timing overlays: not started.

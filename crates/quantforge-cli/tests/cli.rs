@@ -1369,3 +1369,101 @@ fn typed_dataset_runs_through_autopilot_and_persists_restorable_contract() {
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(windows)]
+#[test]
+fn image_folder_runs_through_prepare_typed_autopilot_and_sqlite() {
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixture = repository.join("workers/quantization/tests/fixtures/image-classifier");
+    let model = fixture.join("image-classifier.onnx");
+    let native =
+        repository.join("build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe");
+    let quantizer = repository.join("build/quantization-package/quantforge-quantization-worker/quantforge-quantization-worker.exe");
+    assert!(
+        native.is_file(),
+        "native worker must be built by the Windows integration-test setup"
+    );
+    assert!(
+        quantizer.is_file(),
+        "bundled Python worker must be built by the Windows integration-test setup"
+    );
+    let root =
+        std::env::temp_dir().join(format!("quantforge-image-autopilot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let contract = serde_json::json!({
+        "schema_version": 2,
+        "inputs": [{"name":"image","element_type":"float32","shape":["batch",3,1,1],"layout":"nchw","source":"image"}],
+        "outputs": [{"name":"scores","element_type":"float32","shape":["batch",2],"layout":"nc"}],
+        "output_adapter": {"kind":"scores","tensor":"scores","class_dimension":1,"labels":["cat","dog"],"logits":true,"top_k":1}
+    });
+    let config = serde_json::json!({"seed":7,"validation_fraction":0.5,"preprocessing":{"kind":"none"},
+        "typed_contract":contract,
+        "image_preprocessing":{"resize":[1,1],"color":"rgb","layout":"nchw","dtype":"float32","scale":"zero_one"}});
+    let config_path = root.join("dataset.json");
+    std::fs::write(&config_path, serde_json::to_vec(&config).unwrap()).unwrap();
+    let prepared_dir = root.join("prepared");
+    let prepare = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["dataset", "prepare", "--source"])
+        .arg(&fixture)
+        .args(["--model"])
+        .arg(&model)
+        .args(["--config"])
+        .arg(&config_path)
+        .args(["--output"])
+        .arg(&prepared_dir)
+        .args(["--worker"])
+        .arg(&quantizer)
+        .arg("--json")
+        .output()
+        .expect("image dataset preparation starts");
+    assert!(
+        prepare.status.success(),
+        "{}",
+        String::from_utf8_lossy(&prepare.stderr)
+    );
+    let prepared: serde_json::Value = serde_json::from_slice(&prepare.stdout).unwrap();
+    assert_eq!(prepared["sample_count"], 4);
+    assert_eq!(prepared["format"], "image_folder");
+    let output = root.join("experiment");
+    let run = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["autopilot", "--model"])
+        .arg(&model)
+        .args(["--dataset"])
+        .arg(&prepared_dir)
+        .args(["--calibration"])
+        .arg(prepared_dir.join("calibration-contract.json"))
+        .args(["--validation"])
+        .arg(prepared_dir.join("validation-manifest.json"))
+        .args(["--preprocess"])
+        .arg(prepared_dir.join("input-contract.json"))
+        .args([
+            "--metric",
+            "top1-accuracy",
+            "--candidates",
+            "baseline,static-int8,dynamic-int8",
+            "--max-candidates",
+            "3",
+            "--thread-counts",
+            "1",
+            "--graph-optimization-levels",
+            "disable",
+            "--output",
+        ])
+        .arg(&output)
+        .arg("--json")
+        .env("QUANTFORGE_BENCHMARK_WORKER", &native)
+        .output()
+        .expect("image Autopilot starts");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&run.stdout).unwrap();
+    assert_eq!(report["baseline"]["top1_accuracy"], 1.0);
+    assert_eq!(report["baseline"]["sample_count"], 2);
+    assert_eq!(report["quantization_eligibility"]["eligible"], false);
+    assert!(output.join("experiments.sqlite").is_file());
+    std::fs::remove_dir_all(root).unwrap();
+}

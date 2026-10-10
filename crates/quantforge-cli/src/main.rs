@@ -2492,9 +2492,13 @@ fn dataset_command(options: &[String]) -> Result<(), (u8, String)> {
         .map_err(|error| (2, format!("cannot access dataset source: {error}")))?;
     let model = std::fs::canonicalize(model)
         .map_err(|error| (2, format!("cannot access ONNX model: {error}")))?;
-    let source_hash = quantforge_core::artifacts::fingerprint_file(&source)
-        .map_err(|error| (2, format!("cannot fingerprint dataset source: {error}")))?
-        .0;
+    let source_hash = if source.is_dir() {
+        "image-folder".to_owned()
+    } else {
+        quantforge_core::artifacts::fingerprint_file(&source)
+            .map_err(|error| (2, format!("cannot fingerprint dataset source: {error}")))?
+            .0
+    };
     let model_hash = quantforge_core::artifacts::fingerprint_file(&model)
         .map_err(|error| (2, format!("cannot fingerprint ONNX model: {error}")))?
         .0;
@@ -2670,8 +2674,13 @@ fn dataset_inspect_command(options: &[String]) -> Result<(), (u8, String)> {
         source.ok_or_else(|| (2, "dataset inspect requires --source PATH".into()))?,
     )
     .map_err(|error| (2, format!("cannot access dataset source: {error}")))?;
-    let (source_hash, _) = quantforge_core::artifacts::fingerprint_file(&source)
-        .map_err(|error| (2, format!("cannot fingerprint dataset source: {error}")))?;
+    let source_hash = if source.is_dir() {
+        "image-folder".to_owned()
+    } else {
+        quantforge_core::artifacts::fingerprint_file(&source)
+            .map_err(|error| (2, format!("cannot fingerprint dataset source: {error}")))?
+            .0
+    };
     let mut settings = serde_json::Map::new();
     if let Some(config_path) = config_path {
         settings = serde_json::from_slice(
