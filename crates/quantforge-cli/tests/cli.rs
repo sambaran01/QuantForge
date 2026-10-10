@@ -668,7 +668,9 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
         .expect("dynamic candidate record");
     assert_eq!(dynamic["state"], "feasible");
     assert_eq!(dynamic["accuracy"], 1.0);
-    assert_eq!(dynamic["benchmark_sample_count"], 500);
+    // A near-tied finalist may have three additional 500-sample rounds
+    // persisted into this total, so require the initial protocol minimum.
+    assert!(dynamic["benchmark_sample_count"].as_u64().unwrap() >= 500);
     let selected_id = report["comparison"]["selected_candidate_id"]
         .as_str()
         .expect("comparison selects a feasible candidate");
