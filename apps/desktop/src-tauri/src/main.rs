@@ -8,8 +8,11 @@ use serde::Deserialize;
 use serde_json::Value;
 use std::{
     collections::HashSet,
+    fs::{self, OpenOptions},
+    io,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager, State};
@@ -18,6 +21,8 @@ use tokio::{
     process::{Child, Command},
     sync::{Mutex, MutexGuard},
 };
+
+static EXPORT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct DesktopState {
@@ -308,6 +313,305 @@ fn export_report(
     std::fs::write(destination, bytes).map_err(|error| format!("could not export report: {error}"))
 }
 
+fn export_verified_model(
+    artifact: &Path,
+    expected_sha256: &str,
+    expected_bytes: u64,
+    source_model: Option<&Path>,
+    destination: &Path,
+) -> Result<Value, String> {
+    let source = if let Some(source) = source_model {
+        let source = source
+            .canonicalize()
+            .map_err(|error| format!("cannot access source model: {error}"))?;
+        let (digest, _) = quantforge_core::artifacts::fingerprint_file(&source)
+            .map_err(|error| format!("could not verify source model: {error}"))?;
+        if digest != expected_sha256 {
+            return Err("selected source model does not match the chosen candidate digest".into());
+        }
+        source
+    } else {
+        artifact
+            .canonicalize()
+            .map_err(|error| format!("cannot access selected model artifact: {error}"))?
+    };
+    let actual_digest = quantforge_core::artifacts::fingerprint_file(&source)
+        .map_err(|error| format!("could not verify selected model artifact: {error}"))?;
+    if actual_digest.0 != expected_sha256 {
+        return Err(
+            "selected model artifact digest does not match persisted comparison evidence".into(),
+        );
+    }
+    let footprint = quantforge_core::onnx_artifact::inspect_onnx_artifact(&source)
+        .map_err(|error| format!("selected candidate is not a valid ONNX artifact: {error}"))?;
+    if footprint.total_bytes != expected_bytes {
+        return Err(format!(
+            "selected model footprint is {} bytes, but comparison evidence records {expected_bytes} bytes",
+            footprint.total_bytes
+        ));
+    }
+
+    let destination = destination.to_path_buf();
+    let parent = destination
+        .parent()
+        .ok_or("export destination requires a parent folder")?
+        .canonicalize()
+        .map_err(|error| format!("cannot access export folder: {error}"))?;
+    if !parent.is_dir() {
+        return Err("export destination parent must be a directory".into());
+    }
+    let name = destination
+        .file_name()
+        .filter(|name| !name.is_empty())
+        .ok_or("export destination requires a file name")?;
+    let destination = parent.join(name);
+    if fs::symlink_metadata(&destination).is_ok() {
+        return Err("export destination already exists; choose a new file name".into());
+    }
+
+    let source_parent = source
+        .parent()
+        .ok_or("selected ONNX model has no parent folder")?;
+    let mut created_sidecars = Vec::new();
+    let sidecar_result = (|| -> Result<(), String> {
+        for external in &footprint.external_data_files {
+            let external_source = external.path.canonicalize().map_err(|error| {
+                format!(
+                    "cannot access required external tensor data {}: {error}",
+                    external.location
+                )
+            })?;
+            if !external_source.starts_with(source_parent) {
+                return Err(format!(
+                    "external tensor data {} escapes the model folder",
+                    external.location
+                ));
+            }
+            let (digest, size) = quantforge_core::artifacts::fingerprint_file(&external_source)
+                .map_err(|error| {
+                    format!(
+                        "could not verify external tensor data {}: {error}",
+                        external.location
+                    )
+                })?;
+            if digest != external.sha256 || size != external.bytes {
+                return Err(format!(
+                    "external tensor data {} failed integrity validation",
+                    external.location
+                ));
+            }
+            let relative = Path::new(&external.location);
+            if relative.is_absolute()
+                || relative
+                    .components()
+                    .any(|part| !matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(format!(
+                    "external tensor location {} is not a safe relative path",
+                    external.location
+                ));
+            }
+            let external_destination = parent.join(relative);
+            if external_destination == destination {
+                return Err(
+                    "external tensor location conflicts with the exported model filename".into(),
+                );
+            }
+            let mut cursor = parent.to_path_buf();
+            for component in relative.parent().into_iter().flat_map(Path::components) {
+                cursor.push(component);
+                if fs::symlink_metadata(&cursor)
+                    .is_ok_and(|metadata| metadata.file_type().is_symlink())
+                {
+                    return Err(
+                        "external tensor destination cannot traverse a symbolic link".into(),
+                    );
+                }
+            }
+            if fs::symlink_metadata(&external_destination).is_ok() {
+                return Err(format!(
+                    "required external tensor destination already exists: {}",
+                    external.location
+                ));
+            }
+            if let Some(external_parent) = external_destination.parent() {
+                fs::create_dir_all(external_parent)
+                    .map_err(|error| format!("cannot create external tensor folder: {error}"))?;
+            }
+            let copy_result = (|| -> Result<(), String> {
+                let mut output = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&external_destination)
+                    .map_err(|error| {
+                        format!("cannot create external tensor destination: {error}")
+                    })?;
+                let mut input = fs::File::open(&external_source)
+                    .map_err(|error| format!("cannot read external tensor data: {error}"))?;
+                io::copy(&mut input, &mut output)
+                    .map_err(|error| format!("could not export external tensor data: {error}"))?;
+                output
+                    .sync_all()
+                    .map_err(|error| format!("could not flush external tensor data: {error}"))?;
+                Ok(())
+            })();
+            if let Err(error) = copy_result {
+                let _ = fs::remove_file(&external_destination);
+                return Err(error);
+            }
+            created_sidecars.push(external_destination);
+        }
+        Ok(())
+    })();
+    if let Err(error) = sidecar_result {
+        for path in created_sidecars {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
+    }
+
+    let temporary = parent.join(format!(
+        ".quantforge-export-{}-{}.tmp",
+        std::process::id(),
+        EXPORT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let export_result = (|| -> Result<(), String> {
+        let mut output = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)
+            .map_err(|error| format!("cannot create temporary model export: {error}"))?;
+        io::copy(
+            &mut fs::File::open(&source)
+                .map_err(|error| format!("cannot read selected model: {error}"))?,
+            &mut output,
+        )
+        .map_err(|error| format!("could not copy selected model: {error}"))?;
+        output
+            .sync_all()
+            .map_err(|error| format!("could not flush selected model: {error}"))?;
+        fs::rename(&temporary, &destination)
+            .map_err(|error| format!("could not finalize model export: {error}"))?;
+        Ok(())
+    })();
+    if let Err(error) = export_result {
+        let _ = fs::remove_file(&temporary);
+        for path in created_sidecars {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    Ok(serde_json::json!({
+        "path": destination,
+        "sha256": expected_sha256,
+        "artifact_bytes": expected_bytes,
+        "external_tensor_files": footprint.external_data_files.len(),
+        "external_tensor_data_bytes": footprint.total_bytes - footprint.model_bytes,
+    }))
+}
+
+#[tauri::command]
+async fn export_model(
+    app: tauri::AppHandle,
+    output_dir: String,
+    experiment_id: String,
+    destination: String,
+    source_model: Option<String>,
+) -> Result<Value, String> {
+    let root = Path::new(&output_dir)
+        .canonicalize()
+        .map_err(|error| format!("cannot access experiment folder: {error}"))?;
+    if !root.is_dir() || experiment_id.is_empty() || experiment_id.len() > 128 {
+        return Err("invalid model export request".into());
+    }
+    let root_text = root
+        .to_str()
+        .ok_or("experiment path must be valid Unicode")?;
+    let comparison = cli_json(
+        &app,
+        &[
+            "compare",
+            "--output",
+            root_text,
+            "--experiment",
+            &experiment_id,
+        ],
+    )
+    .await?;
+    let selected_id = comparison
+        .pointer("/comparison/selected_candidate_id")
+        .and_then(Value::as_str)
+        .ok_or("experiment comparison has no feasible selected candidate")?;
+    let candidate = comparison
+        .get("candidates")
+        .and_then(Value::as_array)
+        .and_then(|rows| {
+            rows.iter()
+                .find(|row| row.get("candidate_id").and_then(Value::as_str) == Some(selected_id))
+        })
+        .ok_or("selected candidate evidence is missing")?;
+    if candidate.get("state").and_then(Value::as_str) != Some("feasible") {
+        return Err("selected candidate is not feasible and cannot be exported".into());
+    }
+    let digest = candidate
+        .get("artifact_sha256")
+        .and_then(Value::as_str)
+        .ok_or("selected candidate artifact digest is unavailable")?;
+    let size = candidate
+        .get("artifact_bytes")
+        .and_then(Value::as_u64)
+        .ok_or("selected candidate artifact size is unavailable")?;
+    let baseline = comparison
+        .get("baseline")
+        .ok_or("baseline artifact evidence is missing")?;
+    let has_external_data = baseline.get("model_sha256").and_then(Value::as_str) == Some(digest)
+        && baseline
+            .get("external_tensor_data")
+            .and_then(Value::as_array)
+            .is_some_and(|files| !files.is_empty());
+    if has_external_data && source_model.is_none() {
+        return Err("the selected ONNX model references external tensor files; select the original model so its sidecar data can be verified and exported".into());
+    }
+    let stored_model_bytes = if baseline.get("model_sha256").and_then(Value::as_str) == Some(digest)
+    {
+        baseline
+            .get("onnx_file_bytes")
+            .and_then(Value::as_u64)
+            .ok_or("baseline ONNX file size is unavailable")?
+    } else {
+        size
+    };
+    let artifacts = quantforge_core::artifacts::ArtifactStore::open(&root.join("artifacts"))
+        .map_err(|error| format!("cannot open experiment artifacts: {error}"))?;
+    let artifact = artifacts
+        .verify(digest, stored_model_bytes)
+        .map_err(|error| {
+            format!("selected candidate failed artifact integrity verification: {error}")
+        })?;
+    let source_model = source_model.map(PathBuf::from);
+    let destination = PathBuf::from(destination);
+    let validation_path = source_model.as_deref().unwrap_or(&artifact);
+    let validation_path = validation_path
+        .canonicalize()
+        .map_err(|error| format!("cannot access model for runtime validation: {error}"))?;
+    let validation_text = validation_path
+        .to_str()
+        .ok_or("model path must be valid Unicode")?;
+    cli_json(&app, &["inspect", "--model", validation_text])
+        .await
+        .map_err(|error| {
+            format!("selected candidate did not pass ONNX Runtime validation: {error}")
+        })?;
+    let result = export_verified_model(
+        &artifact,
+        digest,
+        size,
+        source_model.as_deref(),
+        &destination,
+    )?;
+    Ok(result)
+}
+
 #[tauri::command]
 async fn run_optimization(
     app: tauri::AppHandle,
@@ -494,6 +798,7 @@ fn main() {
             compare_experiment,
             read_report,
             export_report,
+            export_model,
             run_optimization,
             cancel_optimization
         ])
@@ -504,8 +809,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        export_report, journal_candidate_progress, read_report, reserve_inactive,
-        validate_cli_candidate,
+        export_report, export_verified_model, journal_candidate_progress, read_report,
+        reserve_inactive, validate_cli_candidate,
     };
     use quantforge_core::store::{ExperimentSpec, ExperimentStatus, ExperimentStore};
     use serde_json::json;
@@ -592,6 +897,51 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&fs::read(destination).unwrap()).unwrap(),
             report
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn exports_only_a_digest_matched_valid_onnx_model_without_overwrite() {
+        let root = temp_dir();
+        let source = root.join("source.onnx");
+        let destination = root.join("exported.onnx");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            &source,
+            include_bytes!(
+                "../../../../workers/quantization/tests/fixtures/dynamic-classifier.onnx"
+            ),
+        )
+        .unwrap();
+        let (digest, size) = quantforge_core::artifacts::fingerprint_file(&source).unwrap();
+        let result = export_verified_model(&source, &digest, size, None, &destination).unwrap();
+        assert_eq!(result["sha256"], digest);
+        assert_eq!(result["artifact_bytes"], size);
+        assert_eq!(fs::read(&source).unwrap(), fs::read(&destination).unwrap());
+        assert!(quantforge_core::onnx_artifact::inspect_onnx_artifact(&destination).is_ok());
+
+        let second = export_verified_model(&source, &digest, size, None, &destination);
+        assert!(second.unwrap_err().contains("already exists"));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn refuses_model_export_when_persisted_digest_does_not_match() {
+        let root = temp_dir();
+        let source = root.join("source.onnx");
+        let destination = root.join("exported.onnx");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            &source,
+            include_bytes!(
+                "../../../../workers/quantization/tests/fixtures/dynamic-classifier.onnx"
+            ),
+        )
+        .unwrap();
+        let error =
+            export_verified_model(&source, &"a".repeat(64), 1, None, &destination).unwrap_err();
+        assert!(error.contains("digest does not match"));
+        assert!(!destination.exists());
         let _ = fs::remove_dir_all(root);
     }
 

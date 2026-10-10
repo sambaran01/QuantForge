@@ -155,6 +155,7 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .comparison-table { margin-top: 19px; overflow-x: auto; }
 .comparison-table .table-head, .candidate-row { grid-template-columns: minmax(170px, 1.5fr) .75fr .55fr .85fr .75fr .8fr; gap: 12px; }
 .candidate-row { display: grid; align-items: center; padding: 13px 7px; border-top: 1px solid #1c1c1c; }
+.candidate-reasons { grid-column: 1 / -1; color: #777; font-size: 9px; overflow-wrap: anywhere; }
 .candidate-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .empty-state { min-height: 220px; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; color: #626262; text-align: center; }
 .empty-state > b { color: #bbb; font-size: 11px; font-weight: 500; }
