@@ -324,64 +324,158 @@ fn evaluate_stream_manifest(
     let resolved = manifest
         .verify_stream_storage(input_root)
         .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?;
-    let adapter = match &contract.output_adapter {
-        crate::input_contract::OutputAdapterV2::Scores { tensor, class_dimension, top_k, labels, .. } => (tensor, *class_dimension, *top_k, labels),
-        _ => return Err(TypedInferenceError::Invalid("native out-of-core evaluation currently supports score-matrix classification adapters only".into())),
+    let (output_name, adapter_request, stream_top_k) = match &contract.output_adapter {
+        crate::input_contract::OutputAdapterV2::Scores {
+            tensor,
+            class_dimension,
+            top_k,
+            labels,
+            logits,
+        } => (
+            tensor,
+            json!({"kind":"scores","tensor":tensor,"class_dimension":class_dimension,"top_k":top_k,"labels":labels,"logits":logits}),
+            Some(*top_k),
+        ),
+        crate::input_contract::OutputAdapterV2::Binary {
+            tensor,
+            positive_index,
+            threshold,
+            logits,
+        } => (
+            tensor,
+            json!({"kind":"binary","tensor":tensor,"positive_index":positive_index,"threshold":threshold,"logits":logits}),
+            None,
+        ),
+        crate::input_contract::OutputAdapterV2::ClassIndex { tensor, labels } => {
+            if labels.len() < 2 || labels.iter().any(String::is_empty) {
+                return Err(TypedInferenceError::Invalid(
+                    "stream class-index adapter requires at least two non-empty labels".into(),
+                ));
+            }
+            (
+                tensor,
+                json!({"kind":"class_index","tensor":tensor,"label_count":labels.len()}),
+                None,
+            )
+        }
+        crate::input_contract::OutputAdapterV2::Raw { .. } => {
+            return Err(TypedInferenceError::Invalid("raw outputs cannot produce streaming classification metrics; select scores, binary, or class_index".into()));
+        }
     };
     let output_spec = contract
         .outputs
         .iter()
-        .find(|output| output.name == *adapter.0)
+        .find(|output| output.name == *output_name)
         .ok_or_else(|| {
             TypedInferenceError::Invalid(
                 "selected streaming output is not declared by the contract".into(),
             )
         })?;
-    if output_spec.element_type != ModelTensorElementType::Float32
-        || output_spec.shape.len() != 2
-        || adapter.1 > 1
-    {
-        return Err(TypedInferenceError::Invalid(
-            "native streaming requires a rank-two float32 score output".into(),
-        ));
-    }
-    let class_axis = adapter.1;
-    let classes = match output_spec.shape.get(class_axis) {
-        Some(TensorDimension::Fixed(value)) => *value as usize,
-        _ => {
-            return Err(TypedInferenceError::Invalid(
-                "stream score class dimension must be static".into(),
-            ))
+    match &contract.output_adapter {
+        crate::input_contract::OutputAdapterV2::Scores {
+            class_dimension,
+            top_k,
+            labels,
+            ..
+        } => {
+            if !matches!(
+                output_spec.element_type,
+                ModelTensorElementType::Float16
+                    | ModelTensorElementType::Float32
+                    | ModelTensorElementType::Float64
+            ) || output_spec.shape.len() != 2
+                || *class_dimension > 1
+            {
+                return Err(TypedInferenceError::Invalid(
+                    "stream scores require a floating rank-two output and class_dimension 0 or 1"
+                        .into(),
+                ));
+            }
+            let classes = match output_spec.shape.get(*class_dimension) {
+                Some(TensorDimension::Fixed(value)) => *value as usize,
+                _ => {
+                    return Err(TypedInferenceError::Invalid(
+                        "stream score class dimension must be static".into(),
+                    ))
+                }
+            };
+            if classes < 2 || *top_k > classes || (!labels.is_empty() && labels.len() != classes) {
+                return Err(TypedInferenceError::Invalid(
+                    "stream score class count, top-k, and configured labels do not match".into(),
+                ));
+            }
         }
-    };
-    if classes < 2 || adapter.2 > classes || (!adapter.3.is_empty() && adapter.3.len() != classes) {
+        crate::input_contract::OutputAdapterV2::Binary { .. } => {
+            if !matches!(
+                output_spec.element_type,
+                ModelTensorElementType::Float16
+                    | ModelTensorElementType::Float32
+                    | ModelTensorElementType::Float64
+            ) || !(output_spec.shape.len() == 1
+                || (output_spec.shape.len() == 2
+                    && matches!(output_spec.shape[1], TensorDimension::Fixed(1 | 2))))
+            {
+                return Err(TypedInferenceError::Invalid("stream binary outputs require float16/32/64 shape [batch], [batch,1], or [batch,2]".into()));
+            }
+        }
+        crate::input_contract::OutputAdapterV2::ClassIndex { .. } => {
+            if !matches!(
+                output_spec.element_type,
+                ModelTensorElementType::Int32
+                    | ModelTensorElementType::Int64
+                    | ModelTensorElementType::Uint8
+                    | ModelTensorElementType::Int8
+            ) || output_spec.shape.len() != 1
+            {
+                return Err(TypedInferenceError::Invalid(
+                    "stream class-index outputs require int32/int64/uint8/int8 shape [batch]"
+                        .into(),
+                ));
+            }
+        }
+        crate::input_contract::OutputAdapterV2::Raw { .. } => {
+            unreachable!("raw adapter rejected above")
+        }
+    }
+    if contract.inputs.len() != stream.inputs.len() {
         return Err(TypedInferenceError::Invalid(
-            "stream score class count, top-k, and configured labels do not match".into(),
+            "stream input count differs from tensor contract".into(),
         ));
     }
-    if contract.inputs.len() != 1
-        || contract.inputs[0].element_type != ModelTensorElementType::Float32
-        || stream.inputs.len() != 1
-    {
-        return Err(TypedInferenceError::Invalid("native out-of-core execution currently supports one float32 input; other typed contracts remain supported by the bounded sample-manifest evaluator".into()));
-    }
-    let spec = &contract.inputs[0];
-    let streamed = &stream.inputs[0];
-    if spec.name != streamed.name {
-        return Err(TypedInferenceError::Invalid(
-            "stream input name does not match tensor contract".into(),
-        ));
-    }
-    if let Some(TensorDimension::Fixed(fixed)) = spec.shape.first() {
-        if u64::from(*fixed) != u64::from(stream.batch_size)
-            || stream.sample_count % u64::from(*fixed) != 0
+    let mut native_tensors = Vec::with_capacity(contract.inputs.len());
+    for (index, (spec, streamed)) in contract.inputs.iter().zip(&stream.inputs).enumerate() {
+        if spec.name != streamed.name
+            || spec.element_type != streamed.element_type
+            || spec.shape.len() != streamed.sample_shape.len() + 1
         {
-            return Err(TypedInferenceError::Invalid("fixed-batch stream must use the model batch size and contain no partial final batch".into()));
+            return Err(TypedInferenceError::Invalid(format!(
+                "stream input {} name, dtype, or rank differs from tensor contract",
+                spec.name
+            )));
         }
+        for (dimension, actual) in spec.shape.iter().skip(1).zip(&streamed.sample_shape) {
+            if let TensorDimension::Fixed(expected) = dimension {
+                if u64::from(*expected) != *actual {
+                    return Err(TypedInferenceError::Invalid(format!(
+                        "stream input {} sample shape differs from model contract",
+                        spec.name
+                    )));
+                }
+            }
+        }
+        if let Some(TensorDimension::Fixed(fixed)) = spec.shape.first() {
+            if u64::from(*fixed) != u64::from(stream.batch_size) {
+                return Err(TypedInferenceError::Invalid("fixed-batch stream must use the model's declared batch size; the final partial batch is zero-padded and excluded from metrics".into()));
+            }
+        }
+        let input_path = resolved
+            .get(index + 1)
+            .ok_or_else(|| TypedInferenceError::Invalid("stream input path is missing".into()))?;
+        let input_text = input_path
+            .to_str()
+            .ok_or_else(|| TypedInferenceError::Invalid("stream path must be Unicode".into()))?;
+        native_tensors.push(json!({"name": spec.name, "path": input_text, "element_type": spec.element_type, "sample_shape": streamed.sample_shape}));
     }
-    let input_path = resolved
-        .get(1)
-        .ok_or_else(|| TypedInferenceError::Invalid("stream input path is missing".into()))?;
     let labels_path = resolved
         .first()
         .ok_or_else(|| TypedInferenceError::Invalid("stream labels path is missing".into()))?;
@@ -391,9 +485,6 @@ fn evaluate_stream_manifest(
     let model_text = model
         .to_str()
         .ok_or_else(|| TypedInferenceError::Invalid("model path must be Unicode".into()))?;
-    let input_text = input_path
-        .to_str()
-        .ok_or_else(|| TypedInferenceError::Invalid("stream path must be Unicode".into()))?;
     let labels_text = labels_path
         .to_str()
         .ok_or_else(|| TypedInferenceError::Invalid("labels path must be Unicode".into()))?;
@@ -404,18 +495,11 @@ fn evaluate_stream_manifest(
         "typed_stream_eval",
         JsonObject::from([
             ("model_path".into(), json!(model_text)),
-            ("input_name".into(), json!(spec.name)),
-            ("input_file_path".into(), json!(input_text)),
+            ("tensors".into(), json!(native_tensors)),
             ("labels_file_path".into(), json!(labels_text)),
             ("sample_count".into(), json!(stream.sample_count)),
-            (
-                "batch_size".into(),
-                json!(stream.batch_size.min(stream.sample_count as u32)),
-            ),
-            ("sample_shape".into(), json!(streamed.sample_shape)),
-            ("output_name".into(), json!(adapter.0)),
-            ("class_dimension".into(), json!(adapter.1)),
-            ("top_k".into(), json!(adapter.2)),
+            ("batch_size".into(), json!(stream.batch_size)),
+            ("adapter".into(), adapter_request),
         ]),
         settings,
         timeout.as_secs().max(1),
@@ -455,7 +539,7 @@ fn evaluate_stream_manifest(
     })?;
     let benchmark_result = result.get("benchmark").cloned();
     let streaming_evidence = Some(
-        json!({"evaluation_duration_ms": result["evaluation_duration_ms"], "rows_per_second": result["rows_per_second"], "peak_working_set_bytes": result["peak_working_set_bytes"], "native_session_reused": true, "batch_size": stream.batch_size, "memory_bound_bytes": 64 * 1024 * 1024, "top_k": adapter.2, "top_k_correct_count": top_k_correct_count, "top_k_accuracy": top_k_accuracy}),
+        json!({"evaluation_duration_ms": result["evaluation_duration_ms"], "rows_per_second": result["rows_per_second"], "peak_working_set_bytes": result["peak_working_set_bytes"], "native_session_reused": true, "batch_size": stream.batch_size, "memory_bound_bytes": 64 * 1024 * 1024, "top_k": stream_top_k, "top_k_correct_count": top_k_correct_count, "top_k_accuracy": top_k_accuracy}),
     );
     let contract_digest = format!(
         "{:x}",
@@ -468,8 +552,8 @@ fn evaluate_stream_manifest(
         sample_count,
         correct_count,
         top1_accuracy: correct_count as f64 / sample_count as f64,
-        top_k: Some(adapter.2),
-        top_k_accuracy: Some(top_k_accuracy),
+        top_k: stream_top_k,
+        top_k_accuracy: stream_top_k.map(|_| top_k_accuracy),
         predictions: Vec::new(),
         manifest_sha256: manifest
             .sha256()

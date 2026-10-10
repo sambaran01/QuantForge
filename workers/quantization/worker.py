@@ -276,7 +276,14 @@ def _quantize_static(request: dict[str, Any]) -> dict[str, Any]:
         contract = json.loads(contract_path.read_text(encoding="utf-8"), object_pairs_hook=_pairs_without_duplicates)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
         raise WorkerFailure("INVALID_INPUT", "calibration contract is not valid JSON") from error
-    contract = _object(contract, {"schema_version", "model_sha256", "dataset_id", "split", "preprocessing", "tensors", "samples"}, {"input_contract", "quantization_kind", "quantization_eligible"}, "calibration contract")
+    contract = _object(contract, {"schema_version", "model_sha256", "dataset_id", "split", "preprocessing", "tensors", "samples"}, {"input_contract", "quantization_kind", "quantization_eligible", "quantization_reason"}, "calibration contract")
+    if "quantization_eligible" in contract and type(contract["quantization_eligible"]) is not bool:
+        raise WorkerFailure("INVALID_INPUT", "calibration quantization_eligible must be boolean")
+    if contract.get("quantization_eligible") is False:
+        reason = contract.get("quantization_reason")
+        if not isinstance(reason, str) or not reason.strip():
+            raise WorkerFailure("INVALID_INPUT", "ineligible calibration contract must include a reason")
+        raise WorkerFailure("UNSUPPORTED_MODEL", reason)
     if contract["schema_version"] != 1 or contract["model_sha256"] != source_sha256:
         raise WorkerFailure("INVALID_INPUT", "calibration contract version or model hash does not match")
     if not isinstance(contract["dataset_id"], str) or not contract["dataset_id"].strip() or not isinstance(contract["split"], str) or not contract["split"].strip():
@@ -527,7 +534,7 @@ def _dataset_operation(request: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(inputs[name], str) or not inputs[name]:
             raise WorkerFailure("INVALID_INPUT", f"{name} must be a non-empty path or digest")
     settings = _object(request["settings"], {"seed", "validation_fraction", "preprocessing"},
-                       {"source_sha256", "labels_path", "labels_sha256", "feature_columns", "target_column", "feature_array", "label_array", "label_mapping", "missing_value_policy", "impute_value", "typed_contract", "image_manifest", "image_root", "image_path_column", "image_label_column", "image_preprocessing", "streaming", "batch_size", "memory_budget_bytes", "cancel_file"},
+                       {"source_sha256", "labels_path", "labels_sha256", "feature_columns", "target_column", "feature_array", "label_array", "label_mapping", "missing_value_policy", "impute_value", "typed_contract", "image_manifest", "image_root", "image_path_column", "image_label_column", "image_preprocessing", "streaming", "batch_size", "memory_budget_bytes", "calibration_sample_limit", "calibration_seed", "calibration_sampling_strategy", "cancel_file"},
                        "settings")
     source = Path(inputs["source_path"]).resolve(strict=True)
     if source.is_dir():

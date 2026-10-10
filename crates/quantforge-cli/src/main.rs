@@ -538,6 +538,14 @@ fn optimization_pipeline(
             .get("quantization_eligible")
             .and_then(serde_json::Value::as_bool)
             == Some(true);
+    let stream_static_eligible = calibration_json
+        .get("quantization_kind")
+        .and_then(serde_json::Value::as_str)
+        == Some("bounded_stream_reservoir_v1")
+        && calibration_json
+            .get("quantization_eligible")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
     if calibration_json.get("input_contract").is_none()
         && !(calibration_json
             .get("schema_version")
@@ -548,6 +556,7 @@ fn optimization_pipeline(
                 .and_then(serde_json::Value::as_bool)
                 == Some(false))
         && !image_static_eligible
+        && !stream_static_eligible
     {
         return Err((2, "optimize requires calibration InputContractV1".into()));
     }
@@ -611,7 +620,8 @@ fn optimization_pipeline(
                 .get("quantization_eligible")
                 .and_then(serde_json::Value::as_bool)
                 != Some(false)
-                && !image_static_eligible)
+                && !image_static_eligible
+                && !stream_static_eligible)
         {
             return Err((
                 2,
@@ -625,14 +635,24 @@ fn optimization_pipeline(
                 "typed optimization requires a schema-v2 named-tensor validation manifest".into(),
             ));
         }
-        if image_static_eligible
+        if (image_static_eligible
             && (contract.inputs.len() != 1
                 || contract.inputs[0].element_type
                     != quantforge_core::input_contract::ModelTensorElementType::Float32
                 || calibration_json
                     .get("tensors")
                     .and_then(serde_json::Value::as_array)
-                    .map_or(true, |tensors| tensors.len() != 1))
+                    .map_or(true, |tensors| tensors.len() != 1)))
+            || (stream_static_eligible
+                && (contract.inputs.is_empty()
+                    || contract.inputs.iter().any(|input| {
+                        input.element_type
+                            != quantforge_core::input_contract::ModelTensorElementType::Float32
+                    })
+                    || calibration_json
+                        .get("tensors")
+                        .and_then(serde_json::Value::as_array)
+                        .map_or(true, |tensors| tensors.len() != contract.inputs.len())))
         {
             return Err((
                 2,
@@ -753,7 +773,8 @@ fn optimization_pipeline(
         )?;
     }
     let native = locate_worker(None)?;
-    let quantizer = if typed_contract.is_some() && !image_static_eligible {
+    let quantizer = if typed_contract.is_some() && !image_static_eligible && !stream_static_eligible
+    {
         std::path::PathBuf::new()
     } else {
         locate_quantization_worker(quantization_worker_override)?
@@ -787,7 +808,7 @@ fn optimization_pipeline(
     );
     let experiment = store.create(&ExperimentSpec {
         id: experiment_id.clone(),
-        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"source_model_path":model,"dataset_root":preprocessing.parent().unwrap_or(&dataset),"calibration_contract_path":calibration,"validation_manifest_path":validation,"preprocessing_contract_path":preprocessing,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"preprocessing_config":{"preprocessing_id":prep_id,"typed_input_mappings":calibration_json.get("inputs")},"tensor_contract":typed_contract,"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
+        configuration: serde_json::json!({"workflow":workflow,"objective":"p50-latency","search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_artifact_bytes":config.max_artifact_bytes,"max_accuracy_loss":config.constraints().max_accuracy_loss,"source_model_path":model,"dataset_root":preprocessing.parent().unwrap_or(&dataset),"calibration_contract_path":calibration,"validation_manifest_path":validation,"preprocessing_contract_path":preprocessing,"calibration_sha256":calibration_hash,"validation_manifest_sha256":validation_hash,"validation_dataset_sha256":dataset_hash,"preprocessing_id":prep_id,"preprocessing_config":{"preprocessing_id":prep_id,"typed_input_mappings":calibration_json.get("inputs"),"calibration_sampling":calibration_json.get("preprocessing").and_then(|value| value.get("metadata")).and_then(|value| value.get("sampling"))},"tensor_contract":typed_contract,"calibration_quantization_eligible":calibration_json.get("quantization_eligible"),"calibration_quantization_reason":calibration_json.get("quantization_reason"),"seed":config.seed,"max_candidates":config.max_candidates,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds}),
         source_model_sha256: source_artifact.sha256.clone(), validation_manifest_sha256: validation_hash.clone(), calibration_manifest_sha256: Some(calibration_hash.clone()),
     }).map_err(|error| (3, format!("could not create experiment: {error}")))?;
     store
@@ -944,11 +965,11 @@ fn optimization_pipeline(
             .candidate_families
             .iter()
             .any(|family| family == "static-int8")
-            && (typed_contract.is_none() || image_static_eligible)
+            && (typed_contract.is_none() || image_static_eligible || stream_static_eligible)
         {
             let candidate_started = Instant::now();
             let candidate_id = "static-int8-qdq-minmax".to_owned();
-            let static_ops = if image_static_eligible {
+            let static_ops = if image_static_eligible || stream_static_eligible {
                 vec!["Conv".to_owned(), "MatMul".to_owned(), "Gemm".to_owned()]
             } else {
                 vec!["MatMul".to_owned(), "Gemm".to_owned()]
@@ -1027,7 +1048,7 @@ fn optimization_pipeline(
                     .timeout(worker_timeout);
                 let mut static_settings =
                     quantforge_core::quantization::StaticQuantizationSettings::default();
-                if image_static_eligible {
+                if image_static_eligible || stream_static_eligible {
                     static_settings.op_types_to_quantize =
                         vec!["Conv".into(), "MatMul".into(), "Gemm".into()];
                 }
@@ -1646,7 +1667,7 @@ fn optimization_pipeline(
         persist_candidate_records(&store, &experiment.id, &records)
             .map_err(|error| (3, error.to_string()))?;
         Ok(
-            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"quantization_eligibility":{"eligible":typed_contract.is_none() || image_static_eligible,"reason":if typed_contract.is_some() && !image_static_eligible{Some("This typed model is inference-capable but its tensor mapping is not supported by the available quantization strategies.".to_owned())}else{None}},"reproducibility":{"workflow":workflow,"protocol_version":if typed_contract.is_some(){2}else{1},"tensor_contract":typed_contract,"search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
+            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"quantization_eligibility":{"eligible":typed_contract.is_none() || image_static_eligible || stream_static_eligible,"reason":if typed_contract.is_some() && !image_static_eligible && !stream_static_eligible{calibration_json.get("quantization_reason").and_then(serde_json::Value::as_str).map(str::to_owned).or_else(|| Some("This typed model is inference-capable but its input mapping is unsupported by available quantization strategies.".to_owned()))}else{None}},"reproducibility":{"workflow":workflow,"protocol_version":if typed_contract.is_some(){2}else{1},"tensor_contract":typed_contract,"calibration_sampling":calibration_json.get("preprocessing").and_then(|value| value.get("metadata")).and_then(|value| value.get("sampling")),"search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
         )
     })();
     if started.elapsed() >= Duration::from_secs(config.time_budget_seconds) {

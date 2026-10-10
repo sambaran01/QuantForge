@@ -21,7 +21,7 @@ The pinned Windows worker supports ONNX Runtime graph levels `disable`, `basic`,
 
 Include sample count, per-round distributions, P50/P95/P99, units, CPU environment, warmup count, threads, batch size and ONNX Runtime version. Report speedup as baseline median / candidate median **only when measurements are comparable**. Do not present illustrative numbers as measured outcomes.
 
-Typed schema-v3 streaming evaluation reuses one native ONNX Runtime session for evaluation batches and separately benchmarks an already prepared representative batch. Dataset parsing/preparation is excluded from inference latency. Its current supported contract is one dynamic-batch float32 input and rank-two float32 score outputs. The 64 MiB native batch cap and process peak working set are distinct quantities. See `../datasets/STREAMING.md` for the one measured million-row workflow.
+Schema-v3 typed streaming evaluation reuses one native ONNX Runtime session for evaluation batches and separately benchmarks an already prepared representative batch. Dataset parsing/preparation is excluded from inference latency. Stream inputs support eight tensor dtypes and multiple named inputs; classification output adapters are score matrices, binary probabilities/logits, and class-index tensors. The 64 MiB native batch payload cap and native-worker peak working set are distinct quantities. The reported worker peak is not whole-application/process-tree RAM. See `../datasets/STREAMING.md` for measured CSV/Parquet scale runs and their different split protocols.
 
 Operator profiling is a separate instrumented mode described in `PROFILING.md`; do not use its timings as benchmark samples or add operator totals to claim exact wall-clock latency.
 

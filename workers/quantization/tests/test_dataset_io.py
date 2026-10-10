@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -18,6 +19,7 @@ from dataset_io import DatasetFailure, inspect_dataset, prepare_dataset  # noqa:
 ROOT = Path(__file__).resolve().parents[3]
 MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "tiny-classifier-1x3.onnx"
 TYPED_MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "typed-two-input.onnx"
+TYPED_STREAM_MODEL = ROOT / "build" / "native" / "benchmark-worker" / "typed-fixtures" / "typed-two-input-dynamic.onnx"
 IMAGE_MODEL = ROOT / "workers" / "quantization" / "tests" / "fixtures" / "image-classifier" / "image-classifier.onnx"
 GRAY_IMAGE_MODEL = ROOT / "workers" / "quantization" / "tests" / "fixtures" / "grayscale-cnn" / "grayscale-cnn.onnx"
 UINT8_IMAGE_MODEL = ROOT / "workers" / "quantization" / "tests" / "fixtures" / "uint8-classifier" / "uint8-classifier.onnx"
@@ -25,6 +27,13 @@ STREAM_MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "st
 
 
 class DatasetReaderTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if not TYPED_STREAM_MODEL.is_file():
+            generator = ROOT / "native" / "benchmark-worker" / "tests" / "generate_typed_fixture.py"
+            TYPED_STREAM_MODEL.parent.mkdir(parents=True, exist_ok=True)
+            subprocess.run([sys.executable, str(generator), str(TYPED_STREAM_MODEL.parent)], check=True)
+
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="quantforge-dataset-")
         self.root = Path(self.temporary.name)
@@ -42,6 +51,27 @@ class DatasetReaderTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
+
+    def _run_native_stream(self, model: Path, output: Path, manifest: dict, contract: dict) -> dict:
+        worker = ROOT / "build" / "native" / "benchmark-worker" / "Release" / "quantforge-benchmark-worker.exe"
+        self.assertTrue(worker.is_file(), f"native ONNX Runtime worker was not built: {worker}")
+        stream = manifest["stream"]
+        request = {"protocol_version": 2, "request_id": "dataset-format-stream-test", "operation": "typed_stream_eval",
+            "inputs": {"model_path": str(model.resolve()), "tensors": [
+                {"name": tensor["name"], "path": str((output / tensor["path"]).resolve()),
+                 "element_type": tensor["element_type"], "sample_shape": tensor["sample_shape"]}
+                for tensor in stream["inputs"]],
+                "labels_file_path": str((output / stream["labels_path"]).resolve()),
+                "sample_count": stream["sample_count"], "batch_size": stream["batch_size"],
+                "adapter": contract["output_adapter"]},
+            "settings": {"graph_optimization_level": "disable", "warmup_runs": 1, "rounds": 1, "runs_per_round": 1},
+            "limits": {"timeout_seconds": 60}, "output_dir": str(output.resolve())}
+        completed = subprocess.run([str(worker)], input=(json.dumps(request, separators=(",", ":")) + "\n").encode(),
+            capture_output=True, timeout=90, check=False)
+        self.assertEqual(completed.returncode, 0, completed.stderr.decode("utf-8", errors="replace"))
+        response = json.loads(completed.stdout.decode("utf-8"))
+        self.assertEqual(response["status"], "ok", response)
+        return response["result"]
 
     def _source(self, file_format: str) -> tuple[Path, dict]:
         labels_path = None
@@ -407,6 +437,233 @@ class DatasetReaderTests(unittest.TestCase):
         session = ort.InferenceSession(str(STREAM_MODEL), providers=["CPUExecutionProvider"])
         predictions = session.run(["output"], {"input": payload})[0].argmax(axis=1)
         np.testing.assert_array_equal(predictions.astype(np.uint32), labels)
+
+    def test_streaming_csv_preserves_two_named_mixed_dtype_inputs(self) -> None:
+        source = self.root / "typed-stream.csv"
+        with source.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["left", "right", "label"])
+            for index in range(32):
+                writer.writerow([5.0 if index % 2 == 0 else -5.0, 0, "zero" if index % 2 == 0 else "one"])
+        contract = {"schema_version": 2,
+            "inputs": [
+                {"name": "left", "element_type": "float32", "shape": ["batch", 1], "layout": "nc", "source": "left"},
+                {"name": "right", "element_type": "int64", "shape": ["batch", 1], "layout": "nc", "source": "right"}],
+            "outputs": [{"name": "scores", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "scores", "class_dimension": 1, "labels": ["zero", "one"], "logits": True, "top_k": 1}}
+        settings = {"streaming": True, "typed_contract": contract, "target_column": "label", "seed": 17,
+            "validation_fraction": 0.5, "batch_size": 1, "memory_budget_bytes": 64,
+            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+        output = self.root / "typed-stream-out"
+        output.mkdir()
+        prepared = prepare_dataset(str(source), str(output), str(TYPED_STREAM_MODEL), hashlib.sha256(TYPED_STREAM_MODEL.read_bytes()).hexdigest(), settings)
+        self.assertEqual(prepared["format"], "csv")
+        self.assertFalse(prepared["quantization_eligible"])
+        self.assertIn("every model input to be float32", prepared["quantization_reason"])
+        manifest = json.loads((output / "validation-manifest.json").read_text())
+        self.assertEqual([tensor["element_type"] for tensor in manifest["stream"]["inputs"]], ["float32", "int64"])
+        tensors = manifest["stream"]["inputs"]
+        left = np.fromfile(output / tensors[0]["path"], dtype="<f4").reshape(-1, 1)
+        right = np.fromfile(output / tensors[1]["path"], dtype="<i8").reshape(-1, 1)
+        labels = np.fromfile(output / manifest["stream"]["labels_path"], dtype="<u4")
+        session = ort.InferenceSession(str(TYPED_MODEL), providers=["CPUExecutionProvider"])
+        predictions = [int(session.run(["scores"], {"left": left[index:index + 1], "right": right[index:index + 1]})[0].argmax(axis=1)[0]) for index in range(len(labels))]
+        np.testing.assert_array_equal(np.asarray(predictions, dtype=np.uint32), labels)
+        native = self._run_native_stream(TYPED_STREAM_MODEL, output, manifest, contract)
+        self.assertEqual(native["sample_count"], len(labels))
+        self.assertEqual(native["correct_count"], len(labels))
+
+    def test_streaming_float32_calibration_is_bounded_reproducible_and_quantizes(self) -> None:
+        from worker import _quantize_static
+
+        source = self.root / "calibration-stream.csv"
+        with source.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["f0", "f1", "f2", "label"])
+            for index in range(64):
+                values = (float(index % 7), float(index % 5), float(index % 3))
+                writer.writerow([*values, int(index % 2)])
+        source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+        model_hash = hashlib.sha256(STREAM_MODEL.read_bytes()).hexdigest()
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "input", "element_type": "float32", "shape": ["batch", 3], "layout": "nc", "source": "f0,f1,f2"}],
+            "outputs": [{"name": "output", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "output", "class_dimension": 1, "labels": [], "logits": True, "top_k": 1}}
+        settings = {"streaming": True, "typed_contract": contract, "target_column": "label", "seed": 19,
+            "validation_fraction": 0.25, "batch_size": 8, "memory_budget_bytes": 1024,
+            "calibration_sample_limit": 5, "calibration_seed": 37, "source_sha256": source_hash}
+        roots = [self.root / "calibration-stream-a", self.root / "calibration-stream-b"]
+        prepared = []
+        for output in roots:
+            output.mkdir()
+            prepared.append(prepare_dataset(str(source), str(output), str(STREAM_MODEL), model_hash, settings))
+        self.assertTrue(prepared[0]["quantization_eligible"], prepared[0].get("quantization_reason"))
+        self.assertEqual(prepared[0]["calibration_sampling"]["selected_count"], 5)
+        first_contract = json.loads((roots[0] / "calibration-contract.json").read_text())
+        second_contract = json.loads((roots[1] / "calibration-contract.json").read_text())
+        self.assertEqual([sample["input_sha256"] for sample in first_contract["samples"]],
+                         [sample["input_sha256"] for sample in second_contract["samples"]])
+        output_dir = roots[0] / "quantized"
+        output_dir.mkdir()
+        result = _quantize_static({"inputs": {"model_path": str(STREAM_MODEL), "model_sha256": model_hash,
+            "calibration_contract_path": str(roots[0] / "calibration-contract.json")},
+            "settings": {"quant_format": "QDQ", "calibration_method": "MinMax", "per_channel": False,
+                         "reduce_range": False, "op_types_to_quantize": ["MatMul"]},
+            "output_dir": str(output_dir)})
+        self.assertTrue(result["validated_onnx"])
+        quantized = Path(result["model_path"])
+        session = ort.InferenceSession(str(quantized), providers=["CPUExecutionProvider"])
+        outputs = session.run(None, {"input": np.ones((2, 3), dtype=np.float32)})
+        self.assertEqual(outputs[0].shape, (2, 2))
+        self.assertTrue(np.isfinite(outputs[0]).all())
+
+    def test_streaming_parquet_preserves_mixed_typed_inputs_in_native_worker(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+
+        source = self.root / "typed-stream.parquet"
+        left = np.asarray([[5.0], [-5.0]] * 16, dtype=np.float32)
+        right = np.zeros((32, 1), dtype=np.int64)
+        labels = np.asarray([0 if value > 0 else 1 for value in left[:, 0]], dtype=np.uint32)
+        pq.write_table(pa.table({"left": left[:, 0], "right": right[:, 0], "label": labels}), source, row_group_size=7)
+        model_hash = hashlib.sha256(TYPED_STREAM_MODEL.read_bytes()).hexdigest()
+        contract = {"schema_version": 2,
+            "inputs": [
+                {"name": "left", "element_type": "float32", "shape": ["batch", 1], "layout": "nc", "source": "left"},
+                {"name": "right", "element_type": "int64", "shape": ["batch", 1], "layout": "nc", "source": "right"}],
+            "outputs": [{"name": "scores", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "scores", "class_dimension": 1, "labels": ["zero", "one"], "logits": True, "top_k": 1}}
+        settings = {"streaming": True, "typed_contract": contract, "target_column": "label", "seed": 43,
+            "validation_fraction": 0.5, "batch_size": 4, "memory_budget_bytes": 64,
+            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest()}
+        output = self.root / "typed-parquet-out"
+        output.mkdir()
+        prepared = prepare_dataset(str(source), str(output), str(TYPED_STREAM_MODEL), model_hash, settings)
+        manifest = json.loads((output / "validation-manifest.json").read_text())
+        self.assertFalse(prepared["quantization_eligible"])
+        result = self._run_native_stream(TYPED_STREAM_MODEL, output, manifest, contract)
+        self.assertEqual(result["sample_count"], prepared["evaluation_count"])
+        self.assertEqual(result["correct_count"], prepared["evaluation_count"])
+
+    def test_streaming_budget_rejects_oversize_batches_and_cancellation_cleans_payloads(self) -> None:
+        source, settings = self._source("csv")
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "input", "element_type": "float32", "shape": ["batch", 3], "layout": "nc", "source": "f0,f1,f2"}],
+            "outputs": [{"name": "output", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "output", "class_dimension": 1, "labels": [], "logits": True, "top_k": 1}}
+        settings.update({"streaming": True, "typed_contract": contract, "batch_size": 1,
+            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest()})
+        too_small = self.root / "stream-budget-too-small"; too_small.mkdir()
+        with self.assertRaisesRegex(DatasetFailure, "memory budget"):
+            prepare_dataset(str(source), str(too_small), str(STREAM_MODEL), hashlib.sha256(STREAM_MODEL.read_bytes()).hexdigest(),
+                {**settings, "memory_budget_bytes": 4})
+        cancelled = self.root / "stream-cancelled"; cancelled.mkdir()
+        marker = self.root / "cancel-stream.marker"; marker.write_text("cancel", encoding="utf-8")
+        with self.assertRaisesRegex(DatasetFailure, "cancelled"):
+            prepare_dataset(str(source), str(cancelled), str(STREAM_MODEL), hashlib.sha256(STREAM_MODEL.read_bytes()).hexdigest(),
+                {**settings, "memory_budget_bytes": 64, "cancel_file": str(marker)})
+        self.assertEqual(list(cancelled.glob("*.bin")), [])
+
+    def test_streaming_parquet_rows_run_through_real_onnx_runtime(self) -> None:
+        source, settings = self._source("parquet")
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "input", "element_type": "float32", "shape": ["batch", 3], "layout": "nc", "source": "f0,f1,f2"}],
+            "outputs": [{"name": "output", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "output", "class_dimension": 1, "labels": [], "logits": True, "top_k": 1}}
+        settings.update({"streaming": True, "typed_contract": contract, "batch_size": 8, "memory_budget_bytes": 1024,
+            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest()})
+        output = self.root / "streamed-parquet"
+        output.mkdir()
+        prepared = prepare_dataset(str(source), str(output), str(STREAM_MODEL), hashlib.sha256(STREAM_MODEL.read_bytes()).hexdigest(), settings)
+        self.assertEqual(prepared["format"], "parquet")
+        manifest = json.loads((output / "validation-manifest.json").read_text())
+        tensor = manifest["stream"]["inputs"][0]
+        features = np.fromfile(output / tensor["path"], dtype="<f4").reshape(-1, 3)
+        labels = np.fromfile(output / manifest["stream"]["labels_path"], dtype="<u4")
+        session = ort.InferenceSession(str(STREAM_MODEL), providers=["CPUExecutionProvider"])
+        predictions = session.run(["output"], {"input": features})[0].argmax(axis=1)
+        np.testing.assert_array_equal(predictions.astype(np.uint32), labels)
+        native = self._run_native_stream(STREAM_MODEL, output, manifest, contract)
+        self.assertEqual(native["sample_count"], len(labels))
+        self.assertEqual(native["correct_count"], len(labels))
+
+    def test_streaming_npy_and_npz_use_bounded_rows_and_real_onnx(self) -> None:
+        for file_format in ("npy", "npz"):
+            with self.subTest(file_format=file_format):
+                source, settings = self._source(file_format)
+                contract = {"schema_version": 2,
+                    "inputs": [{"name": "input", "element_type": "float32", "shape": ["batch", 3], "layout": "nc", "source": "feature_0,feature_1,feature_2"}],
+                    "outputs": [{"name": "output", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+                    "output_adapter": {"kind": "scores", "tensor": "output", "class_dimension": 1, "labels": [], "logits": True, "top_k": 1}}
+                settings.update({"streaming": True, "typed_contract": contract, "target_column": "label", "batch_size": 8, "memory_budget_bytes": 1024,
+                    "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest()})
+                if settings.get("labels_path"):
+                    labels_source = Path(settings["labels_path"])
+                    settings["labels_sha256"] = hashlib.sha256(labels_source.read_bytes()).hexdigest()
+                output = self.root / f"streamed-{file_format}"
+                output.mkdir()
+                prepared = prepare_dataset(str(source), str(output), str(STREAM_MODEL), hashlib.sha256(STREAM_MODEL.read_bytes()).hexdigest(), settings)
+                manifest = json.loads((output / "validation-manifest.json").read_text())
+                tensor = manifest["stream"]["inputs"][0]
+                features = np.fromfile(output / tensor["path"], dtype="<f4").reshape(-1, 3)
+                labels = np.fromfile(output / manifest["stream"]["labels_path"], dtype="<u4")
+                session = ort.InferenceSession(str(STREAM_MODEL), providers=["CPUExecutionProvider"])
+                predictions = []
+                for start in range(0, len(features), 8):
+                    batch = features[start:start + 8]
+                    predictions.extend(session.run(["output"], {"input": batch})[0].argmax(axis=1).tolist())
+                np.testing.assert_array_equal(np.asarray(predictions, dtype=np.uint32), labels)
+                self.assertEqual(prepared["evaluation_count"], len(labels))
+                native = self._run_native_stream(STREAM_MODEL, output, manifest, contract)
+                self.assertEqual(native["sample_count"], len(labels))
+                self.assertEqual(native["correct_count"], len(labels))
+
+    def test_streaming_image_folder_preprocesses_one_batch_and_runs_real_onnx(self) -> None:
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "image", "element_type": "float32", "shape": ["batch", 3, 1, 1], "layout": "nchw", "source": "image"}],
+            "outputs": [{"name": "scores", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "scores", "class_dimension": 1, "labels": ["cat", "dog"], "logits": True, "top_k": 1}}
+        settings = {"streaming": True, "typed_contract": contract, "source_sha256": "image-folder", "seed": 11,
+            "validation_fraction": 0.5, "batch_size": 1, "memory_budget_bytes": 64,
+            "image_preprocessing": {"resize": [1, 1], "color": "rgb", "layout": "nchw", "dtype": "float32", "scale": "zero_one"}}
+        output = self.root / "streamed-images"
+        output.mkdir()
+        prepared = prepare_dataset(str(IMAGE_MODEL.parent), str(output), str(IMAGE_MODEL), hashlib.sha256(IMAGE_MODEL.read_bytes()).hexdigest(), settings)
+        self.assertEqual(prepared["format"], "image_folder")
+        manifest = json.loads((output / "validation-manifest.json").read_text())
+        tensor = manifest["stream"]["inputs"][0]
+        images = np.fromfile(output / tensor["path"], dtype="<f4").reshape(-1, 3, 1, 1)
+        labels = np.fromfile(output / manifest["stream"]["labels_path"], dtype="<u4")
+        session = ort.InferenceSession(str(IMAGE_MODEL), providers=["CPUExecutionProvider"])
+        predictions = [int(session.run(["scores"], {"image": image[None, ...]})[0].argmax(axis=1)[0]) for image in images]
+        np.testing.assert_array_equal(np.asarray(predictions, dtype=np.uint32), labels)
+        self.assertEqual(prepared["sample_count"], 4)
+        native = self._run_native_stream(IMAGE_MODEL, output, manifest, contract)
+        self.assertEqual(native["sample_count"], len(labels))
+        self.assertEqual(native["correct_count"], len(labels))
+
+        manifest_path = self.root / "images.csv"
+        with manifest_path.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream); writer.writerow(["image_path", "label"])
+            for label in ("cat", "dog"):
+                for name in ("image.jpg", "image.png"):
+                    writer.writerow([f"{label}/{name}", label])
+        manifest_settings = {**settings, "image_manifest": True, "image_root": str(IMAGE_MODEL.parent),
+            "source_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest()}
+        manifest_output = self.root / "streamed-image-manifest"
+        manifest_output.mkdir()
+        manifest_prepared = prepare_dataset(str(manifest_path), str(manifest_output), str(IMAGE_MODEL), hashlib.sha256(IMAGE_MODEL.read_bytes()).hexdigest(), manifest_settings)
+        self.assertEqual(manifest_prepared["format"], "image_manifest")
+        manifest = json.loads((manifest_output / "validation-manifest.json").read_text())
+        tensor = manifest["stream"]["inputs"][0]
+        images = np.fromfile(manifest_output / tensor["path"], dtype="<f4").reshape(-1, 3, 1, 1)
+        labels = np.fromfile(manifest_output / manifest["stream"]["labels_path"], dtype="<u4")
+        session = ort.InferenceSession(str(IMAGE_MODEL), providers=["CPUExecutionProvider"])
+        predictions = [int(session.run(["scores"], {"image": image[None, ...]})[0].argmax(axis=1)[0]) for image in images]
+        np.testing.assert_array_equal(np.asarray(predictions, dtype=np.uint32), labels)
+        native = self._run_native_stream(IMAGE_MODEL, manifest_output, manifest, contract)
+        self.assertEqual(native["sample_count"], len(labels))
+        self.assertEqual(native["correct_count"], len(labels))
 
     def test_corrupt_image_is_not_silently_skipped(self) -> None:
         from dataset_io import _read_image_rows

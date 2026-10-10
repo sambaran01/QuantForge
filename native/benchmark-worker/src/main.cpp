@@ -690,33 +690,72 @@ Json typed_infer_model(const Json& request, bool benchmark = false, bool profili
 Json typed_stream_evaluate(const Json& request) {
     const auto& inputs = request.at("inputs");
     const auto& settings = request.at("settings");
-    require_exact_keys(inputs, {"model_path", "input_name", "input_file_path", "labels_file_path", "sample_count", "batch_size", "sample_shape", "output_name", "class_dimension", "top_k"}, "typed stream inputs");
+    const bool legacy_single = inputs.is_object() && inputs.contains("input_name");
+    const bool adapter_v2 = inputs.contains("adapter");
+    if (legacy_single) require_exact_keys(inputs, {"model_path", "input_name", "input_file_path", "labels_file_path", "sample_count", "batch_size", "sample_shape", "output_name", "class_dimension", "top_k"}, "typed stream inputs");
+    else if (adapter_v2) require_exact_keys(inputs, {"model_path", "tensors", "labels_file_path", "sample_count", "batch_size", "adapter"}, "typed stream inputs");
+    else require_exact_keys(inputs, {"model_path", "tensors", "labels_file_path", "sample_count", "batch_size", "output_name", "class_dimension", "top_k"}, "typed stream inputs");
     if (!settings.is_object() || !settings.contains("graph_optimization_level")) throw RequestError("typed stream settings require graph_optimization_level");
     const auto path_from_utf8 = [](const std::string& text) { std::u8string value; for (unsigned char byte : text) value.push_back(static_cast<char8_t>(byte)); return std::filesystem::path(value); };
     const auto model_path = path_from_utf8(required_string(inputs, "model_path"));
-    const auto input_path = path_from_utf8(required_string(inputs, "input_file_path"));
     const auto labels_path = path_from_utf8(required_string(inputs, "labels_file_path"));
-    const auto input_name = required_string(inputs, "input_name");
-    const auto output_name = required_string(inputs, "output_name");
+    const auto adapter = adapter_v2 ? inputs.at("adapter") : Json{{"kind", "scores"}, {"tensor", required_string(inputs, "output_name")}, {"class_dimension", inputs.value("class_dimension", std::size_t{1})}, {"top_k", inputs.value("top_k", std::size_t{1})}};
+    if (!adapter.is_object() || !adapter.contains("kind") || !adapter.at("kind").is_string() || !adapter.contains("tensor") || !adapter.at("tensor").is_string()) throw RequestError("stream output adapter is malformed");
+    const auto adapter_kind = adapter.at("kind").get<std::string>();
+    if (adapter_kind != "scores" && adapter_kind != "binary" && adapter_kind != "class_index") throw RequestError("streaming supports scores, binary, and class_index output adapters");
+    const auto output_name = required_string(adapter, "tensor");
     const auto sample_count = inputs.at("sample_count").get<std::uint64_t>();
     const auto batch_size = inputs.at("batch_size").get<std::uint64_t>();
-    const auto class_dimension = inputs.at("class_dimension").get<std::size_t>();
-    const auto top_k = inputs.at("top_k").get<std::size_t>();
+    const auto class_dimension = adapter.value("class_dimension", std::size_t{1});
+    const auto top_k = adapter.value("top_k", std::size_t{1});
+    const auto positive_index = adapter.value("positive_index", std::size_t{1});
+    const auto threshold = adapter.value("threshold", 0.5);
+    const auto logits = adapter.value("logits", false);
+    if (adapter_kind == "binary" && (positive_index > 1 || !std::isfinite(threshold) || threshold < 0.0 || threshold > 1.0)) throw RequestError("stream binary adapter positive_index or threshold is invalid");
     if (sample_count == 0 || sample_count > 10'000'000 || batch_size == 0 || batch_size > 1024 || class_dimension > 1) throw RequestError("typed stream limits or class dimension are invalid");
-    const auto sample_shape = read_shape(inputs.at("sample_shape"));
-    if (sample_shape.empty()) throw RequestError("typed stream sample_shape cannot be empty");
-    std::size_t sample_elements = 1;
-    for (auto dimension : sample_shape) {
-        if (dimension <= 0 || static_cast<std::size_t>(dimension) > kMaximumTensorElements || sample_elements > kMaximumTensorElements / static_cast<std::size_t>(dimension)) throw RequestError("typed stream sample shape exceeds bounded tensor size");
-        sample_elements *= static_cast<std::size_t>(dimension);
+    struct StreamTensor { std::string name; std::filesystem::path path; ONNXTensorElementDataType type; std::vector<std::int64_t> sample_shape; std::size_t sample_elements; std::size_t width; std::vector<std::byte> buffer; };
+    const auto parse_type = [](const std::string& type) {
+        if (type == "float32") return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+        if (type == "float16") return ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+        if (type == "float64") return ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE;
+        if (type == "int32") return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+        if (type == "int64") return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+        if (type == "uint8") return ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+        if (type == "int8") return ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+        if (type == "bool") return ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+        throw RequestError("unsupported stream input dtype");
+    };
+    Json tensor_specs = inputs.contains("tensors") ? inputs.at("tensors") : Json::array({Json{{"name", inputs.at("input_name")}, {"path", inputs.at("input_file_path")}, {"element_type", "float32"}, {"sample_shape", inputs.at("sample_shape")}}});
+    if (!tensor_specs.is_array() || tensor_specs.empty() || tensor_specs.size() > 64) throw RequestError("stream tensors must contain 1..64 named inputs");
+    std::vector<StreamTensor> tensors;
+    std::set<std::string> tensor_names;
+    std::uint64_t bytes_per_sample = 0;
+    for (const auto& spec : tensor_specs) {
+        require_exact_keys(spec, {"name", "path", "element_type", "sample_shape"}, "stream tensor");
+        StreamTensor tensor{required_string(spec, "name"), path_from_utf8(required_string(spec, "path")), parse_type(required_string(spec, "element_type")), read_shape(spec.at("sample_shape")), 1, 0, {}};
+        if (!tensor_names.insert(tensor.name).second || tensor.sample_shape.empty()) throw RequestError("stream tensor names must be unique and sample shapes non-empty");
+        for (auto dimension : tensor.sample_shape) {
+            if (dimension <= 0 || static_cast<std::size_t>(dimension) > kMaximumTensorElements || tensor.sample_elements > kMaximumTensorElements / static_cast<std::size_t>(dimension)) throw RequestError("typed stream sample shape exceeds bounded tensor size");
+            tensor.sample_elements *= static_cast<std::size_t>(dimension);
+        }
+        tensor.width = element_size(tensor.type);
+        if (tensor.sample_elements > std::numeric_limits<std::uint64_t>::max() / tensor.width || bytes_per_sample > std::numeric_limits<std::uint64_t>::max() - tensor.sample_elements * tensor.width) throw RequestError("typed stream tensor byte size overflow");
+        bytes_per_sample += tensor.sample_elements * tensor.width;
+        tensors.push_back(std::move(tensor));
     }
-    if (sample_elements > (64ULL * 1024 * 1024) / sizeof(float) / batch_size) throw RequestError("typed stream batch exceeds the 64 MiB native memory bound");
-    const auto input_bytes = sample_count * sample_elements * sizeof(float);
+    if (bytes_per_sample > (64ULL * 1024 * 1024) / batch_size) throw RequestError("typed stream batch exceeds the 64 MiB native memory bound");
     const auto label_bytes = sample_count * sizeof(std::uint32_t);
     std::error_code ec;
-    if (std::filesystem::file_size(input_path, ec) != input_bytes || ec || std::filesystem::file_size(labels_path, ec) != label_bytes || ec) throw RequestError("typed stream payload size does not match declared shape and sample count");
-    std::ifstream source(input_path, std::ios::binary), labels(labels_path, std::ios::binary);
-    if (!source || !labels) throw RequestError("typed stream payload files cannot be opened");
+    if (std::filesystem::file_size(labels_path, ec) != label_bytes || ec) throw RequestError("typed stream label payload size does not match sample count");
+    std::vector<std::ifstream> sources; sources.reserve(tensors.size());
+    for (auto& tensor : tensors) {
+        if (tensor.sample_elements * tensor.width > std::numeric_limits<std::uint64_t>::max() / sample_count || std::filesystem::file_size(tensor.path, ec) != sample_count * tensor.sample_elements * tensor.width || ec) throw RequestError("typed stream tensor file size does not match shape and sample count");
+        sources.emplace_back(tensor.path, std::ios::binary);
+        if (!sources.back()) throw RequestError("typed stream tensor file cannot be opened");
+        tensor.buffer.resize(static_cast<std::size_t>(batch_size) * tensor.sample_elements * tensor.width);
+    }
+    std::ifstream labels(labels_path, std::ios::binary);
+    if (!labels) throw RequestError("typed stream labels file cannot be opened");
     Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "QuantForgeTypedStream");
     Ort::SessionOptions options;
     options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
@@ -726,14 +765,19 @@ Json typed_stream_evaluate(const Json& request) {
     const auto load_start = std::chrono::steady_clock::now();
     Ort::Session session(environment, model_path.c_str(), options);
     const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
-    if (session.GetInputCount() != 1 || session.GetOutputCount() < 1) throw RequestError("streaming currently requires a single-input classifier");
+    if (session.GetInputCount() != tensors.size() || session.GetOutputCount() < 1) throw RequestError("stream tensor count must match ONNX model input count");
     Ort::AllocatorWithDefaultOptions allocator;
-    auto input_name_owner = session.GetInputNameAllocated(0, allocator);
-    if (input_name != input_name_owner.get()) throw RequestError("stream input name does not match ONNX model");
-    const auto input_info = session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo();
-    if (input_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || input_info.GetShape().size() != sample_shape.size() + 1) throw RequestError("stream currently requires a float32 input matching the model rank");
-    const auto model_shape = input_info.GetShape();
-    for (std::size_t i = 1; i < model_shape.size(); ++i) if (model_shape[i] >= 0 && model_shape[i] != sample_shape[i - 1]) throw RequestError("stream sample shape does not match model input dimensions");
+    std::vector<std::string> input_name_storage; input_name_storage.reserve(tensors.size()); std::vector<const char*> input_name_ptrs; input_name_ptrs.reserve(tensors.size());
+    std::vector<std::vector<std::int64_t>> shapes(tensors.size());
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        auto input_name_owner = session.GetInputNameAllocated(i, allocator);
+        const auto info = session.GetInputTypeInfo(i).GetTensorTypeAndShapeInfo();
+        const auto model_shape = info.GetShape();
+        if (tensors[i].name != input_name_owner.get() || info.GetElementType() != tensors[i].type || model_shape.size() != tensors[i].sample_shape.size() + 1) throw RequestError("stream tensor name, dtype or rank does not match ONNX input");
+        for (std::size_t d = 1; d < model_shape.size(); ++d) if (model_shape[d] >= 0 && model_shape[d] != tensors[i].sample_shape[d - 1]) throw RequestError("stream tensor shape does not match ONNX input dimensions");
+        shapes[i] = {static_cast<std::int64_t>(batch_size)}; shapes[i].insert(shapes[i].end(), tensors[i].sample_shape.begin(), tensors[i].sample_shape.end());
+        input_name_storage.emplace_back(input_name_owner.get()); input_name_ptrs.push_back(input_name_storage.back().c_str());
+    }
     std::size_t output_index = session.GetOutputCount();
     for (std::size_t i = 0; i < session.GetOutputCount(); ++i) {
         auto name = session.GetOutputNameAllocated(i, allocator);
@@ -741,15 +785,20 @@ Json typed_stream_evaluate(const Json& request) {
     }
     if (output_index == session.GetOutputCount()) throw RequestError("selected stream output does not exist");
     const auto output_info = session.GetOutputTypeInfo(output_index).GetTensorTypeAndShapeInfo();
-    if (output_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) throw RequestError("streamed classification currently requires float32 score output");
     const auto output_shape = output_info.GetShape();
-    if (output_shape.size() != 2 || output_shape[class_dimension] < 2 || top_k == 0 || top_k > static_cast<std::size_t>(output_shape[class_dimension]) || (output_shape[1 - class_dimension] >= 0 && output_shape[1 - class_dimension] != static_cast<std::int64_t>(batch_size))) throw RequestError("streamed scores must be rank two with valid batch, class and top-k dimensions");
-    const auto classes = static_cast<std::size_t>(output_shape[class_dimension]);
-    std::vector<float> values(static_cast<std::size_t>(batch_size) * sample_elements);
-    std::vector<std::int64_t> shape{static_cast<std::int64_t>(batch_size)};
-    shape.insert(shape.end(), sample_shape.begin(), sample_shape.end());
+    const auto output_type = output_info.GetElementType();
+    std::size_t classes = 1;
+    if (adapter_kind == "scores") {
+        if ((output_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT && output_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 && output_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE) || output_shape.size() != 2 || class_dimension > 1 || output_shape[class_dimension] < 2 || top_k == 0 || top_k > static_cast<std::size_t>(output_shape[class_dimension]) || (output_shape[1 - class_dimension] >= 0 && output_shape[1 - class_dimension] != static_cast<std::int64_t>(batch_size))) throw RequestError("streamed scores require a floating rank-two output with valid batch, class and top-k dimensions");
+        classes = static_cast<std::size_t>(output_shape[class_dimension]);
+    } else if (adapter_kind == "binary") {
+        if ((output_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT && output_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16 && output_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE) || !(output_shape.size() == 1 || (output_shape.size() == 2 && (output_shape[1] == 1 || output_shape[1] == 2))) || (output_shape[0] >= 0 && output_shape[0] != static_cast<std::int64_t>(batch_size))) throw RequestError("stream binary output must be floating [batch], [batch,1], or [batch,2]");
+        classes = output_shape.size() == 2 ? static_cast<std::size_t>(output_shape[1]) : 1;
+    } else if (output_shape.size() != 1 || (output_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32 && output_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64 && output_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8 && output_type != ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8) || (output_shape[0] >= 0 && output_shape[0] != static_cast<std::int64_t>(batch_size))) {
+        throw RequestError("stream class_index output must be an integer [batch] tensor");
+    }
+    if (classes > kMaximumTensorElements || batch_size > kMaximumTensorElements / classes) throw RequestError("stream output batch exceeds bounded tensor elements");
     Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
-    const auto input_name_ptr = input_name.c_str();
     std::vector<const char*> output_names;
     std::vector<Ort::AllocatedStringPtr> output_name_owners;
     for (std::size_t i = 0; i < session.GetOutputCount(); ++i) { output_name_owners.push_back(session.GetOutputNameAllocated(i, allocator)); output_names.push_back(output_name_owners.back().get()); }
@@ -759,43 +808,99 @@ Json typed_stream_evaluate(const Json& request) {
     const auto evaluation_start = std::chrono::steady_clock::now();
     while (offset < sample_count) {
         const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(batch_size, sample_count - offset));
-        if (count != batch_size && model_shape.front() > 0) throw RequestError("fixed-batch stream cannot consume a partial final batch");
-        const auto elements = count * sample_elements;
-        source.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(elements * sizeof(float)));
-        if (!source) throw RequestError("typed stream input ended before the declared sample count");
-        for (std::size_t i = 0; i < elements; ++i) if (!std::isfinite(values[i])) throw RequestError("typed stream contains non-finite input values");
+        const bool fixed_model_batch = std::any_of(tensors.begin(), tensors.end(), [&](const auto& tensor) {
+            const auto index = static_cast<std::size_t>(&tensor - tensors.data());
+            return session.GetInputTypeInfo(index).GetTensorTypeAndShapeInfo().GetShape().front() > 0;
+        });
+        const auto run_batch_count = fixed_model_batch ? static_cast<std::size_t>(batch_size) : count;
+        for (const auto& tensor : tensors) {
+            const auto model_batch = session.GetInputTypeInfo(static_cast<std::size_t>(&tensor - tensors.data())).GetTensorTypeAndShapeInfo().GetShape().front();
+            if (model_batch > 0 && static_cast<std::uint64_t>(model_batch) != batch_size) throw RequestError("configured stream batch size must match fixed ONNX input batch");
+        }
+        std::vector<Ort::Value> tensors_values; tensors_values.reserve(tensors.size());
+        for (std::size_t ti = 0; ti < tensors.size(); ++ti) {
+            auto& tensor = tensors[ti]; const auto byte_count = count * tensor.sample_elements * tensor.width;
+            std::fill(tensor.buffer.begin(), tensor.buffer.end(), std::byte{0});
+            sources[ti].read(reinterpret_cast<char*>(tensor.buffer.data()), static_cast<std::streamsize>(byte_count));
+            if (!sources[ti]) throw RequestError("typed stream input ended before the declared sample count");
+            shapes[ti][0] = static_cast<std::int64_t>(run_batch_count);
+            tensors_values.push_back(Ort::Value::CreateTensor(memory, tensor.buffer.data(), run_batch_count * tensor.sample_elements * tensor.width, shapes[ti].data(), shapes[ti].size(), tensor.type));
+        }
         std::vector<std::uint32_t> expected(count);
         labels.read(reinterpret_cast<char*>(expected.data()), static_cast<std::streamsize>(count * sizeof(std::uint32_t)));
         if (!labels) throw RequestError("typed stream labels ended before the declared sample count");
-        shape[0] = static_cast<std::int64_t>(count);
-        auto tensor = Ort::Value::CreateTensor<float>(memory, values.data(), elements, shape.data(), shape.size());
-        auto result = session.Run(Ort::RunOptions{}, &input_name_ptr, &tensor, 1, output_names.data(), output_names.size());
+        auto result = session.Run(Ort::RunOptions{}, input_name_ptrs.data(), tensors_values.data(), tensors_values.size(), output_names.data(), output_names.size());
         const auto& output = result[output_index];
         const auto info = output.GetTensorTypeAndShapeInfo();
         const auto actual_shape = info.GetShape();
-        if (actual_shape.size() != 2 || actual_shape[class_dimension] != static_cast<std::int64_t>(classes) || actual_shape[1 - class_dimension] != static_cast<std::int64_t>(count)) throw RequestError("runtime stream score output shape changed unexpectedly");
-        const auto* scores = output.GetTensorData<float>();
-        for (std::size_t row = 0; row < count; ++row) {
-            std::vector<std::pair<float, std::size_t>> ranked; ranked.reserve(classes);
-            for (std::size_t cls = 0; cls < classes; ++cls) { const auto at = class_dimension == 1 ? row * classes + cls : cls * count + row; if (!std::isfinite(scores[at])) throw RequestError("stream score output contains non-finite values"); ranked.emplace_back(scores[at], cls); }
-            std::partial_sort(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(top_k), ranked.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
-            const auto best = ranked.front().second;
-            if (expected[row] >= classes) throw RequestError("stream label is outside output class range");
-            correct += static_cast<std::uint64_t>(best == expected[row]);
-            top_k_correct += static_cast<std::uint64_t>(std::any_of(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(top_k), [&](const auto& item) { return item.second == expected[row]; }));
+        if (adapter_kind == "scores") {
+            if (actual_shape.size() != 2 || actual_shape[class_dimension] != static_cast<std::int64_t>(classes) || actual_shape[1 - class_dimension] != static_cast<std::int64_t>(run_batch_count)) throw RequestError("runtime stream score output shape changed unexpectedly");
+            const auto score_at = [&](std::size_t index) -> double {
+                if (output_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) return output.GetTensorData<float>()[index];
+                if (output_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE) return output.GetTensorData<double>()[index];
+                return output.GetTensorData<Ort::Float16_t>()[index].ToFloat();
+            };
+            for (std::size_t row = 0; row < count; ++row) {
+                std::vector<std::pair<double, std::size_t>> ranked; ranked.reserve(classes);
+                for (std::size_t cls = 0; cls < classes; ++cls) { const auto at = class_dimension == 1 ? row * classes + cls : cls * run_batch_count + row; const auto score = score_at(at); if (!std::isfinite(score)) throw RequestError("stream score output contains non-finite values"); ranked.emplace_back(score, cls); }
+                std::partial_sort(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(top_k), ranked.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
+                const auto best = ranked.front().second;
+                if (expected[row] >= classes) throw RequestError("stream label is outside output class range");
+                correct += static_cast<std::uint64_t>(best == expected[row]);
+                top_k_correct += static_cast<std::uint64_t>(std::any_of(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(top_k), [&](const auto& item) { return item.second == expected[row]; }));
+            }
+        } else if (adapter_kind == "binary") {
+            if (actual_shape.empty() || actual_shape[0] != static_cast<std::int64_t>(run_batch_count)) throw RequestError("runtime binary output batch dimension changed unexpectedly");
+            const auto value_at = [&](std::size_t index) -> double {
+                if (output_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) return output.GetTensorData<float>()[index];
+                if (output_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE) return output.GetTensorData<double>()[index];
+                return output.GetTensorData<Ort::Float16_t>()[index].ToFloat();
+            };
+            for (std::size_t row = 0; row < count; ++row) {
+                if (expected[row] > 1) throw RequestError("binary stream label must be 0 or 1");
+                const auto raw = value_at(classes == 2 ? row * 2 + positive_index : row * classes);
+                if (!std::isfinite(raw)) throw RequestError("binary stream output contains a non-finite value");
+                const auto probability = logits ? 1.0 / (1.0 + std::exp(-raw)) : raw;
+                if (probability < 0.0 || probability > 1.0) throw RequestError("binary stream probability must be in [0,1]");
+                const auto predicted = static_cast<std::uint32_t>(probability >= threshold);
+                correct += static_cast<std::uint64_t>(predicted == expected[row]);
+                top_k_correct += static_cast<std::uint64_t>(predicted == expected[row]);
+            }
+        } else {
+            if (actual_shape.size() != 1 || actual_shape[0] != static_cast<std::int64_t>(run_batch_count)) throw RequestError("runtime class_index output must be [batch]");
+            const auto label_count = adapter.value("label_count", std::size_t{0});
+            for (std::size_t row = 0; row < count; ++row) {
+                if (expected[row] >= label_count) throw RequestError("class-index label is outside configured class mapping");
+                std::int64_t predicted = -1;
+                switch (output_type) {
+                    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: predicted = output.GetTensorData<std::int32_t>()[row]; break;
+                    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64: predicted = output.GetTensorData<std::int64_t>()[row]; break;
+                    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8: predicted = output.GetTensorData<std::uint8_t>()[row]; break;
+                    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8: predicted = output.GetTensorData<std::int8_t>()[row]; break;
+                    default: throw RequestError("stream class_index output dtype is unsupported");
+                }
+                if (predicted < 0 || static_cast<std::uint64_t>(predicted) >= label_count) throw RequestError("class-index output is outside configured class mapping");
+                correct += static_cast<std::uint64_t>(static_cast<std::uint32_t>(predicted) == expected[row]);
+                top_k_correct += static_cast<std::uint64_t>(static_cast<std::uint32_t>(predicted) == expected[row]);
+            }
         }
         offset += count;
     }
     const double evaluation_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evaluation_start).count();
     // Benchmark the first batch in the same session; data ingestion is excluded.
     const auto bench_count = static_cast<std::size_t>(std::min<std::uint64_t>(batch_size, sample_count));
-    source.clear(); source.seekg(0); source.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(bench_count * sample_elements * sizeof(float)));
+    const bool fixed_model_batch = std::any_of(tensors.begin(), tensors.end(), [&](const auto& tensor) {
+        const auto index = static_cast<std::size_t>(&tensor - tensors.data());
+        return session.GetInputTypeInfo(index).GetTensorTypeAndShapeInfo().GetShape().front() > 0;
+    });
+    const auto benchmark_run_count = fixed_model_batch ? static_cast<std::size_t>(batch_size) : bench_count;
+    for (std::size_t ti = 0; ti < tensors.size(); ++ti) { std::fill(tensors[ti].buffer.begin(), tensors[ti].buffer.end(), std::byte{0}); sources[ti].clear(); sources[ti].seekg(0); sources[ti].read(reinterpret_cast<char*>(tensors[ti].buffer.data()), static_cast<std::streamsize>(bench_count * tensors[ti].sample_elements * tensors[ti].width)); shapes[ti][0] = static_cast<std::int64_t>(benchmark_run_count); }
     const auto warmup = bounded_setting(settings, "warmup_runs", 50, 1, 10000);
     const auto rounds = bounded_setting(settings, "rounds", 5, 1, 50);
     const auto runs = bounded_setting(settings, "runs_per_round", 100, 1, 2000);
-    shape[0] = static_cast<std::int64_t>(bench_count);
-    auto bench_tensor = Ort::Value::CreateTensor<float>(memory, values.data(), bench_count * sample_elements, shape.data(), shape.size());
-    auto run = [&]() { return session.Run(Ort::RunOptions{}, &input_name_ptr, &bench_tensor, 1, output_names.data(), output_names.size()); };
+    std::vector<Ort::Value> bench_tensors; bench_tensors.reserve(tensors.size());
+    for (std::size_t ti = 0; ti < tensors.size(); ++ti) bench_tensors.push_back(Ort::Value::CreateTensor(memory, tensors[ti].buffer.data(), benchmark_run_count * tensors[ti].sample_elements * tensors[ti].width, shapes[ti].data(), shapes[ti].size(), tensors[ti].type));
+    auto run = [&]() { return session.Run(Ort::RunOptions{}, input_name_ptrs.data(), bench_tensors.data(), bench_tensors.size(), output_names.data(), output_names.size()); };
     for (std::uint64_t i = 0; i < warmup; ++i) (void)run();
     std::vector<double> raw; Json round_latencies = Json::array();
     for (std::uint64_t r = 0; r < rounds; ++r) { Json samples = Json::array(); for (std::uint64_t i = 0; i < runs; ++i) { const auto begin = std::chrono::steady_clock::now(); (void)run(); const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(); raw.push_back(ms); samples.push_back(ms); } round_latencies.push_back(std::move(samples)); }

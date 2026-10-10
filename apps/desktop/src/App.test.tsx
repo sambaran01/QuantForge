@@ -238,14 +238,14 @@ describe("QuantForge desktop navigation", () => {
     await user.type(screen.getByRole("textbox", { name: "Target column" }), "label");
     const contract = { schema_version: 2, inputs: [{ name: "input", element_type: "float32", shape: ["batch", 3], layout: "nc", source: "f0,f1,f2" }], outputs: [{ name: "output", element_type: "float32", shape: ["batch", 2], layout: "nc" }], output_adapter: { kind: "scores", tensor: "output", class_dimension: 1, labels: ["zero", "one"], logits: true, top_k: 1 } };
     fireEvent.change(screen.getByRole("textbox", { name: "Typed tensor mapping contract JSON" }), { target: { value: JSON.stringify(contract) } });
-    await user.click(screen.getByRole("checkbox", { name: /Stream numeric CSV in bounded batches/ }));
+    await user.click(screen.getByRole("checkbox", { name: /Stream dataset in bounded batches/ }));
     await user.clear(screen.getByRole("spinbutton", { name: "Streaming batch size" }));
     await user.type(screen.getByRole("spinbutton", { name: "Streaming batch size" }), "128");
     await user.clear(screen.getByRole("spinbutton", { name: "Memory budget (MiB)" }));
     await user.type(screen.getByRole("spinbutton", { name: "Memory budget (MiB)" }), "32");
     await user.click(screen.getByRole("button", { name: "Save dataset configuration" }));
     const saved = JSON.parse(localStorage.getItem("qf-dataset-configurations") ?? "[]");
-    expect(saved[0].settings).toMatchObject({ streaming: true, batch_size: 128, memory_budget_bytes: 32 * 1024 * 1024 });
+    expect(saved[0].settings).toMatchObject({ streaming: true, batch_size: 128, memory_budget_bytes: 32 * 1024 * 1024, calibration_sample_limit: 64, calibration_seed: 42, calibration_sampling_strategy: "reservoir_uniform" });
     first.unmount();
     render(<App />);
     await user.click(within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("button", { name: /Autopilot/ }));
@@ -253,13 +253,15 @@ describe("QuantForge desktop navigation", () => {
     openMock.mockResolvedValueOnce("C:\\models\\stream.onnx").mockResolvedValueOnce("C:\\experiments");
     await user.click(screen.getByRole("button", { name: "Browse ONNX model" }));
     await user.click(screen.getByRole("button", { name: "Browse Experiment output folder" }));
-    expect((screen.getByRole("checkbox", { name: /Stream numeric CSV in bounded batches/ }) as HTMLInputElement).checked).toBe(true);
+    expect((screen.getByRole("checkbox", { name: /Stream dataset in bounded batches/ }) as HTMLInputElement).checked).toBe(true);
     expect(screen.getByDisplayValue("128")).toBeTruthy();
     expect(screen.getByDisplayValue("32")).toBeTruthy();
+    expect(screen.getByDisplayValue("64")).toBeTruthy();
+    expect(screen.getAllByDisplayValue("42")).toHaveLength(2);
     await user.click(screen.getByRole("button", { name: "Prepare split for Autopilot" }));
     expect(await screen.findByText(/Prepared 1000000 samples/)).toBeTruthy();
     const prepared = invokeMock.mock.calls.find(([command]) => command === "prepare_dataset");
-    expect(prepared?.[1].settings).toMatchObject({ streaming: true, batch_size: 128, memory_budget_bytes: 32 * 1024 * 1024, typed_contract: contract });
+    expect(prepared?.[1].settings).toMatchObject({ streaming: true, batch_size: 128, memory_budget_bytes: 32 * 1024 * 1024, calibration_sample_limit: 64, calibration_seed: 42, typed_contract: contract });
   });
 
   it("saves and reloads an explicit dataset mapping on this device", async () => {

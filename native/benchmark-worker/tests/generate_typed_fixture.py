@@ -26,7 +26,7 @@ def text(field: int, value: str) -> bytes:
 
 
 def dim(value: int | str) -> bytes:
-    return bs(1, vi(1, value) if isinstance(value, int) else text(2, value))
+    return vi(1, value) if isinstance(value, int) else text(2, value)
 
 
 def value_info(name: str, element_type: int, dimensions: list[int | str] | None = None) -> bytes:
@@ -66,6 +66,28 @@ def main() -> None:
     scores_type = text(1, "scores") + bs(2, bs(1, vi(1, 1) + bs(2, scores_shape)))
     graph += bs(12, scores_type)
     (fixture_dir / "typed-two-input.onnx").write_bytes(model(graph))
+    stream_graph = bs(1, cast) + bs(1, add) + bs(1, negative) + bs(1, scores) + text(2, "typed_two_input_stream")
+    stream_graph += bs(11, value_info("left", 1, ["batch", 1])) + bs(11, value_info("right", 7, ["batch", 1]))
+    stream_graph += bs(12, value_info("sum", 1, ["batch", 1]))
+    stream_scores_shape = bs(1, dim("batch")) + bs(1, dim(2))
+    stream_scores_type = text(1, "scores") + bs(2, bs(1, vi(1, 1) + bs(2, stream_scores_shape)))
+    stream_graph += bs(12, stream_scores_type)
+    (fixture_dir / "typed-two-input-dynamic.onnx").write_bytes(model(stream_graph))
+    fixed_graph = bs(1, cast) + bs(1, add) + bs(1, negative) + bs(1, scores) + text(2, "typed_two_input_fixed_batch")
+    fixed_graph += bs(11, value_info("left", 1, [2, 1])) + bs(11, value_info("right", 7, [2, 1]))
+    fixed_graph += bs(12, value_info("sum", 1, [2, 1]))
+    fixed_scores_shape = bs(1, dim(2)) + bs(1, dim(2))
+    fixed_scores_type = text(1, "scores") + bs(2, bs(1, vi(1, 1) + bs(2, fixed_scores_shape)))
+    fixed_graph += bs(12, fixed_scores_type)
+    (fixture_dir / "typed-two-input-fixed-batch.onnx").write_bytes(model(fixed_graph))
+    binary_graph = bs(1, node(["x"], "probability", "binary_identity", "Identity")) + text(2, "typed_stream_binary")
+    binary_graph += bs(11, value_info("x", 1, ["batch", 1])) + bs(12, value_info("probability", 1, ["batch", 1]))
+    (fixture_dir / "typed-stream-binary.onnx").write_bytes(model(binary_graph))
+    class_node = node(["scores"], "prediction", "class_index", "ArgMax")
+    class_node += bs(5, text(1, "axis") + vi(3, 1) + vi(20, 2)) + bs(5, text(1, "keepdims") + vi(3, 0) + vi(20, 2))
+    class_graph = bs(1, class_node) + text(2, "typed_stream_class_index")
+    class_graph += bs(11, value_info("scores", 1, ["batch", 2])) + bs(12, value_info("prediction", 7, ["batch"]))
+    (fixture_dir / "typed-stream-class-index.onnx").write_bytes(model(class_graph))
     requests_dir = fixture_dir
     (requests_dir / "typed-infer-request.json").write_text(json.dumps({
         "protocol_version": 2, "request_id": "ctest-typed-infer", "operation": "typed_infer",
