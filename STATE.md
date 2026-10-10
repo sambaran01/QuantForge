@@ -22,6 +22,8 @@
 
 **Next:** connect schema-v2 typed evaluation into the existing Autopilot lifecycle with honest benchmark evidence and explicit quantization eligibility, persist that exact configuration in experiment records, then add the desktop mapping/restore workflow and run end-to-end legacy/typed acceptance tests before completing Phase 1.
 
+- Release checks for commit `e104a34`: `cargo xtask package` passed native CTest (19/19), offline quantizer worker smoke, frontend production build, Tauri release build, 782-file portable staging/hash, and six-second production launch with Vite port 1420 unbound. `cargo xtask verify` passed 782 size/hash entries, 129 x64 PE checks, and another six-second launch. `releases/windows-x64/QuantForge.exe` SHA-256: `E9B52B3A30AFED1422D8EB42BFEC32445787AEC7CE453AB86BE06AA586ED05D5`. This package contains the typed dataset CLI work, but no typed desktop dataset workflow was exercised because that UI integration is still absent.
+
 ## vNext upgrade audit and implementation sequence (2026-10-10)
 
 ### Verified Phase 0 audit
