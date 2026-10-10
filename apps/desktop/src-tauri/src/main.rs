@@ -212,6 +212,13 @@ async fn inspect_model(app: tauri::AppHandle, model_path: String) -> Result<Valu
 }
 
 #[tauri::command]
+async fn inspect_model_graph(app: tauri::AppHandle, model_path: String) -> Result<Value, String> {
+    let model = canonical_file(&model_path, "ONNX model")?;
+    let model_text = model.to_str().ok_or("model path must be valid Unicode")?;
+    cli_json(&app, &["inspect", "--graph", "--model", model_text]).await
+}
+
+#[tauri::command]
 fn list_experiments(
     output_dir: String,
 ) -> Result<Vec<quantforge_core::store::ExperimentRecord>, String> {
@@ -805,6 +812,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             hardware_profile,
             inspect_model,
+            inspect_model_graph,
             list_experiments,
             compare_experiment,
             read_report,

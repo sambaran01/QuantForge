@@ -43,6 +43,28 @@ def invoke(payload: bytes, env: dict[str, str] | None = None) -> tuple[subproces
 
 
 class WorkerProtocolTests(unittest.TestCase):
+    def test_graph_inspection_is_available_through_the_versioned_worker_protocol(self) -> None:
+        fixture = Path(__file__).parent / "fixtures" / "dynamic-classifier.onnx"
+        digest = hashlib.sha256(fixture.read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory(prefix="quantforge-worker-graph-") as temporary:
+            request = {
+                "protocol_version": 1,
+                "request_id": "graph-inspection-test",
+                "operation": "inspect_graph",
+                "inputs": {"model_path": str(fixture), "model_sha256": digest},
+                "settings": {"max_nodes": 100},
+                "limits": {"timeout_seconds": 60},
+                "output_dir": temporary,
+            }
+            process, response = invoke(json.dumps(request).encode() + b"\n", os.environ.copy())
+
+        self.assertEqual(process.returncode, 0, process.stderr.decode(errors="replace"))
+        self.assertEqual(response["request_id"], "graph-inspection-test")
+        self.assertEqual(response["status"], "ok", response)
+        self.assertGreater(response["result"]["node_count"], 0)
+        self.assertTrue(response["result"]["nodes"])
+        self.assertEqual(response["result"]["model_sha256"], digest)
+
     def test_rejects_unsupported_operation_with_protocol_error(self) -> None:
         payload = {
             "protocol_version": 1,

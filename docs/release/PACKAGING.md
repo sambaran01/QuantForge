@@ -63,6 +63,10 @@ The startup guard launched the exact repository-local executable from its portab
 
 End users install a native package. Containers are optional for build/test environments, not a runtime prerequisite. No mandatory login, cloud API, model download or telemetry.
 
+## Graph Explorer package smoke — 2026-10-10
+
+The graph-inspection worker operation is included in the packaged PyInstaller worker. A fresh `cargo xtask package --allow-dirty` built from the current source tree produced 134 manifest-hashed files (96 x64 PE files) and passed package startup verification with Vite port 1420 unbound. `cargo xtask verify` passed hashes, PE checks, and startup. The packaged `resources\quantforge-cli.exe inspect --graph --json` command inspected `native\benchmark-worker\tests\fixtures\tiny-classifier-1x3.onnx` and returned the actual MatMul node, graph edges, declared tensor shapes/dtypes, initializer metadata, quantization state, and model SHA-256. The packaged desktop rendered Overview and Models, imported that fixture through the native picker, rendered its React Flow graph, searched for MatMul, fitted the canvas, and selected the node; the inspector displayed its declared input/output metadata and initializer. Frontend graph tests passed and the actual UI interaction verified the small fixture path. Large graph responsiveness, nested subgraph expansion, and interactive external-tensor fixture coverage remain unverified. The picker automation worked by setting the observed native filename control; no application behavior change was needed.
+
 ## Packaging checklist
 
 - [x] Build the desktop executable with the Tauri release command (`npm run tauri -- build --no-bundle`); this confirms the Tauri release build, not package staging or runtime workflow completion.

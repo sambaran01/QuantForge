@@ -106,7 +106,7 @@ fn main() -> ExitCode {
 
 Usage:
   quantforge --version
-  quantforge inspect --model PATH [--worker PATH] [--json]
+  quantforge inspect --model PATH [--worker PATH] [--graph] [--quantization-worker PATH] [--json]
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
   quantforge evaluate candidate --model PATH --baseline-model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
   quantforge evaluate tensors --model PATH --manifest PATH --contract PATH --input-root DIR --output DIR [--worker PATH] [--json]
@@ -2715,6 +2715,8 @@ fn locate_worker(worker_path: Option<PathBuf>) -> Result<PathBuf, (u8, String)> 
 fn inspect_command(options: &[String]) -> Result<(), (u8, String)> {
     let mut model_path = None;
     let mut worker_path = None;
+    let mut quantization_worker_path = None;
+    let mut inspect_graph = false;
     let mut json_output = false;
     let mut index = 0;
     while index < options.len() {
@@ -2726,17 +2728,22 @@ fn inspect_command(options: &[String]) -> Result<(), (u8, String)> {
                 json_output = true;
                 index += 1;
             }
-            option @ ("--model" | "--worker") => {
+            "--graph" if !inspect_graph => {
+                inspect_graph = true;
+                index += 1;
+            }
+            "--graph" => return Err((2, "--graph was provided more than once".into())),
+            option @ ("--model" | "--worker" | "--quantization-worker") => {
                 let value = options
                     .get(index + 1)
                     .ok_or_else(|| (2, format!("{option} requires a path")))?;
                 if value.is_empty() || value.starts_with("--") {
                     return Err((2, format!("{option} requires a path")));
                 }
-                let destination = if option == "--model" {
-                    &mut model_path
-                } else {
-                    &mut worker_path
+                let destination = match option {
+                    "--model" => &mut model_path,
+                    "--worker" => &mut worker_path,
+                    _ => &mut quantization_worker_path,
                 };
                 if destination.replace(PathBuf::from(value)).is_some() {
                     return Err((2, format!("{option} was provided more than once")));
@@ -2753,6 +2760,14 @@ fn inspect_command(options: &[String]) -> Result<(), (u8, String)> {
     let model_path_text = model_path
         .to_str()
         .ok_or_else(|| (2, "model path must be valid Unicode".to_owned()))?;
+    if inspect_graph {
+        return inspect_graph_command(
+            &model_path,
+            model_path_text,
+            quantization_worker_path,
+            json_output,
+        );
+    }
     let worker_path = locate_worker(worker_path)?;
     let working_directory = env::current_dir()
         .map_err(|error| (3, format!("could not determine current directory: {error}")))?;
@@ -2837,6 +2852,98 @@ fn inspect_command(options: &[String]) -> Result<(), (u8, String)> {
         }
         quantforge_core::protocol::WorkerResponse::Cancelled { .. } => {
             return Err((3, "model inspection was cancelled".to_owned()));
+        }
+    }
+    Ok(())
+}
+
+fn inspect_graph_command(
+    model_path: &std::path::Path,
+    model_path_text: &str,
+    worker_path: Option<PathBuf>,
+    json_output: bool,
+) -> Result<(), (u8, String)> {
+    let worker_path = locate_quantization_worker(worker_path)?;
+    let working_directory = env::current_dir()
+        .map_err(|error| (3, format!("could not determine current directory: {error}")))?;
+    let (model_sha256, _) = quantforge_core::artifacts::fingerprint_file(model_path)
+        .map_err(|error| (2, format!("could not fingerprint graph model: {error}")))?;
+    let request = quantforge_core::protocol::WorkerRequest::new(
+        format!("graph-inspect-{}", std::process::id()),
+        "inspect_graph",
+        quantforge_core::protocol::JsonObject::from([
+            (
+                "model_path".into(),
+                serde_json::Value::String(model_path_text.into()),
+            ),
+            (
+                "model_sha256".into(),
+                serde_json::Value::String(model_sha256),
+            ),
+        ]),
+        quantforge_core::protocol::JsonObject::new(),
+        300,
+        model_path
+            .parent()
+            .unwrap_or_else(|| std::path::Path::new("."))
+            .to_str()
+            .ok_or((2, "model directory must be valid Unicode".to_owned()))?,
+    )
+    .map_err(|error| (2, format!("invalid graph-inspection request: {error}")))?;
+    let specification = quantforge_core::worker::WorkerSpec::new(worker_path, working_directory)
+        .timeout(Duration::from_secs(300))
+        .output_limits(16 * 1024 * 1024, 4 * 1024 * 1024);
+    let output = quantforge_core::worker::run_protocol_worker(
+        &specification,
+        &request,
+        &quantforge_core::worker::CancellationToken::default(),
+    )
+    .map_err(|error| (3, format!("ONNX graph inspection worker failed: {error}")))?;
+    match &output.response {
+        quantforge_core::protocol::WorkerResponse::Ok { .. } if json_output => {
+            println!(
+                "{}",
+                serde_json::to_string(&output.response).map_err(|error| (
+                    3,
+                    format!("could not serialize graph inspection result: {error}"),
+                ))?
+            );
+        }
+        quantforge_core::protocol::WorkerResponse::Ok { result, .. } => {
+            println!("ONNX graph inspection succeeded");
+            println!(
+                "Nodes: {}",
+                result
+                    .get("node_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            );
+            println!(
+                "Edges: {}",
+                result
+                    .get("edge_count")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+            );
+            println!(
+                "Quantization: {}",
+                result
+                    .get("quantization_status")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown")
+            );
+        }
+        quantforge_core::protocol::WorkerResponse::Error { error, .. } => {
+            return Err((
+                3,
+                format!(
+                    "ONNX graph inspection rejected the model [{:?}]: {}",
+                    error.code, error.message
+                ),
+            ));
+        }
+        quantforge_core::protocol::WorkerResponse::Cancelled { .. } => {
+            return Err((3, "ONNX graph inspection was cancelled".into()));
         }
     }
     Ok(())

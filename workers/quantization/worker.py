@@ -476,6 +476,26 @@ def _validate_input_contract(value: Any, legacy_tensors: list[Any], preprocessin
             raise WorkerFailure("INVALID_INPUT", "target labels must map non-empty names to integer classes")
 
 
+def _inspect_graph(request: dict[str, Any]) -> dict[str, Any]:
+    inputs = _object(request["inputs"], {"model_path", "model_sha256"}, set(), "inputs")
+    settings = _object(request["settings"], set(), {"max_nodes"}, "settings")
+    if not isinstance(inputs["model_path"], str) or not isinstance(inputs["model_sha256"], str):
+        raise WorkerFailure("INVALID_INPUT", "model_path and model_sha256 must be strings")
+    path = Path(inputs["model_path"]).resolve(strict=True)
+    digest, size = _hash_file(path)
+    if inputs["model_sha256"] != digest:
+        raise WorkerFailure("INVALID_INPUT", "source model SHA-256 does not match the request")
+    max_nodes = settings.get("max_nodes", 20_000)
+    try:
+        from graph_inspection import GraphInspectionFailure, inspect_graph
+        result = inspect_graph(str(path), max_nodes=max_nodes)
+    except GraphInspectionFailure as error:
+        raise WorkerFailure(error.code, str(error)) from error
+    result["model_sha256"] = digest
+    result["model_bytes"] = size
+    return result
+
+
 def _respond(request_id: str, status: str, *, result: dict[str, Any] | None = None,
              error: dict[str, str] | None = None, duration_ms: float | None = None) -> None:
     response: dict[str, Any] = {
@@ -513,8 +533,8 @@ def main() -> int:
             raise WorkerFailure("INVALID_INPUT", "request_id must contain 1..=128 characters")
         if request["protocol_version"] != PROTOCOL_VERSION:
             raise WorkerFailure("INVALID_INPUT", "unsupported protocol version")
-        if request["operation"] not in {"quantize_dynamic", "quantize_static"}:
-            raise WorkerFailure("INVALID_INPUT", "unsupported quantization operation")
+        if request["operation"] not in {"quantize_dynamic", "quantize_static", "inspect_graph"}:
+            raise WorkerFailure("INVALID_INPUT", "unsupported quantization worker operation")
         if not isinstance(request["inputs"], dict) or not isinstance(request["settings"], dict):
             raise WorkerFailure("INVALID_INPUT", "inputs and settings must be objects")
         limits = _object(request["limits"], {"timeout_seconds"}, set(), "limits")
@@ -523,7 +543,12 @@ def main() -> int:
         if not isinstance(request["output_dir"], str) or not request["output_dir"]:
             raise WorkerFailure("INVALID_INPUT", "output_dir must be a path string")
         start = time.perf_counter()
-        result = _quantize_static(request) if request["operation"] == "quantize_static" else _quantize(request)
+        if request["operation"] == "inspect_graph":
+            result = _inspect_graph(request)
+        elif request["operation"] == "quantize_static":
+            result = _quantize_static(request)
+        else:
+            result = _quantize(request)
         _respond(request_id, "ok", result=result, duration_ms=(time.perf_counter() - start) * 1000.0)
         return 0
     except WorkerFailure as error:
