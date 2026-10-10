@@ -22,6 +22,28 @@ pub struct DatasetManifest {
     pub split: String,
     pub preprocessing_id: String,
     pub samples: Vec<DatasetSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream: Option<StreamDatasetStorage>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StreamDatasetStorage {
+    pub sample_count: u64,
+    pub batch_size: u32,
+    pub labels_path: String,
+    pub labels_sha256: String,
+    pub inputs: Vec<StreamTensorFile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct StreamTensorFile {
+    pub name: String,
+    pub path: String,
+    pub sha256: String,
+    pub element_type: crate::input_contract::ModelTensorElementType,
+    pub sample_shape: Vec<u64>,
 }
 
 /// One labeled sample and its integrity identity.
@@ -71,7 +93,7 @@ impl DatasetManifest {
 
     /// Validates identifiers, sample bounds, uniqueness, hashes and path syntax.
     pub fn validate(&self) -> Result<(), DatasetManifestError> {
-        if !matches!(self.schema_version, 1 | 2) {
+        if !matches!(self.schema_version, 1..=3) {
             return Err(DatasetManifestError::UnsupportedVersion(
                 self.schema_version,
             ));
@@ -82,10 +104,42 @@ impl DatasetManifest {
         {
             return Err(DatasetManifestError::EmptyMetadata);
         }
-        if self.samples.is_empty() {
+        if self.schema_version == 3 {
+            let Some(stream) = &self.stream else {
+                return Err(DatasetManifestError::EmptyDataset);
+            };
+            if !self.samples.is_empty()
+                || stream.sample_count == 0
+                || stream.sample_count > 10_000_000
+                || !(1..=1024).contains(&stream.batch_size)
+                || stream.inputs.is_empty()
+                || stream.inputs.len() > 64
+                || !safe_relative_path(&stream.labels_path)
+                || !is_sha256(&stream.labels_sha256)
+            {
+                return Err(DatasetManifestError::InvalidStreamStorage);
+            }
+            let mut names = BTreeSet::new();
+            for input in &stream.inputs {
+                if input.name.is_empty()
+                    || input.name.len() > 128
+                    || !names.insert(input.name.as_str())
+                    || !safe_relative_path(&input.path)
+                    || !is_sha256(&input.sha256)
+                    || input.sample_shape.is_empty()
+                    || input.sample_shape.len() > 15
+                    || input.sample_shape.contains(&0)
+                {
+                    return Err(DatasetManifestError::InvalidStreamStorage);
+                }
+            }
+        } else if self.stream.is_some() {
+            return Err(DatasetManifestError::InvalidStreamStorage);
+        }
+        if self.samples.is_empty() && self.schema_version != 3 {
             return Err(DatasetManifestError::EmptyDataset);
         }
-        if self.samples.len() > MAX_SAMPLES {
+        if self.schema_version != 3 && self.samples.len() > MAX_SAMPLES {
             return Err(DatasetManifestError::TooManySamples(self.samples.len()));
         }
         let mut ids = BTreeSet::new();
@@ -135,6 +189,54 @@ impl DatasetManifest {
             }
         }
         Ok(())
+    }
+
+    /// Verifies compact streamed tensor payloads once before native batch execution.
+    pub fn verify_stream_storage(
+        &self,
+        authorized_root: &Path,
+    ) -> Result<Vec<PathBuf>, DatasetManifestError> {
+        self.validate()?;
+        let stream = self
+            .stream
+            .as_ref()
+            .ok_or(DatasetManifestError::InvalidStreamStorage)?;
+        let mut paths = Vec::with_capacity(stream.inputs.len() + 1);
+        let labels = resolve_existing_under(authorized_root, Path::new(&stream.labels_path))
+            .map_err(|_| DatasetManifestError::InvalidStreamStorage)?;
+        if hash_file(&labels).map_err(DatasetManifestError::Io)? != stream.labels_sha256
+            || fs::metadata(&labels)
+                .map_err(DatasetManifestError::Io)?
+                .len()
+                != stream
+                    .sample_count
+                    .checked_mul(4)
+                    .ok_or(DatasetManifestError::InvalidStreamStorage)?
+        {
+            return Err(DatasetManifestError::InvalidStreamStorage);
+        }
+        paths.push(labels);
+        for input in &stream.inputs {
+            let path = resolve_existing_under(authorized_root, Path::new(&input.path))
+                .map_err(|_| DatasetManifestError::InvalidStreamStorage)?;
+            let elements = input
+                .sample_shape
+                .iter()
+                .try_fold(1u64, |product, value| product.checked_mul(*value))
+                .ok_or(DatasetManifestError::InvalidStreamStorage)?;
+            let bytes = stream
+                .sample_count
+                .checked_mul(elements)
+                .and_then(|count| count.checked_mul(dtype_width(input.element_type) as u64))
+                .ok_or(DatasetManifestError::InvalidStreamStorage)?;
+            if fs::metadata(&path).map_err(DatasetManifestError::Io)?.len() != bytes
+                || hash_file(&path).map_err(DatasetManifestError::Io)? != input.sha256
+            {
+                return Err(DatasetManifestError::InvalidStreamStorage);
+            }
+            paths.push(path);
+        }
+        Ok(paths)
     }
 
     /// Resolves and hashes every sample below a trusted root, rejecting escapes and changes.
@@ -214,6 +316,16 @@ impl DatasetManifest {
         self.validate()?;
         let bytes = serde_json::to_vec(self).map_err(DatasetManifestError::InvalidJson)?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
+    }
+}
+
+fn dtype_width(dtype: crate::input_contract::ModelTensorElementType) -> usize {
+    use crate::input_contract::ModelTensorElementType::*;
+    match dtype {
+        Float64 | Int64 => 8,
+        Float32 | Int32 => 4,
+        Float16 => 2,
+        Uint8 | Int8 | Bool => 1,
     }
 }
 
@@ -334,6 +446,7 @@ pub enum DatasetManifestError {
     UnsupportedVersion(u32),
     EmptyMetadata,
     EmptyDataset,
+    InvalidStreamStorage,
     TooManySamples(usize),
     InvalidSampleId,
     DuplicateSampleId(String),
@@ -360,6 +473,7 @@ impl std::fmt::Display for DatasetManifestError {
             Self::UnsupportedVersion(version) => write!(f, "unsupported dataset manifest version {version}"),
             Self::EmptyMetadata => f.write_str("dataset ID, split, and preprocessing ID must be non-empty"),
             Self::EmptyDataset => f.write_str("dataset manifest must contain at least one sample"),
+            Self::InvalidStreamStorage => f.write_str("streamed dataset payload metadata, hashes, shapes, or sizes are invalid"),
             Self::TooManySamples(count) => write!(f, "dataset manifest has {count} samples; limit is {MAX_SAMPLES}"),
             Self::InvalidSampleId => f.write_str("sample IDs must be non-empty and at most 256 UTF-8 bytes"),
             Self::DuplicateSampleId(id) => write!(f, "dataset manifest contains duplicate sample ID '{id}'"),
@@ -401,6 +515,7 @@ mod tests {
             split: split.to_owned(),
             preprocessing_id: "pixels-v1".to_owned(),
             samples,
+            stream: None,
         }
     }
 
@@ -560,6 +675,7 @@ mod tests {
                     ),
                 ])),
             }],
+            stream: None,
         };
         let mapped = manifest
             .verify_typed_inputs(&root)

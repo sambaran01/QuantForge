@@ -79,7 +79,10 @@ impl WorkerRequest {
             return Err(ProtocolViolation::EmptyOperation);
         }
         if self.protocol_version == TYPED_WORKER_PROTOCOL_VERSION
-            && !matches!(self.operation.as_str(), "typed_infer" | "typed_benchmark")
+            && !matches!(
+                self.operation.as_str(),
+                "typed_infer" | "typed_benchmark" | "typed_profile" | "typed_stream_eval"
+            )
         {
             return Err(ProtocolViolation::OperationNotSupportedByVersion);
         }
@@ -89,8 +92,10 @@ impl WorkerRequest {
         {
             return Err(ProtocolViolation::OperationNotSupportedByVersion);
         }
-        if matches!(self.operation.as_str(), "typed_infer" | "typed_benchmark")
-            && self.protocol_version != TYPED_WORKER_PROTOCOL_VERSION
+        if matches!(
+            self.operation.as_str(),
+            "typed_infer" | "typed_benchmark" | "typed_profile" | "typed_stream_eval"
+        ) && self.protocol_version != TYPED_WORKER_PROTOCOL_VERSION
         {
             return Err(ProtocolViolation::OperationNotSupportedByVersion);
         }

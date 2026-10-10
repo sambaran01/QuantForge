@@ -22,6 +22,8 @@ pub struct TypedDatasetEvaluation {
     pub contract_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub benchmark: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_evidence: Option<Value>,
 }
 
 pub struct TypedDatasetEvaluationContext<'a> {
@@ -57,6 +59,20 @@ pub fn evaluate_manifest(
     contract
         .validate()
         .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?;
+    if manifest.stream.is_some() {
+        return evaluate_stream_manifest(
+            model,
+            contract,
+            manifest,
+            input_root,
+            worker,
+            working_directory,
+            timeout,
+            requested_batch_size,
+            benchmark_settings,
+            cancellation,
+        );
+    }
     let resolved = manifest
         .verify_typed_inputs(input_root)
         .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?;
@@ -279,6 +295,188 @@ pub fn evaluate_manifest(
         manifest_sha256: manifest_digest,
         contract_sha256: contract_digest,
         benchmark,
+        streaming_evidence: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_stream_manifest(
+    model: &Path,
+    contract: &TensorContractV2,
+    manifest: &crate::dataset::DatasetManifest,
+    input_root: &Path,
+    worker: &Path,
+    working_directory: &Path,
+    timeout: Duration,
+    _requested_batch_size: usize,
+    benchmark_settings: Option<&JsonObject>,
+    cancellation: Option<&CancellationToken>,
+) -> Result<TypedDatasetEvaluation, TypedInferenceError> {
+    let stream = manifest
+        .stream
+        .as_ref()
+        .ok_or_else(|| TypedInferenceError::Invalid("missing stream metadata".into()))?;
+    if stream.inputs.len() != contract.inputs.len() {
+        return Err(TypedInferenceError::Invalid(
+            "stream input count differs from model contract".into(),
+        ));
+    }
+    let resolved = manifest
+        .verify_stream_storage(input_root)
+        .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?;
+    let adapter = match &contract.output_adapter {
+        crate::input_contract::OutputAdapterV2::Scores { tensor, class_dimension, top_k, labels, .. } => (tensor, *class_dimension, *top_k, labels),
+        _ => return Err(TypedInferenceError::Invalid("native out-of-core evaluation currently supports score-matrix classification adapters only".into())),
+    };
+    let output_spec = contract
+        .outputs
+        .iter()
+        .find(|output| output.name == *adapter.0)
+        .ok_or_else(|| {
+            TypedInferenceError::Invalid(
+                "selected streaming output is not declared by the contract".into(),
+            )
+        })?;
+    if output_spec.element_type != ModelTensorElementType::Float32
+        || output_spec.shape.len() != 2
+        || adapter.1 > 1
+    {
+        return Err(TypedInferenceError::Invalid(
+            "native streaming requires a rank-two float32 score output".into(),
+        ));
+    }
+    let class_axis = adapter.1;
+    let classes = match output_spec.shape.get(class_axis) {
+        Some(TensorDimension::Fixed(value)) => *value as usize,
+        _ => {
+            return Err(TypedInferenceError::Invalid(
+                "stream score class dimension must be static".into(),
+            ))
+        }
+    };
+    if classes < 2 || adapter.2 > classes || (!adapter.3.is_empty() && adapter.3.len() != classes) {
+        return Err(TypedInferenceError::Invalid(
+            "stream score class count, top-k, and configured labels do not match".into(),
+        ));
+    }
+    if contract.inputs.len() != 1
+        || contract.inputs[0].element_type != ModelTensorElementType::Float32
+        || stream.inputs.len() != 1
+    {
+        return Err(TypedInferenceError::Invalid("native out-of-core execution currently supports one float32 input; other typed contracts remain supported by the bounded sample-manifest evaluator".into()));
+    }
+    let spec = &contract.inputs[0];
+    let streamed = &stream.inputs[0];
+    if spec.name != streamed.name {
+        return Err(TypedInferenceError::Invalid(
+            "stream input name does not match tensor contract".into(),
+        ));
+    }
+    if let Some(TensorDimension::Fixed(fixed)) = spec.shape.first() {
+        if u64::from(*fixed) != u64::from(stream.batch_size)
+            || stream.sample_count % u64::from(*fixed) != 0
+        {
+            return Err(TypedInferenceError::Invalid("fixed-batch stream must use the model batch size and contain no partial final batch".into()));
+        }
+    }
+    let input_path = resolved
+        .get(1)
+        .ok_or_else(|| TypedInferenceError::Invalid("stream input path is missing".into()))?;
+    let labels_path = resolved
+        .first()
+        .ok_or_else(|| TypedInferenceError::Invalid("stream labels path is missing".into()))?;
+    let model = model
+        .canonicalize()
+        .map_err(|error| TypedInferenceError::Io(error.to_string()))?;
+    let model_text = model
+        .to_str()
+        .ok_or_else(|| TypedInferenceError::Invalid("model path must be Unicode".into()))?;
+    let input_text = input_path
+        .to_str()
+        .ok_or_else(|| TypedInferenceError::Invalid("stream path must be Unicode".into()))?;
+    let labels_text = labels_path
+        .to_str()
+        .ok_or_else(|| TypedInferenceError::Invalid("labels path must be Unicode".into()))?;
+    let settings = benchmark_settings.cloned().unwrap_or_default();
+    let request = WorkerRequest::new_versioned(
+        TYPED_WORKER_PROTOCOL_VERSION,
+        format!("typed-stream-{}", std::process::id()),
+        "typed_stream_eval",
+        JsonObject::from([
+            ("model_path".into(), json!(model_text)),
+            ("input_name".into(), json!(spec.name)),
+            ("input_file_path".into(), json!(input_text)),
+            ("labels_file_path".into(), json!(labels_text)),
+            ("sample_count".into(), json!(stream.sample_count)),
+            (
+                "batch_size".into(),
+                json!(stream.batch_size.min(stream.sample_count as u32)),
+            ),
+            ("sample_shape".into(), json!(streamed.sample_shape)),
+            ("output_name".into(), json!(adapter.0)),
+            ("class_dimension".into(), json!(adapter.1)),
+            ("top_k".into(), json!(adapter.2)),
+        ]),
+        settings,
+        timeout.as_secs().max(1),
+        "runs/typed-stream",
+    )
+    .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?;
+    let response = run_protocol_worker(
+        &WorkerSpec::new(worker, working_directory).timeout(timeout),
+        &request,
+        cancellation.unwrap_or(&CancellationToken::default()),
+    )
+    .map_err(|error| TypedInferenceError::Worker(error.to_string()))?;
+    let result = match response.response {
+        WorkerResponse::Ok { result, .. } => Value::Object(result.into_iter().collect()),
+        WorkerResponse::Error { error, .. } => {
+            return Err(TypedInferenceError::Worker(error.message))
+        }
+        WorkerResponse::Cancelled { .. } => {
+            return Err(TypedInferenceError::Worker(
+                "stream evaluation was cancelled".into(),
+            ))
+        }
+    };
+    let sample_count = result["sample_count"]
+        .as_u64()
+        .ok_or_else(|| TypedInferenceError::Worker("stream worker omitted sample_count".into()))?
+        as usize;
+    let correct_count = result["correct_count"]
+        .as_u64()
+        .ok_or_else(|| TypedInferenceError::Worker("stream worker omitted correct_count".into()))?
+        as usize;
+    let top_k_correct_count = result["top_k_correct_count"].as_u64().ok_or_else(|| {
+        TypedInferenceError::Worker("stream worker omitted top-k correct count".into())
+    })? as usize;
+    let top_k_accuracy = result["top_k_accuracy"].as_f64().ok_or_else(|| {
+        TypedInferenceError::Worker("stream worker omitted top-k accuracy".into())
+    })?;
+    let benchmark_result = result.get("benchmark").cloned();
+    let streaming_evidence = Some(
+        json!({"evaluation_duration_ms": result["evaluation_duration_ms"], "rows_per_second": result["rows_per_second"], "peak_working_set_bytes": result["peak_working_set_bytes"], "native_session_reused": true, "batch_size": stream.batch_size, "memory_bound_bytes": 64 * 1024 * 1024, "top_k": adapter.2, "top_k_correct_count": top_k_correct_count, "top_k_accuracy": top_k_accuracy}),
+    );
+    let contract_digest = format!(
+        "{:x}",
+        sha2::Sha256::digest(
+            serde_json::to_vec(contract)
+                .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?
+        )
+    );
+    Ok(TypedDatasetEvaluation {
+        sample_count,
+        correct_count,
+        top1_accuracy: correct_count as f64 / sample_count as f64,
+        top_k: Some(adapter.2),
+        top_k_accuracy: Some(top_k_accuracy),
+        predictions: Vec::new(),
+        manifest_sha256: manifest
+            .sha256()
+            .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?,
+        contract_sha256: contract_digest,
+        benchmark: benchmark_result,
+        streaming_evidence,
     })
 }
 
@@ -429,6 +627,35 @@ pub fn benchmark(
     )
 }
 
+/// Captures instrumented ONNX Runtime operator events in a dedicated profiling session.
+/// The working directory is used only as the native profiler artifact directory; profiled
+/// timings must never be used as official candidate latency evidence.
+pub fn profile(
+    model: &Path,
+    payload: &TypedInferencePayload,
+    worker: &Path,
+    working_directory: &Path,
+    timeout: Duration,
+    settings: &JsonObject,
+    cancellation: &CancellationToken,
+) -> Result<Value, TypedInferenceError> {
+    if !working_directory.is_dir() {
+        return Err(TypedInferenceError::Invalid(
+            "profiling output directory must exist".into(),
+        ));
+    }
+    infer_controlled(
+        model,
+        payload,
+        worker,
+        working_directory,
+        timeout,
+        "typed_profile",
+        settings,
+        cancellation,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn infer_controlled(
     model: &Path,
@@ -531,6 +758,13 @@ fn infer_controlled(
     let model_path = model
         .to_str()
         .ok_or_else(|| TypedInferenceError::Invalid("model path must be valid Unicode".into()))?;
+    let output_dir = if operation == "typed_profile" {
+        working_directory.to_str().ok_or_else(|| {
+            TypedInferenceError::Invalid("profiling directory must be valid Unicode".into())
+        })?
+    } else {
+        "runs/typed-inference"
+    };
     let request = WorkerRequest::new_versioned(
         TYPED_WORKER_PROTOCOL_VERSION,
         format!("typed-infer-{}", std::process::id()),
@@ -541,7 +775,7 @@ fn infer_controlled(
         ]),
         settings.clone(),
         timeout.as_secs().max(1),
-        "runs/typed-inference",
+        output_dir,
     )
     .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?;
     let output = run_protocol_worker(

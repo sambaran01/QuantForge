@@ -268,6 +268,50 @@ async fn typed_infer(
 }
 
 #[tauri::command]
+async fn typed_profile(
+    app: tauri::AppHandle,
+    model_path: String,
+    payload_path: String,
+    output_directory: String,
+    experiment_id: Option<String>,
+    candidate_id: Option<String>,
+) -> Result<Value, String> {
+    let model = canonical_file(&model_path, "ONNX model")?;
+    let payload = canonical_file(&payload_path, "typed tensor payload")?;
+    if fs::metadata(&payload)
+        .map_err(|error| format!("cannot inspect tensor payload: {error}"))?
+        .len()
+        > 4 * 1024 * 1024
+    {
+        return Err("typed tensor payload exceeds the 4 MiB worker limit".into());
+    }
+    let output = Path::new(&output_directory);
+    fs::create_dir_all(output)
+        .map_err(|error| format!("cannot create profile output directory: {error}"))?;
+    let output = output
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve profile output directory: {error}"))?;
+    let mut args = vec![
+        "profile".to_owned(),
+        "--model".to_owned(),
+        model.to_string_lossy().into_owned(),
+        "--payload".to_owned(),
+        payload.to_string_lossy().into_owned(),
+        "--output".to_owned(),
+        output.to_string_lossy().into_owned(),
+    ];
+    if let Some(id) = experiment_id {
+        args.extend(["--experiment".into(), id]);
+    }
+    if let Some(id) = candidate_id {
+        args.extend(["--candidate".into(), id]);
+    }
+    args.push("--json".into());
+    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+    cli_json(&app, &refs).await
+}
+
+#[tauri::command]
 async fn inspect_model_graph(app: tauri::AppHandle, model_path: String) -> Result<Value, String> {
     let model = canonical_file(&model_path, "ONNX model")?;
     let model_text = model.to_str().ok_or("model path must be valid Unicode")?;
@@ -465,10 +509,18 @@ fn read_report(output_dir: String, experiment_id: String) -> Result<Value, Strin
     }
     let bytes =
         std::fs::read(report_path).map_err(|error| format!("could not read report: {error}"))?;
-    let report: Value =
+    let mut report: Value =
         serde_json::from_slice(&bytes).map_err(|error| format!("invalid report JSON: {error}"))?;
     if report.get("experiment_id").and_then(Value::as_str) != Some(&experiment_id) {
         return Err("report experiment ID does not match the selected history record".into());
+    }
+    let database = root.join("experiments.sqlite");
+    if database.is_file() {
+        let profiles = ExperimentStore::open(&database)
+            .and_then(|store| store.operator_profiles(&experiment_id))
+            .map_err(|error| format!("could not restore operator profiles: {error}"))?;
+        report["operator_profiles"] = serde_json::to_value(profiles)
+            .map_err(|error| format!("could not encode operator profiles: {error}"))?;
     }
     Ok(report)
 }
@@ -999,6 +1051,7 @@ fn main() {
             hardware_profile,
             inspect_model,
             typed_infer,
+            typed_profile,
             inspect_model_graph,
             inspect_dataset,
             prepare_dataset,

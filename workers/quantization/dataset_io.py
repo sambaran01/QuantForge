@@ -621,6 +621,8 @@ def _prepare_typed_dataset(source_path: str, output_directory: str, model_path: 
     """Prepare schema-v2, hash-bound named tensor rows from numeric or image readers."""
     import numpy as np
     source = Path(source_path).resolve(strict=True)
+    if settings.get("streaming") is True:
+        return _prepare_streaming_csv(source, output_directory, model_path, model_sha256, settings)
     image_mode = source.is_dir() or bool(settings.get("image_manifest"))
     if not image_mode and not source.is_file():
         raise DatasetFailure("INVALID_INPUT", "dataset source must be a regular file or an image folder")
@@ -777,23 +779,174 @@ def _prepare_typed_dataset(source_path: str, output_directory: str, model_path: 
     _write_json(output / "calibration-manifest.json", manifests["calibration"])
     _write_json(output / "validation-manifest.json", manifests["test"])
     _write_json(output / "input-contract.json", contract)
-    _write_json(output / "calibration-contract.json", {"schema_version": 2, "model_sha256": model_sha256,
-        "dataset_id": dataset_id, "split": "calibration", "preprocessing_id": preprocess_id,
-        "inputs": mapping_meta, "samples": calibration_contract_samples, "quantization_eligible": False,
-        "quantization_reason": "Current calibration and quantization strategies require the legacy single float32 input contract."})
+    image_static_eligible = image_mode and len(mapping_meta) == 1 and mapping_meta[0]["element_type"] == "float32"
+    if image_static_eligible:
+        image_name = mapping_meta[0]["name"]
+        image_shape = [1, *converted[image_name].shape[1:]]
+        calibration_samples = [{"id": sample["id"], "input_sha256": sample["inputs"][image_name]["sha256"],
+            "inputs": {image_name: {"path": sample["inputs"][image_name]["path"], "sha256": sample["inputs"][image_name]["sha256"]}}}
+            for sample in calibration_contract_samples]
+        calibration_contract = {"schema_version": 1, "model_sha256": model_sha256, "dataset_id": dataset_id,
+            "split": "calibration", "preprocessing": {"id": preprocess_id, "metadata": {"kind": "image", "settings": image_rows["preprocessing"]}},
+            "tensors": [{"name": image_name, "shape": image_shape, "dtype": "float32"},],
+            "samples": calibration_samples, "quantization_kind": "image_static_int8_v1", "quantization_eligible": True}
+        quantization_reason = None
+    else:
+        calibration_contract = {"schema_version": 2, "model_sha256": model_sha256,
+            "dataset_id": dataset_id, "split": "calibration", "preprocessing_id": preprocess_id,
+            "inputs": mapping_meta, "samples": calibration_contract_samples, "quantization_eligible": False,
+            "quantization_reason": "Image static INT8 currently requires one preprocessed float32 image input; other typed contracts remain inference-only."}
+        quantization_reason = calibration_contract["quantization_reason"]
+    _write_json(output / "calibration-contract.json", calibration_contract)
     config = {"schema_version": 2, "source_path": str(source), "format": "image_folder" if source.is_dir() else "image_manifest" if image_mode else _format(source), "source_sha256": source_sha256,
         "source_bytes": source_bytes, "labels_source_sha256": labels_sha256, "model_sha256": model_sha256,
         "dataset_id": dataset_id, "preprocessing_id": preprocess_id, "sample_count": len(labels),
         "calibration_count": len(calibration_rows), "evaluation_count": len(validation_rows), "seed": seed,
         "tensor_contract": contract, "input_mappings": mapping_meta, "image_preprocessing": image_rows.get("preprocessing") if image_mode else None,
-        "dataset_fingerprint": image_rows.get("dataset_fingerprint") if image_mode else None, "quantization_eligible": False}
+        "dataset_fingerprint": image_rows.get("dataset_fingerprint") if image_mode else None,
+        "quantization_eligible": image_static_eligible,
+        "quantization_reason": quantization_reason}
     _write_json(output / "dataset-config.json", config)
     return {"dataset_id": dataset_id, "format": "image_folder" if source.is_dir() else "image_manifest" if image_mode else _format(source), "sample_count": len(labels),
         "calibration_count": len(calibration_rows), "evaluation_count": len(validation_rows),
         "source_sha256": source_sha256, "labels_sha256": labels_sha256, "preprocessing_id": preprocess_id,
         "input_mappings": mapping_meta, "image_preprocessing": image_rows.get("preprocessing") if image_mode else None,
-        "dataset_fingerprint": image_rows.get("dataset_fingerprint") if image_mode else None, "quantization_eligible": False,
+        "dataset_fingerprint": image_rows.get("dataset_fingerprint") if image_mode else None,
+        "quantization_eligible": image_static_eligible, "quantization_reason": quantization_reason,
         "output_files": ["calibration-manifest.json", "validation-manifest.json", "calibration-contract.json", "input-contract.json", "dataset-config.json"]}
+
+
+def _prepare_streaming_csv(source: Path, output_directory: str, model_path: str,
+                           model_sha256: str, settings: dict[str, Any]) -> dict[str, Any]:
+    """Stage a single float32 CSV feature tensor and labels as compact hash-bound stream files."""
+    import numpy as np
+    if not source.is_file() or _format(source) != "csv":
+        raise DatasetFailure("UNSUPPORTED_MODEL", "bounded stream preparation currently supports numeric CSV only")
+    output = Path(output_directory).resolve(strict=True)
+    if not output.is_dir() or any(output.iterdir()):
+        raise DatasetFailure("INVALID_INPUT", "stream output directory must exist and be empty")
+    contract = settings.get("typed_contract")
+    if not isinstance(contract, dict) or contract.get("schema_version") != 2:
+        raise DatasetFailure("INVALID_INPUT", "streaming preparation requires a typed tensor contract")
+    inputs = contract.get("inputs")
+    outputs = contract.get("outputs")
+    if not isinstance(inputs, list) or len(inputs) != 1 or inputs[0].get("element_type") != "float32" or not isinstance(outputs, list):
+        raise DatasetFailure("UNSUPPORTED_MODEL", "CSV streaming currently requires one float32 model input; multi-input streaming remains unsupported")
+    spec = inputs[0]
+    feature_names = spec.get("source", "").split(",") if isinstance(spec.get("source"), str) else []
+    feature_names = [name.strip() for name in feature_names]
+    target = settings.get("target_column")
+    shape = spec.get("shape")
+    if not feature_names or not isinstance(target, str) or not isinstance(shape, list) or len(shape) < 2 or shape[0] != "batch" or any(type(dimension) is not int or dimension < 1 for dimension in shape[1:]):
+        raise DatasetFailure("INVALID_INPUT", "stream mapping needs source fields, target_column, and a dynamic-batch static float32 input shape")
+    if math.prod(shape[1:]) != len(feature_names):
+        raise DatasetFailure("INVALID_INPUT", "stream feature mapping count differs from the per-sample input tensor size")
+    fraction, seed = settings.get("validation_fraction", 0.2), settings.get("seed", 0)
+    batch_size = settings.get("batch_size", 256)
+    memory_budget = settings.get("memory_budget_bytes", 64 * 1024 * 1024)
+    bytes_per_row = math.prod(shape[1:]) * 4 + 4
+    if type(seed) is not int or not 0 <= seed <= 2**32 - 1 or type(fraction) not in (float, int) or not 0.05 <= fraction <= 0.5 or type(batch_size) is not int or not 1 <= batch_size <= 1024 or type(memory_budget) is not int or not bytes_per_row <= memory_budget <= 64 * 1024 * 1024 or bytes_per_row * batch_size > memory_budget:
+        raise DatasetFailure("INVALID_INPUT", "stream seed/fraction or batch_size is outside its supported range")
+    try:
+        import onnxruntime as ort
+        model = Path(model_path).resolve(strict=True)
+        if _hash_file(model)[0] != model_sha256:
+            raise DatasetFailure("INVALID_INPUT", "model SHA-256 does not match request")
+        session = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
+        if len(session.get_inputs()) != 1 or session.get_inputs()[0].name != spec.get("name") or session.get_inputs()[0].type != "tensor(float)":
+            raise DatasetFailure("UNSUPPORTED_MODEL", "stream input must match one float32 ONNX Runtime input")
+        input_shape = session.get_inputs()[0].shape
+        if len(input_shape) != len(shape) or input_shape[0] not in ("batch", None) or any(isinstance(actual, int) and actual != declared for actual, declared in zip(input_shape[1:], shape[1:], strict=True)):
+            raise DatasetFailure("UNSUPPORTED_MODEL", "streaming requires a dynamic batch and matching static non-batch model input dimensions")
+    except DatasetFailure:
+        raise
+    except (ImportError, OSError, ValueError, RuntimeError) as error:
+        raise DatasetFailure("UNSUPPORTED_MODEL", f"cannot initialize the streaming ONNX model: {error}") from error
+    source_hash, source_bytes = _hash_file(source)
+    labels_seen: set[str] = set()
+    row_count = 0
+    validation_count = 0
+    try:
+        with source.open("r", encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if not reader.fieldnames or target not in reader.fieldnames or any(field not in reader.fieldnames for field in feature_names):
+                raise DatasetFailure("INVALID_INPUT", "stream CSV is missing mapped feature or target columns")
+            for row in reader:
+                if any(row.get(field) in (None, "") for field in feature_names) or not row.get(target):
+                    raise DatasetFailure("INVALID_INPUT", f"stream CSV row {row_count + 2} has missing values")
+                labels_seen.add(row[target]); row_count += 1
+                digest = hashlib.sha256(f"quantforge-stream-split-v1\0{seed}\0{row_count - 1}".encode()).digest()
+                validation_count += int(int.from_bytes(digest[:8], "little") / 2**64 < float(fraction))
+                if row_count > 10_000_000:
+                    raise DatasetFailure("RESOURCE_LIMIT", "stream CSV exceeds the configured 10-million-row safety bound")
+    except (OSError, UnicodeError, csv.Error) as error:
+        raise DatasetFailure("INVALID_INPUT", f"cannot scan streaming CSV: {error}") from error
+    if row_count < 2 or len(labels_seen) < 2:
+        raise DatasetFailure("INVALID_INPUT", "stream CSV requires at least two rows and two classes")
+    classes = sorted(labels_seen, key=str.casefold)
+    label_map = {label: index for index, label in enumerate(classes)}
+    if validation_count == 0 or validation_count == row_count:
+        raise DatasetFailure("INVALID_INPUT", "deterministic streaming split did not produce both calibration and evaluation partitions")
+    dataset_id = f"dataset-{hashlib.sha256((source_hash + str(seed)).encode()).hexdigest()[:24]}"
+    preprocessing_id = hashlib.sha256(json.dumps({"source": source_hash, "inputs": inputs, "target": target, "seed": seed, "fraction": float(fraction)}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    paths = {"calibration": output / "calibration-float32.bin", "test": output / "validation-float32.bin"}
+    label_paths = {"calibration": output / "calibration-labels-u32.bin", "test": output / "validation-labels-u32.bin"}
+    counts = {"calibration": 0, "test": 0}
+    writers = {split: paths[split].open("wb") for split in paths}
+    label_writers = {split: label_paths[split].open("wb") for split in label_paths}
+    feature_batch: dict[str, list[list[float]]] = {"calibration": [], "test": []}
+    label_batch: dict[str, list[int]] = {"calibration": [], "test": []}
+    def flush(split: str) -> None:
+        if feature_batch[split]:
+            np.asarray(feature_batch[split], dtype="<f4").tofile(writers[split])
+            counts[split] += len(feature_batch[split]); feature_batch[split].clear()
+        if label_batch[split]:
+            np.asarray(label_batch[split], dtype="<u4").tofile(label_writers[split]); label_batch[split].clear()
+    try:
+        with source.open("r", encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            for index, row in enumerate(reader):
+                digest = hashlib.sha256(f"quantforge-stream-split-v1\0{seed}\0{index}".encode()).digest()
+                split = "test" if int.from_bytes(digest[:8], "little") / 2**64 < float(fraction) else "calibration"
+                try:
+                    values = [float(row[field]) for field in feature_names]
+                except (TypeError, ValueError) as error:
+                    raise DatasetFailure("INVALID_INPUT", f"stream CSV row {index + 2} contains a nonnumeric feature") from error
+                if not all(math.isfinite(value) for value in values):
+                    raise DatasetFailure("INVALID_INPUT", f"stream CSV row {index + 2} contains a non-finite feature")
+                feature_batch[split].append(values)
+                label_batch[split].append(label_map[row[target]])
+                if sum(len(items) for items in feature_batch.values()) >= batch_size:
+                    flush("calibration"); flush("test")
+            flush("calibration"); flush("test")
+    finally:
+        for writer in writers.values(): writer.close()
+        for writer in label_writers.values(): writer.close()
+    def stream_item(split: str, path: Path) -> dict[str, Any]:
+        payload_hash, _ = _hash_file(path)
+        stream = {"sample_count": counts[split], "batch_size": batch_size,
+            "labels_path": label_paths[split].name,
+            "labels_sha256": _hash_file(label_paths[split])[0],
+            "inputs": [{"name": spec["name"], "path": path.name, "sha256": payload_hash, "element_type": "float32", "sample_shape": shape[1:]}]}
+        return {"schema_version": 3, "dataset_id": dataset_id, "split": split,
+            "preprocessing_id": preprocessing_id, "samples": [], "stream": stream}
+    _write_json(output / "calibration-manifest.json", stream_item("calibration", paths["calibration"]))
+    _write_json(output / "validation-manifest.json", stream_item("test", paths["test"]))
+    _write_json(output / "input-contract.json", contract)
+    _write_json(output / "calibration-contract.json", {"schema_version": 2, "model_sha256": model_sha256,
+        "dataset_id": dataset_id, "split": "calibration", "quantization_eligible": False,
+        "quantization_reason": "Current quantization worker requires bounded materialized calibration samples; streaming evaluation is supported."})
+    _write_json(output / "dataset-config.json", {"schema_version": 3, "source_path": str(source), "format": "csv",
+        "source_sha256": source_hash, "source_bytes": source_bytes, "dataset_id": dataset_id,
+        "sample_count": row_count, "calibration_count": counts["calibration"], "evaluation_count": counts["test"],
+        "seed": seed, "batch_size": batch_size, "memory_budget_bytes": memory_budget,
+        "input_mappings": inputs, "label_mapping": label_map, "streaming": True})
+    return {"dataset_id": dataset_id, "format": "csv", "sample_count": row_count,
+        "calibration_count": counts["calibration"], "evaluation_count": counts["test"],
+        "source_sha256": source_hash, "streaming": True, "batch_size": batch_size,
+        "quantization_eligible": False, "quantization_reason": "Streaming calibration sampling is not yet connected to the quantization worker.",
+        "memory_budget_bytes": memory_budget,
+        "output_files": ["calibration-manifest.json", "validation-manifest.json", "calibration-contract.json", "input-contract.json", "dataset-config.json", "calibration-float32.bin", "validation-float32.bin", "calibration-labels-u32.bin", "validation-labels-u32.bin"]}
 
 
 def _read_image_rows(source: Path, settings: dict[str, Any]) -> dict[str, Any]:

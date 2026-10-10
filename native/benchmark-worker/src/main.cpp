@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <memory>
 #include <set>
 #include <stdexcept>
@@ -19,6 +20,9 @@
 #include <thread>
 #include <type_traits>
 #include <vector>
+#define NOMINMAX
+#include <windows.h>
+#include <psapi.h>
 
 namespace {
 
@@ -499,7 +503,7 @@ TypedInputTensor parse_typed_input(const Ort::Session& session, std::size_t inde
     return tensor;
 }
 
-Json typed_infer_model(const Json& request, bool benchmark = false) {
+Json typed_infer_model(const Json& request, bool benchmark = false, bool profiling = false) {
     require_exact_keys(request.at("inputs"), {"model_path", "tensors"}, "typed inference inputs");
     const auto model_text = required_string(request.at("inputs"), "model_path");
     const auto tensors_json = request.at("inputs").find("tensors");
@@ -513,12 +517,25 @@ Json typed_infer_model(const Json& request, bool benchmark = false) {
     options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
     std::uint64_t warmup_runs = 0, rounds = 0, runs_per_round = 0, intra_op_threads = 1;
     auto graph_level = GraphOptimizationLevel::ORT_DISABLE_ALL;
-    if (benchmark) {
+    std::uint64_t profiling_iterations = 0;
+    std::filesystem::path profile_prefix;
+    if (benchmark || profiling) {
         const auto& settings = request.at("settings");
-        if (!settings.is_object()) throw RequestError("typed benchmark settings must be an object");
-        warmup_runs = bounded_setting(settings, "warmup_runs", 50, 1, 10000);
-        rounds = bounded_setting(settings, "rounds", 5, 1, 50);
-        runs_per_round = bounded_setting(settings, "runs_per_round", 100, 1, 2000);
+        if (!settings.is_object()) throw RequestError("typed execution settings must be an object");
+        warmup_runs = bounded_setting(settings, "warmup_runs", benchmark ? 50 : 5, 1, 10000);
+        if (benchmark) {
+            rounds = bounded_setting(settings, "rounds", 5, 1, 50);
+            runs_per_round = bounded_setting(settings, "runs_per_round", 100, 1, 2000);
+        } else {
+            profiling_iterations = bounded_setting(settings, "profiling_iterations", 10, 1, 10000);
+            const auto output_text = required_string(request, "output_dir");
+            std::u8string output_utf8;
+            for (const auto byte : output_text) output_utf8.push_back(static_cast<char8_t>(static_cast<unsigned char>(byte)));
+            const std::filesystem::path output_path(output_utf8);
+            if (!std::filesystem::is_directory(output_path)) throw RequestError("typed_profile output_dir must be an existing directory");
+            profile_prefix = output_path / "quantforge-ort-profile";
+            options.EnableProfiling(profile_prefix.c_str());
+        }
         intra_op_threads = bounded_setting(settings, "intra_op_threads", 1, 1, 256);
         if (!settings.contains("graph_optimization_level") || !settings.at("graph_optimization_level").is_string()) throw RequestError("typed benchmark requires graph_optimization_level");
         graph_level = graph_optimization_level(settings);
@@ -554,7 +571,7 @@ Json typed_infer_model(const Json& request, bool benchmark = false) {
     std::vector<double> all_samples;
     Json round_samples = Json::array();
     auto run_once = [&]() { return session.Run(Ort::RunOptions{}, input_names.data(), input_values.data(), input_values.size(), output_names.data(), output_names.size()); };
-    if (benchmark) {
+    if (benchmark || profiling) {
         for (std::uint64_t index = 0; index < warmup_runs; ++index) (void)run_once();
         all_samples.reserve(static_cast<std::size_t>(rounds * runs_per_round));
         for (std::uint64_t round = 0; round < rounds; ++round) {
@@ -568,7 +585,13 @@ Json typed_infer_model(const Json& request, bool benchmark = false) {
             round_samples.push_back(std::move(samples));
         }
     }
-    auto outputs = run_once();
+    std::vector<Ort::Value> outputs;
+    if (profiling) {
+        for (std::uint64_t index = 0; index < warmup_runs; ++index) (void)run_once();
+        for (std::uint64_t index = 0; index < profiling_iterations; ++index) outputs = run_once();
+    } else {
+        outputs = run_once();
+    }
     Json result = Json::array();
     for (std::size_t index = 0; index < outputs.size(); ++index) {
         if (!outputs[index].IsTensor()) throw RequestError("typed inference supports tensor outputs only");
@@ -612,7 +635,179 @@ Json typed_infer_model(const Json& request, bool benchmark = false) {
         const auto available_providers = Ort::GetAvailableProviders();
         response["benchmark"] = Json{{"runtime_version", Ort::GetVersionString()}, {"execution_provider", "CPUExecutionProvider"}, {"available_execution_providers", available_providers}, {"graph_optimization_level", required_string(request.at("settings"), "graph_optimization_level")}, {"os", "Windows"}, {"cpu", cpu == nullptr ? "unknown" : cpu.get()}, {"logical_processors", std::thread::hardware_concurrency()}, {"intra_op_threads", intra_op_threads}, {"batch_size", batch}, {"workload_sample_count", batch}, {"warmup_runs", warmup_runs}, {"rounds", rounds}, {"runs_per_round", runs_per_round}, {"sample_count", all_samples.size()}, {"load_duration_ms", load_duration_ms}, {"p50_latency_ms", percentile(sorted, .50)}, {"p95_latency_ms", percentile(sorted, .95)}, {"p99_latency_ms", percentile(sorted, .99)}, {"throughput_items_per_second", std::accumulate(all_samples.begin(), all_samples.end(), 0.0) > 0.0 ? 1000.0 * all_samples.size() * batch / std::accumulate(all_samples.begin(), all_samples.end(), 0.0) : 0.0}, {"round_latencies_ms", std::move(round_samples)}};
     }
+    if (profiling) {
+        const auto profile_path_text = session.EndProfilingAllocated(allocator);
+        if (!profile_path_text || !profile_path_text.get()) throw RequestError("ONNX Runtime did not return a profile artifact path");
+        const auto profile_path = to_path(profile_path_text.get());
+        std::ifstream profile_stream(profile_path, std::ios::binary);
+        if (!profile_stream) throw RequestError("could not open ONNX Runtime profiling artifact");
+        Json profile_document;
+        try { profile_stream >> profile_document; }
+        catch (const std::exception& error) { throw RequestError(std::string("ONNX Runtime profile is invalid JSON: ") + error.what()); }
+        if (!profile_document.is_array()) throw RequestError("ONNX Runtime profile root must be an event array");
+        std::map<std::string, Json> aggregated;
+        Json raw_events = Json::array();
+        Json unmatched = Json::array();
+        double total_operator_us = 0.0;
+        for (const auto& event : profile_document) {
+            if (!event.is_object() || event.value("cat", std::string{}) != "Node") continue;
+            const auto args = event.find("args");
+            const auto duration = event.find("dur");
+            const auto event_name = event.value("name", std::string{});
+            if (args == event.end() || !args->is_object() || duration == event.end() || !duration->is_number()) {
+                unmatched.push_back(Json{{"event_name", event_name}, {"reason", "missing operator metadata or duration"}});
+                continue;
+            }
+            const double duration_us = duration->get<double>();
+            if (!std::isfinite(duration_us) || duration_us < 0.0) {
+                unmatched.push_back(Json{{"event_name", event_name}, {"reason", "invalid duration"}});
+                continue;
+            }
+            const auto op_name = args->value("op_name", std::string("unknown"));
+            const auto provider = args->value("provider", std::string("unknown"));
+            const auto node_index = args->contains("node_index") ? args->at("node_index").dump() : std::string("unmapped");
+            const auto node_name = args->value("node_name", event_name);
+            const auto key = node_index + "\0" + node_name + "\0" + op_name + "\0" + provider;
+            auto& item = aggregated[key];
+            if (item.is_null()) item = Json{{"node_identity", node_index}, {"node_name", node_name}, {"operator_type", op_name}, {"execution_provider", provider}, {"invocation_count", 0}, {"total_duration_us", 0.0}};
+            item["invocation_count"] = item["invocation_count"].get<std::uint64_t>() + 1;
+            item["total_duration_us"] = item["total_duration_us"].get<double>() + duration_us;
+            item["average_duration_us"] = item["total_duration_us"].get<double>() / item["invocation_count"].get<std::uint64_t>();
+            raw_events.push_back(Json{{"node_name", node_name}, {"operator_type", op_name}, {"execution_provider", provider}, {"duration_us", duration_us}, {"node_identity", node_index}});
+            total_operator_us += duration_us;
+        }
+        Json operators = Json::array();
+        for (auto& [key, item] : aggregated) { (void)key; operators.push_back(std::move(item)); }
+        response["profiling"] = Json{{"schema_version", 1}, {"runtime_version", Ort::GetVersionString()},
+            {"profile_path", profile_path.string()}, {"warmup_runs", warmup_runs}, {"profiling_iterations", profiling_iterations},
+            {"event_count", raw_events.size()}, {"total_operator_duration_us", total_operator_us},
+            {"unit", "microseconds"}, {"instrumented", true}, {"operators", std::move(operators)},
+            {"events", std::move(raw_events)}, {"unmatched_events", std::move(unmatched)}};
+    }
     return response;
+}
+
+Json typed_stream_evaluate(const Json& request) {
+    const auto& inputs = request.at("inputs");
+    const auto& settings = request.at("settings");
+    require_exact_keys(inputs, {"model_path", "input_name", "input_file_path", "labels_file_path", "sample_count", "batch_size", "sample_shape", "output_name", "class_dimension", "top_k"}, "typed stream inputs");
+    if (!settings.is_object() || !settings.contains("graph_optimization_level")) throw RequestError("typed stream settings require graph_optimization_level");
+    const auto path_from_utf8 = [](const std::string& text) { std::u8string value; for (unsigned char byte : text) value.push_back(static_cast<char8_t>(byte)); return std::filesystem::path(value); };
+    const auto model_path = path_from_utf8(required_string(inputs, "model_path"));
+    const auto input_path = path_from_utf8(required_string(inputs, "input_file_path"));
+    const auto labels_path = path_from_utf8(required_string(inputs, "labels_file_path"));
+    const auto input_name = required_string(inputs, "input_name");
+    const auto output_name = required_string(inputs, "output_name");
+    const auto sample_count = inputs.at("sample_count").get<std::uint64_t>();
+    const auto batch_size = inputs.at("batch_size").get<std::uint64_t>();
+    const auto class_dimension = inputs.at("class_dimension").get<std::size_t>();
+    const auto top_k = inputs.at("top_k").get<std::size_t>();
+    if (sample_count == 0 || sample_count > 10'000'000 || batch_size == 0 || batch_size > 1024 || class_dimension > 1) throw RequestError("typed stream limits or class dimension are invalid");
+    const auto sample_shape = read_shape(inputs.at("sample_shape"));
+    if (sample_shape.empty()) throw RequestError("typed stream sample_shape cannot be empty");
+    std::size_t sample_elements = 1;
+    for (auto dimension : sample_shape) {
+        if (dimension <= 0 || static_cast<std::size_t>(dimension) > kMaximumTensorElements || sample_elements > kMaximumTensorElements / static_cast<std::size_t>(dimension)) throw RequestError("typed stream sample shape exceeds bounded tensor size");
+        sample_elements *= static_cast<std::size_t>(dimension);
+    }
+    if (sample_elements > (64ULL * 1024 * 1024) / sizeof(float) / batch_size) throw RequestError("typed stream batch exceeds the 64 MiB native memory bound");
+    const auto input_bytes = sample_count * sample_elements * sizeof(float);
+    const auto label_bytes = sample_count * sizeof(std::uint32_t);
+    std::error_code ec;
+    if (std::filesystem::file_size(input_path, ec) != input_bytes || ec || std::filesystem::file_size(labels_path, ec) != label_bytes || ec) throw RequestError("typed stream payload size does not match declared shape and sample count");
+    std::ifstream source(input_path, std::ios::binary), labels(labels_path, std::ios::binary);
+    if (!source || !labels) throw RequestError("typed stream payload files cannot be opened");
+    Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "QuantForgeTypedStream");
+    Ort::SessionOptions options;
+    options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+    options.SetGraphOptimizationLevel(graph_optimization_level(settings));
+    const auto threads = bounded_setting(settings, "intra_op_threads", 1, 1, 256);
+    options.SetIntraOpNumThreads(static_cast<int>(threads)); options.SetInterOpNumThreads(1);
+    const auto load_start = std::chrono::steady_clock::now();
+    Ort::Session session(environment, model_path.c_str(), options);
+    const double load_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start).count();
+    if (session.GetInputCount() != 1 || session.GetOutputCount() < 1) throw RequestError("streaming currently requires a single-input classifier");
+    Ort::AllocatorWithDefaultOptions allocator;
+    auto input_name_owner = session.GetInputNameAllocated(0, allocator);
+    if (input_name != input_name_owner.get()) throw RequestError("stream input name does not match ONNX model");
+    const auto input_info = session.GetInputTypeInfo(0).GetTensorTypeAndShapeInfo();
+    if (input_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT || input_info.GetShape().size() != sample_shape.size() + 1) throw RequestError("stream currently requires a float32 input matching the model rank");
+    const auto model_shape = input_info.GetShape();
+    for (std::size_t i = 1; i < model_shape.size(); ++i) if (model_shape[i] >= 0 && model_shape[i] != sample_shape[i - 1]) throw RequestError("stream sample shape does not match model input dimensions");
+    std::size_t output_index = session.GetOutputCount();
+    for (std::size_t i = 0; i < session.GetOutputCount(); ++i) {
+        auto name = session.GetOutputNameAllocated(i, allocator);
+        if (output_name == name.get()) { output_index = i; break; }
+    }
+    if (output_index == session.GetOutputCount()) throw RequestError("selected stream output does not exist");
+    const auto output_info = session.GetOutputTypeInfo(output_index).GetTensorTypeAndShapeInfo();
+    if (output_info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) throw RequestError("streamed classification currently requires float32 score output");
+    const auto output_shape = output_info.GetShape();
+    if (output_shape.size() != 2 || output_shape[class_dimension] < 2 || top_k == 0 || top_k > static_cast<std::size_t>(output_shape[class_dimension]) || (output_shape[1 - class_dimension] >= 0 && output_shape[1 - class_dimension] != static_cast<std::int64_t>(batch_size))) throw RequestError("streamed scores must be rank two with valid batch, class and top-k dimensions");
+    const auto classes = static_cast<std::size_t>(output_shape[class_dimension]);
+    std::vector<float> values(static_cast<std::size_t>(batch_size) * sample_elements);
+    std::vector<std::int64_t> shape{static_cast<std::int64_t>(batch_size)};
+    shape.insert(shape.end(), sample_shape.begin(), sample_shape.end());
+    Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    const auto input_name_ptr = input_name.c_str();
+    std::vector<const char*> output_names;
+    std::vector<Ort::AllocatedStringPtr> output_name_owners;
+    for (std::size_t i = 0; i < session.GetOutputCount(); ++i) { output_name_owners.push_back(session.GetOutputNameAllocated(i, allocator)); output_names.push_back(output_name_owners.back().get()); }
+    std::uint64_t correct = 0;
+    std::uint64_t top_k_correct = 0;
+    std::uint64_t offset = 0;
+    const auto evaluation_start = std::chrono::steady_clock::now();
+    while (offset < sample_count) {
+        const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(batch_size, sample_count - offset));
+        if (count != batch_size && model_shape.front() > 0) throw RequestError("fixed-batch stream cannot consume a partial final batch");
+        const auto elements = count * sample_elements;
+        source.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(elements * sizeof(float)));
+        if (!source) throw RequestError("typed stream input ended before the declared sample count");
+        for (std::size_t i = 0; i < elements; ++i) if (!std::isfinite(values[i])) throw RequestError("typed stream contains non-finite input values");
+        std::vector<std::uint32_t> expected(count);
+        labels.read(reinterpret_cast<char*>(expected.data()), static_cast<std::streamsize>(count * sizeof(std::uint32_t)));
+        if (!labels) throw RequestError("typed stream labels ended before the declared sample count");
+        shape[0] = static_cast<std::int64_t>(count);
+        auto tensor = Ort::Value::CreateTensor<float>(memory, values.data(), elements, shape.data(), shape.size());
+        auto result = session.Run(Ort::RunOptions{}, &input_name_ptr, &tensor, 1, output_names.data(), output_names.size());
+        const auto& output = result[output_index];
+        const auto info = output.GetTensorTypeAndShapeInfo();
+        const auto actual_shape = info.GetShape();
+        if (actual_shape.size() != 2 || actual_shape[class_dimension] != static_cast<std::int64_t>(classes) || actual_shape[1 - class_dimension] != static_cast<std::int64_t>(count)) throw RequestError("runtime stream score output shape changed unexpectedly");
+        const auto* scores = output.GetTensorData<float>();
+        for (std::size_t row = 0; row < count; ++row) {
+            std::vector<std::pair<float, std::size_t>> ranked; ranked.reserve(classes);
+            for (std::size_t cls = 0; cls < classes; ++cls) { const auto at = class_dimension == 1 ? row * classes + cls : cls * count + row; if (!std::isfinite(scores[at])) throw RequestError("stream score output contains non-finite values"); ranked.emplace_back(scores[at], cls); }
+            std::partial_sort(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(top_k), ranked.end(), [](const auto& left, const auto& right) { return left.first > right.first; });
+            const auto best = ranked.front().second;
+            if (expected[row] >= classes) throw RequestError("stream label is outside output class range");
+            correct += static_cast<std::uint64_t>(best == expected[row]);
+            top_k_correct += static_cast<std::uint64_t>(std::any_of(ranked.begin(), ranked.begin() + static_cast<std::ptrdiff_t>(top_k), [&](const auto& item) { return item.second == expected[row]; }));
+        }
+        offset += count;
+    }
+    const double evaluation_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evaluation_start).count();
+    // Benchmark the first batch in the same session; data ingestion is excluded.
+    const auto bench_count = static_cast<std::size_t>(std::min<std::uint64_t>(batch_size, sample_count));
+    source.clear(); source.seekg(0); source.read(reinterpret_cast<char*>(values.data()), static_cast<std::streamsize>(bench_count * sample_elements * sizeof(float)));
+    const auto warmup = bounded_setting(settings, "warmup_runs", 50, 1, 10000);
+    const auto rounds = bounded_setting(settings, "rounds", 5, 1, 50);
+    const auto runs = bounded_setting(settings, "runs_per_round", 100, 1, 2000);
+    shape[0] = static_cast<std::int64_t>(bench_count);
+    auto bench_tensor = Ort::Value::CreateTensor<float>(memory, values.data(), bench_count * sample_elements, shape.data(), shape.size());
+    auto run = [&]() { return session.Run(Ort::RunOptions{}, &input_name_ptr, &bench_tensor, 1, output_names.data(), output_names.size()); };
+    for (std::uint64_t i = 0; i < warmup; ++i) (void)run();
+    std::vector<double> raw; Json round_latencies = Json::array();
+    for (std::uint64_t r = 0; r < rounds; ++r) { Json samples = Json::array(); for (std::uint64_t i = 0; i < runs; ++i) { const auto begin = std::chrono::steady_clock::now(); (void)run(); const auto ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - begin).count(); raw.push_back(ms); samples.push_back(ms); } round_latencies.push_back(std::move(samples)); }
+    auto sorted = raw; std::sort(sorted.begin(), sorted.end());
+    char* cpu_text = nullptr; std::size_t cpu_size = 0; (void)_dupenv_s(&cpu_text, &cpu_size, "PROCESSOR_IDENTIFIER");
+    const std::unique_ptr<char, decltype(&std::free)> cpu(cpu_text, &std::free);
+    const auto total_ms = std::accumulate(raw.begin(), raw.end(), 0.0);
+    Json benchmark = Json{{"runtime_version", Ort::GetVersionString()}, {"execution_provider", "CPUExecutionProvider"}, {"available_execution_providers", Ort::GetAvailableProviders()}, {"graph_optimization_level", required_string(settings, "graph_optimization_level")}, {"os", "Windows"}, {"cpu", cpu == nullptr ? "unknown" : cpu.get()}, {"logical_processors", std::thread::hardware_concurrency()}, {"intra_op_threads", threads}, {"batch_size", batch_size}, {"workload_sample_count", batch_size}, {"warmup_runs", warmup}, {"rounds", rounds}, {"runs_per_round", runs}, {"sample_count", raw.size()}, {"load_duration_ms", load_ms}, {"p50_latency_ms", percentile(sorted, .50)}, {"p95_latency_ms", percentile(sorted, .95)}, {"p99_latency_ms", percentile(sorted, .99)}, {"throughput_items_per_second", total_ms > 0.0 ? 1000.0 * raw.size() * batch_size / total_ms : 0.0}, {"round_latencies_ms", std::move(round_latencies)}};
+    PROCESS_MEMORY_COUNTERS_EX memory_counters{};
+    memory_counters.cb = sizeof(memory_counters);
+    const auto peak_working_set_bytes = GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory_counters), sizeof(memory_counters)) ? static_cast<std::uint64_t>(memory_counters.PeakWorkingSetSize) : 0ULL;
+    return Json{{"sample_count", sample_count}, {"correct_count", correct}, {"top1_accuracy", static_cast<double>(correct) / sample_count}, {"top_k", top_k}, {"top_k_correct_count", top_k_correct}, {"top_k_accuracy", static_cast<double>(top_k_correct) / sample_count}, {"evaluation_duration_ms", evaluation_ms}, {"rows_per_second", evaluation_ms > 0 ? sample_count * 1000.0 / evaluation_ms : 0.0}, {"peak_working_set_bytes", peak_working_set_bytes}, {"benchmark", std::move(benchmark)}};
 }
 
 Json evaluate_top1_model(const Json& request) {
@@ -1100,8 +1295,8 @@ void validate_request(const Json& request) {
         throw RequestError("inputs and settings must be JSON objects");
     }
     const auto version = request.at("protocol_version").get<std::uint64_t>();
-    if (version == kTypedProtocolVersion && request.at("operation") != "typed_infer" && request.at("operation") != "typed_benchmark") {
-        throw RequestError("protocol v2 supports typed_infer and typed_benchmark");
+    if (version == kTypedProtocolVersion && request.at("operation") != "typed_infer" && request.at("operation") != "typed_benchmark" && request.at("operation") != "typed_profile" && request.at("operation") != "typed_stream_eval") {
+        throw RequestError("protocol v2 supports typed_infer, typed_benchmark, typed_profile, and typed_stream_eval");
     }
     if (request.at("operation") == "typed_infer" && version != kTypedProtocolVersion) {
         throw RequestError("typed_infer requires protocol_version 2");
@@ -1109,6 +1304,10 @@ void validate_request(const Json& request) {
     if (request.at("operation") == "typed_benchmark" && version != kTypedProtocolVersion) {
         throw RequestError("typed_benchmark requires protocol_version 2");
     }
+    if (request.at("operation") == "typed_profile" && version != kTypedProtocolVersion) {
+        throw RequestError("typed_profile requires protocol_version 2");
+    }
+    if (request.at("operation") == "typed_stream_eval" && version != kTypedProtocolVersion) throw RequestError("typed_stream_eval requires protocol_version 2");
     require_exact_keys(request.at("limits"), {"timeout_seconds"}, "limits");
     const auto timeout = request.at("limits").at("timeout_seconds");
     if (!timeout.is_number_unsigned() || timeout.get<std::uint64_t>() == 0) {
@@ -1172,6 +1371,10 @@ int main() {
             result = typed_infer_model(request);
         } else if (request.at("operation") == "typed_benchmark") {
             result = typed_infer_model(request, true);
+        } else if (request.at("operation") == "typed_profile") {
+            result = typed_infer_model(request, false, true);
+        } else if (request.at("operation") == "typed_stream_eval") {
+            result = typed_stream_evaluate(request);
         } else if (request.at("operation") == "infer") {
             result = infer_model(request);
         } else if (request.at("operation") == "benchmark") {

@@ -4,7 +4,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static OPTIMIZE_CANCELLATION: OnceLock<quantforge_core::worker::CancellationToken> =
     OnceLock::new();
@@ -108,6 +108,7 @@ Usage:
   quantforge --version
   quantforge inspect --model PATH [--worker PATH] [--graph] [--quantization-worker PATH] [--json]
   quantforge infer --model PATH --payload JSON [--worker PATH] [--json]
+  quantforge profile --model PATH --payload JSON --output DIR [--worker PATH] [--warmup COUNT] [--iterations COUNT] [--json]
   quantforge dataset inspect --source PATH [--config JSON] [--labels PATH] [--worker PATH] [--json]
   quantforge dataset prepare --source PATH --model PATH --config JSON --output DIR [--labels PATH] [--worker PATH] [--json]
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
@@ -153,6 +154,16 @@ Optimize options:
         Some("infer") => {
             let options: Vec<String> = arguments.collect();
             match typed_infer_command(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    ExitCode::from(code)
+                }
+            }
+        }
+        Some("profile") => {
+            let options: Vec<String> = arguments.collect();
+            match typed_profile_command(&options) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err((code, message)) => {
                     eprintln!("{message}");
@@ -440,6 +451,7 @@ fn validate_tensor_calibration_contract(
         split: split.into(),
         preprocessing_id: preprocessing_id.into(),
         samples,
+        stream: None,
     };
     quantforge_core::dataset::ensure_disjoint_splits(&calibration_manifest, validation)
         .map_err(|error| error.to_string())
@@ -518,6 +530,14 @@ fn optimization_pipeline(
         &std::fs::read(&calibration).map_err(|error| (3, error.to_string()))?,
     )
     .map_err(|error| (2, format!("invalid calibration JSON: {error}")))?;
+    let image_static_eligible = calibration_json
+        .get("quantization_kind")
+        .and_then(serde_json::Value::as_str)
+        == Some("image_static_int8_v1")
+        && calibration_json
+            .get("quantization_eligible")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
     if calibration_json.get("input_contract").is_none()
         && !(calibration_json
             .get("schema_version")
@@ -527,6 +547,7 @@ fn optimization_pipeline(
                 .get("quantization_eligible")
                 .and_then(serde_json::Value::as_bool)
                 == Some(false))
+        && !image_static_eligible
     {
         return Err((2, "optimize requires calibration InputContractV1".into()));
     }
@@ -586,10 +607,11 @@ fn optimization_pipeline(
                 .get("split")
                 .and_then(serde_json::Value::as_str)
                 != Some("calibration")
-            || calibration_json
+            || (calibration_json
                 .get("quantization_eligible")
                 .and_then(serde_json::Value::as_bool)
                 != Some(false)
+                && !image_static_eligible)
         {
             return Err((
                 2,
@@ -597,20 +619,38 @@ fn optimization_pipeline(
                     .into(),
             ));
         }
-        if contract.inputs.is_empty() || manifest.schema_version != 2 {
+        if contract.inputs.is_empty() || !matches!(manifest.schema_version, 2 | 3) {
             return Err((
                 2,
                 "typed optimization requires a schema-v2 named-tensor validation manifest".into(),
             ));
         }
-        manifest
-            .verify_typed_inputs(preprocessing.parent().unwrap_or(&dataset))
-            .map_err(|error| {
-                (
-                    2,
-                    format!("typed validation payload verification failed: {error}"),
-                )
-            })?;
+        if image_static_eligible
+            && (contract.inputs.len() != 1
+                || contract.inputs[0].element_type
+                    != quantforge_core::input_contract::ModelTensorElementType::Float32
+                || calibration_json
+                    .get("tensors")
+                    .and_then(serde_json::Value::as_array)
+                    .map_or(true, |tensors| tensors.len() != 1))
+        {
+            return Err((
+                2,
+                "image static INT8 requires exactly one float32 image tensor".into(),
+            ));
+        }
+        let data_root = preprocessing.parent().unwrap_or(&dataset);
+        (if manifest.stream.is_some() {
+            manifest.verify_stream_storage(data_root).map(|_| ())
+        } else {
+            manifest.verify_typed_inputs(data_root).map(|_| ())
+        })
+        .map_err(|error| {
+            (
+                2,
+                format!("typed validation payload verification failed: {error}"),
+            )
+        })?;
         let calibration_manifest_path = calibration
             .parent()
             .unwrap_or(&calibration)
@@ -631,14 +671,21 @@ fn optimization_pipeline(
                 "typed calibration and validation provenance do not match".into(),
             ));
         }
-        calibration_manifest
-            .verify_typed_inputs(preprocessing.parent().unwrap_or(&dataset))
-            .map_err(|error| {
-                (
-                    2,
-                    format!("typed calibration payload verification failed: {error}"),
-                )
-            })?;
+        (if calibration_manifest.stream.is_some() {
+            calibration_manifest
+                .verify_stream_storage(data_root)
+                .map(|_| ())
+        } else {
+            calibration_manifest
+                .verify_typed_inputs(data_root)
+                .map(|_| ())
+        })
+        .map_err(|error| {
+            (
+                2,
+                format!("typed calibration payload verification failed: {error}"),
+            )
+        })?;
         quantforge_core::dataset::ensure_disjoint_splits(&calibration_manifest, &manifest)
             .map_err(|error| {
                 (
@@ -706,7 +753,7 @@ fn optimization_pipeline(
         )?;
     }
     let native = locate_worker(None)?;
-    let quantizer = if typed_contract.is_some() {
+    let quantizer = if typed_contract.is_some() && !image_static_eligible {
         std::path::PathBuf::new()
     } else {
         locate_quantization_worker(quantization_worker_override)?
@@ -781,7 +828,12 @@ fn optimization_pipeline(
         if baseline.dataset_id != manifest.dataset_id
             || baseline.dataset_split != manifest.split
             || baseline.preprocessing_id != manifest.preprocessing_id
-            || baseline.sample_count != manifest.samples.len()
+            || baseline.sample_count
+                != manifest
+                    .stream
+                    .as_ref()
+                    .map_or(manifest.samples.len() as u64, |stream| stream.sample_count)
+                    as usize
         {
             return Err((
                 2,
@@ -892,11 +944,16 @@ fn optimization_pipeline(
             .candidate_families
             .iter()
             .any(|family| family == "static-int8")
-            && typed_contract.is_none()
+            && (typed_contract.is_none() || image_static_eligible)
         {
             let candidate_started = Instant::now();
             let candidate_id = "static-int8-qdq-minmax".to_owned();
-            let mut transformation = serde_json::json!({"method":"static_int8","quant_format":"QDQ","calibration_method":"MinMax","per_channel":false,"reduce_range":false,"op_types_to_quantize":["MatMul","Gemm"]});
+            let static_ops = if image_static_eligible {
+                vec!["Conv".to_owned(), "MatMul".to_owned(), "Gemm".to_owned()]
+            } else {
+                vec!["MatMul".to_owned(), "Gemm".to_owned()]
+            };
+            let mut transformation = serde_json::json!({"method":"static_int8","quant_format":"QDQ","calibration_method":"MinMax","per_channel":false,"reduce_range":false,"op_types_to_quantize":static_ops});
             let mut candidate = CandidateRecord {
                 candidate_id: candidate_id.clone(),
                 parent_model_id: source_artifact.sha256.clone(),
@@ -968,6 +1025,12 @@ fn optimization_pipeline(
                 );
                 let quantizer = quantforge_core::worker::WorkerSpec::new(quantizer.clone(), &cwd)
                     .timeout(worker_timeout);
+                let mut static_settings =
+                    quantforge_core::quantization::StaticQuantizationSettings::default();
+                if image_static_eligible {
+                    static_settings.op_types_to_quantize =
+                        vec!["Conv".into(), "MatMul".into(), "Gemm".into()];
+                }
                 let conversion = quantforge_core::quantization::run_static_quantization(
                     &quantizer,
                     cancellation,
@@ -975,7 +1038,7 @@ fn optimization_pipeline(
                     &calibration,
                     &validation,
                     &candidate_dir,
-                    &quantforge_core::quantization::StaticQuantizationSettings::default(),
+                    &static_settings,
                 );
                 match conversion {
                     Ok(result) => {
@@ -1583,7 +1646,7 @@ fn optimization_pipeline(
         persist_candidate_records(&store, &experiment.id, &records)
             .map_err(|error| (3, error.to_string()))?;
         Ok(
-            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"quantization_eligibility":{"eligible":typed_contract.is_none(),"reason":if typed_contract.is_some(){Some("The existing calibration and quantization worker only supports the legacy single float32 input contract.".to_owned())}else{None}},"reproducibility":{"workflow":workflow,"protocol_version":if typed_contract.is_some(){2}else{1},"tensor_contract":typed_contract,"search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
+            serde_json::json!({"schema_version":1,"experiment_id":experiment.id,"baseline":baseline,"candidates":records,"comparison":comparison,"quantization_eligibility":{"eligible":typed_contract.is_none() || image_static_eligible,"reason":if typed_contract.is_some() && !image_static_eligible{Some("This typed model is inference-capable but its tensor mapping is not supported by the available quantization strategies.".to_owned())}else{None}},"reproducibility":{"workflow":workflow,"protocol_version":if typed_contract.is_some(){2}else{1},"tensor_contract":typed_contract,"search_strategy":"deterministic-runtime-family-grid-v2","execution_provider":config.execution_provider,"candidate_families":config.candidate_families,"thread_counts":config.thread_counts,"graph_optimization_levels":config.graph_optimization_levels,"max_candidates":config.max_candidates,"seed":config.seed,"time_budget_seconds":config.time_budget_seconds,"candidate_timeout_seconds":config.candidate_timeout_seconds,"validation_dataset_sha256":dataset_hash,"validation_manifest_sha256":validation_hash,"calibration_contract_sha256":calibration_hash,"benchmark":benchmark(&baseline),"hardware":hardware(&baseline)}}),
         )
     })();
     if started.elapsed() >= Duration::from_secs(config.time_budget_seconds) {
@@ -3499,6 +3562,159 @@ fn typed_infer_command(options: &[String]) -> Result<(), (u8, String)> {
         println!(
             "Typed ONNX inference succeeded\n{}",
             serde_json::to_string_pretty(&result).map_err(|error| (3, error.to_string()))?
+        );
+    }
+    Ok(())
+}
+
+fn typed_profile_command(options: &[String]) -> Result<(), (u8, String)> {
+    let mut model = None;
+    let mut payload_path = None;
+    let mut output = None;
+    let mut worker = None;
+    let mut experiment_id = None;
+    let mut candidate_id = "standalone".to_owned();
+    let mut warmup = 5usize;
+    let mut iterations = 20usize;
+    let mut json_output = false;
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--json" if !json_output => {
+                json_output = true;
+                index += 1;
+            }
+            option @ ("--model" | "--payload" | "--output" | "--worker" | "--warmup"
+            | "--iterations" | "--experiment" | "--candidate") => {
+                let value = options
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| (2, format!("{option} requires a value")))?;
+                match option {
+                    "--model" if model.replace(PathBuf::from(value)).is_none() => {}
+                    "--payload" if payload_path.replace(PathBuf::from(value)).is_none() => {}
+                    "--output" if output.replace(PathBuf::from(value)).is_none() => {}
+                    "--worker" if worker.replace(PathBuf::from(value)).is_none() => {}
+                    "--experiment" if experiment_id.replace(value.clone()).is_none() => {}
+                    "--candidate" if candidate_id == "standalone" => candidate_id = value.clone(),
+                    "--warmup" => {
+                        warmup = value
+                            .parse()
+                            .map_err(|_| (2, "--warmup must be a positive integer".into()))?
+                    }
+                    "--iterations" => {
+                        iterations = value
+                            .parse()
+                            .map_err(|_| (2, "--iterations must be a positive integer".into()))?
+                    }
+                    _ => return Err((2, format!("{option} was provided more than once"))),
+                }
+                index += 2;
+            }
+            other => return Err((2, format!("unknown profile option '{other}'"))),
+        }
+    }
+    if warmup == 0 || warmup > 10_000 || iterations == 0 || iterations > 10_000 {
+        return Err((
+            2,
+            "profile warmup and iterations must each be 1..=10000".into(),
+        ));
+    }
+    let model =
+        std::fs::canonicalize(model.ok_or_else(|| (2, "profile requires --model PATH".into()))?)
+            .map_err(|error| (2, format!("cannot access model path: {error}")))?;
+    let payload_path = payload_path.ok_or_else(|| (2, "profile requires --payload JSON".into()))?;
+    let payload_bytes = std::fs::read(&payload_path)
+        .map_err(|error| (2, format!("cannot read tensor payload: {error}")))?;
+    if payload_bytes.len() > 4 * 1024 * 1024 {
+        return Err((
+            2,
+            "typed profile payload exceeds the 4 MiB worker limit".into(),
+        ));
+    }
+    let payload: quantforge_core::typed_inference::TypedInferencePayload =
+        serde_json::from_slice(&payload_bytes)
+            .map_err(|error| (2, format!("invalid typed inference payload: {error}")))?;
+    let output = output.ok_or_else(|| (2, "profile requires --output DIR".into()))?;
+    std::fs::create_dir_all(&output).map_err(|error| {
+        (
+            3,
+            format!("could not create profile output directory: {error}"),
+        )
+    })?;
+    let output = output.canonicalize().map_err(|error| {
+        (
+            3,
+            format!("could not resolve profile output directory: {error}"),
+        )
+    })?;
+    let worker = locate_worker(worker)?;
+    let settings = quantforge_core::protocol::JsonObject::from([
+        ("warmup_runs".into(), warmup.into()),
+        ("profiling_iterations".into(), iterations.into()),
+        ("intra_op_threads".into(), 1.into()),
+        ("graph_optimization_level".into(), "disable".into()),
+    ]);
+    let mut result = quantforge_core::typed_inference::profile(
+        &model,
+        &payload,
+        &worker,
+        &output,
+        Duration::from_secs(600),
+        &settings,
+        &quantforge_core::worker::CancellationToken::default(),
+    )
+    .map_err(|error| (3, format!("ONNX Runtime profiling failed: {error}")))?;
+    let model_sha256 = quantforge_core::artifacts::fingerprint_file(&model)
+        .map_err(|error| (3, error.to_string()))?
+        .0;
+    let profile_id = format!(
+        "profile-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    );
+    let mut profile = result
+        .get("profiling")
+        .ok_or_else(|| (3, "native worker omitted profiling results".into()))?
+        .clone();
+    profile["profile_id"] = serde_json::Value::String(profile_id.clone());
+    profile["model_sha256"] = serde_json::Value::String(model_sha256.clone());
+    profile["candidate_id"] = serde_json::Value::String(candidate_id.clone());
+    if let Some(experiment) = &experiment_id {
+        let store =
+            quantforge_core::store::ExperimentStore::open(&output.join("experiments.sqlite"))
+                .map_err(|error| (3, format!("cannot open experiment profile store: {error}")))?;
+        store
+            .save_operator_profile(
+                &profile_id,
+                Some(experiment),
+                &model_sha256,
+                &candidate_id,
+                &profile,
+            )
+            .map_err(|error| (3, format!("could not persist operator profile: {error}")))?;
+    }
+    let report_path = output.join(format!("{profile_id}.json"));
+    profile["report_path"] = serde_json::Value::String(report_path.to_string_lossy().into_owned());
+    result["profiling"] = profile;
+    std::fs::write(
+        &report_path,
+        serde_json::to_vec_pretty(&result).map_err(|error| (3, error.to_string()))?,
+    )
+    .map_err(|error| (3, format!("could not write profiling report: {error}")))?;
+    let report = result;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&report).map_err(|error| (3, error.to_string()))?
+        );
+    } else {
+        println!(
+            "ONNX Runtime profiling completed\n{}",
+            serde_json::to_string_pretty(&report).map_err(|error| (3, error.to_string()))?
         );
     }
     Ok(())

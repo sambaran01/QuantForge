@@ -214,6 +214,7 @@ mod tests {
                 input_sha256: digest,
                 inputs: None,
             }],
+            stream: None,
         };
         let contract = InputContractV1 {
             schema_version: 1,

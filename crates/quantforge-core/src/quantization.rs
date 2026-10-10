@@ -351,6 +351,7 @@ fn validate_calibration_split(
         split: required_text("split")?.to_owned(),
         preprocessing_id: preprocessing_id.to_owned(),
         samples,
+        stream: None,
     };
     crate::dataset::ensure_disjoint_splits(&calibration, &validation)
         .map_err(QuantizationError::Dataset)
@@ -653,6 +654,7 @@ mod tests {
                 input_sha256: "a".repeat(64),
                 inputs: None,
             }],
+            stream: None,
         };
         std::fs::write(&validation_path, serde_json::to_vec(&validation).unwrap()).unwrap();
         let contract = json!({"dataset_id":"digits", "split":"calibration", "preprocessing":{"id":"pixels-v1"},

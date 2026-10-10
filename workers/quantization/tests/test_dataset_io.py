@@ -18,6 +18,8 @@ from dataset_io import DatasetFailure, inspect_dataset, prepare_dataset  # noqa:
 ROOT = Path(__file__).resolve().parents[3]
 MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "tiny-classifier-1x3.onnx"
 TYPED_MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "typed-two-input.onnx"
+IMAGE_MODEL = ROOT / "workers" / "quantization" / "tests" / "fixtures" / "image-classifier" / "image-classifier.onnx"
+STREAM_MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "stream-classifier-dynamic-batch.onnx"
 
 
 class DatasetReaderTests(unittest.TestCase):
@@ -229,6 +231,114 @@ class DatasetReaderTests(unittest.TestCase):
             prediction = int(np.argmax(session.run(None, {"input": tensor})[0][0]))
             correct += prediction == sample["label"]
         self.assertEqual(correct, len(manifest["samples"]))
+
+    def test_csv_image_manifest_runs_preprocessing_and_real_onnx(self) -> None:
+        from PIL import Image
+        root = self.root / "manifest-images"
+        root.mkdir()
+        records = []
+        # Include both relative and absolute paths and both supported encodings.
+        for label, pixel, name in (("cat", (255, 0, 0), "cat.jpg"), ("dog", (0, 0, 255), "dog.png")):
+            path = root / name
+            Image.new("RGB", (3, 2), pixel).save(path)
+            records.append((name, label))
+        records.append((str(root / "cat.jpg"), "cat"))
+        manifest_path = self.root / "images.csv"
+        with manifest_path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["image_path", "label"])
+            writer.writerows(records)
+        from dataset_io import inspect_dataset
+        settings = {"image_manifest": True, "image_root": str(root)}
+        preview = inspect_dataset(str(manifest_path), settings)
+        self.assertEqual(preview["format"], "image_manifest")
+        self.assertEqual(preview["classes"], ["cat", "dog"])
+        self.assertEqual(preview["row_count"], 3)
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "image", "element_type": "float32", "shape": ["batch", 3, 1, 1], "layout": "nchw", "source": "image"}],
+            "outputs": [{"name": "scores", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "scores", "class_dimension": 1, "labels": ["cat", "dog"], "logits": True, "top_k": 1}}
+        settings.update({"source_sha256": hashlib.sha256(manifest_path.read_bytes()).hexdigest(), "seed": 7, "validation_fraction": 0.5,
+            "preprocessing": {"kind": "none"}, "typed_contract": contract,
+            "image_preprocessing": {"resize": [1, 1], "color": "rgb", "layout": "nchw", "dtype": "float32", "scale": "zero_one"}})
+        output = self.root / "prepared-manifest-images"
+        output.mkdir()
+        prepared = prepare_dataset(str(manifest_path), str(output), str(IMAGE_MODEL),
+            hashlib.sha256(IMAGE_MODEL.read_bytes()).hexdigest(), settings)
+        self.assertEqual(prepared["format"], "image_manifest")
+        validation = json.loads((output / "validation-manifest.json").read_text())
+        session = ort.InferenceSession(str(IMAGE_MODEL), providers=["CPUExecutionProvider"])
+        correct = 0
+        for sample in validation["samples"]:
+            tensor_path = output / sample["inputs"]["image"]["path"]
+            image = np.fromfile(tensor_path, dtype="<f4").reshape(1, 3, 1, 1)
+            scores = session.run(["scores"], {"image": image})[0]
+            correct += int(np.argmax(scores[0])) == sample["label"]
+        self.assertEqual(correct, len(validation["samples"]))
+
+    def test_image_float32_calibration_generates_real_static_int8_candidate(self) -> None:
+        import onnx
+        from PIL import Image
+        from dataset_io import prepare_dataset
+        from worker import _quantize_static
+        image_root = self.root / "quant-images"
+        for label, pixel in (("cat", (255, 0, 0)), ("dog", (0, 0, 255))):
+            (image_root / label).mkdir(parents=True)
+            for index in range(8):
+                Image.new("RGB", (3, 2), pixel).save(image_root / label / f"{index}.png")
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "image", "element_type": "float32", "shape": ["batch", 3, 1, 1], "layout": "nchw", "source": "image"}],
+            "outputs": [{"name": "scores", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "scores", "class_dimension": 1, "labels": ["cat", "dog"], "logits": True, "top_k": 1}}
+        config = {"source_sha256": "image-folder", "seed": 17, "validation_fraction": 0.25,
+            "preprocessing": {"kind": "none"}, "typed_contract": contract,
+            "image_preprocessing": {"resize": [1, 1], "color": "rgb", "layout": "nchw", "dtype": "float32", "scale": "zero_one"}}
+        prepared_root = self.root / "prepared-quant-images"
+        prepared_root.mkdir()
+        prepared = prepare_dataset(str(image_root), str(prepared_root), str(IMAGE_MODEL),
+            hashlib.sha256(IMAGE_MODEL.read_bytes()).hexdigest(), config)
+        self.assertTrue(prepared["quantization_eligible"], prepared.get("quantization_reason"))
+        calibration = prepared_root / "calibration-contract.json"
+        candidate_dir = self.root / "quantized-image-model"
+        candidate_dir.mkdir()
+        result = _quantize_static({"inputs": {"model_path": str(IMAGE_MODEL),
+                "model_sha256": hashlib.sha256(IMAGE_MODEL.read_bytes()).hexdigest(),
+                "calibration_contract_path": str(calibration)},
+            "settings": {"quant_format": "QDQ", "calibration_method": "MinMax", "per_channel": False,
+                "reduce_range": False, "op_types_to_quantize": ["Conv"]},
+            "output_dir": str(candidate_dir)})
+        self.assertTrue(result["validated_onnx"])
+        self.assertEqual(result["calibration_sample_count"], prepared["calibration_count"])
+        model = onnx.load(result["model_path"])
+        self.assertTrue(any(node.op_type in {"QuantizeLinear", "QLinearConv"} for node in model.graph.node))
+        session = ort.InferenceSession(result["model_path"], providers=["CPUExecutionProvider"])
+        validation = json.loads((prepared_root / "validation-manifest.json").read_text())
+        correct = 0
+        for sample in validation["samples"]:
+            image = np.fromfile(prepared_root / sample["inputs"]["image"]["path"], dtype="<f4").reshape(1, 3, 1, 1)
+            correct += int(np.argmax(session.run(["scores"], {"image": image})[0][0])) == sample["label"]
+        self.assertEqual(correct, len(validation["samples"]))
+
+    def test_streaming_csv_preparation_produces_compact_hash_bound_batches(self) -> None:
+        source, settings = self._source("csv")
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "input", "element_type": "float32", "shape": ["batch", 3], "layout": "nc", "source": "f0,f1,f2"}],
+            "outputs": [{"name": "output", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "output", "class_dimension": 1, "labels": ["zero", "one"], "logits": True, "top_k": 1}}
+        settings.update({"streaming": True, "typed_contract": contract, "batch_size": 8, "memory_budget_bytes": 1024,
+            "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest()})
+        output = self.root / "streamed-csv"; output.mkdir()
+        prepared = prepare_dataset(str(source), str(output), str(STREAM_MODEL), hashlib.sha256(STREAM_MODEL.read_bytes()).hexdigest(), settings)
+        validation = json.loads((output / "validation-manifest.json").read_text())
+        self.assertEqual(validation["schema_version"], 3)
+        self.assertEqual(validation["stream"]["sample_count"], prepared["evaluation_count"])
+        self.assertEqual(validation["samples"], [])
+        tensor = validation["stream"]["inputs"][0]
+        payload = np.fromfile(output / tensor["path"], dtype="<f4").reshape(-1, 3)
+        labels = np.fromfile(output / validation["stream"]["labels_path"], dtype="<u4")
+        session = ort.InferenceSession(str(STREAM_MODEL), providers=["CPUExecutionProvider"])
+        predictions = session.run(["output"], {"input": payload})[0].argmax(axis=1)
+        np.testing.assert_array_equal(predictions.astype(np.uint32), labels)
 
     def test_corrupt_image_is_not_silently_skipped(self) -> None:
         from dataset_io import _read_image_rows

@@ -34,7 +34,7 @@ add_executable(quantforge-benchmark-worker src/main.cpp)
 target_include_directories(quantforge-benchmark-worker SYSTEM PRIVATE
     "${ONNXRUNTIME_INCLUDE_DIR}"
     "${JSON_INCLUDE_DIR}")
-target_link_libraries(quantforge-benchmark-worker PRIVATE "${ONNXRUNTIME_LIBRARY}")
+target_link_libraries(quantforge-benchmark-worker PRIVATE "${ONNXRUNTIME_LIBRARY}" Psapi)
 target_compile_options(quantforge-benchmark-worker PRIVATE /W4 /WX /permissive- /EHsc /utf-8)
 
 add_custom_command(TARGET quantforge-benchmark-worker POST_BUILD
@@ -114,6 +114,12 @@ if(BUILD_TESTING)
         COMMAND ${CMAKE_COMMAND}
             "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
             "-DREQUEST=${TYPED_FIXTURE_DIR}/typed-benchmark-request.json"
+            "-DMODEL_PATH=${TYPED_FIXTURE_DIR}/typed-two-input.onnx"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_profiles_typed_two_input_operators
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${TYPED_FIXTURE_DIR}/typed-profile-request.json"
             "-DMODEL_PATH=${TYPED_FIXTURE_DIR}/typed-two-input.onnx"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
     add_test(NAME worker_runs_dynamic_batch_inference

@@ -1,6 +1,6 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
-import { GraphExplorer, type GraphInspection } from "./GraphExplorer";
+import { GraphExplorer, type GraphInspection, type OperatorProfile } from "./GraphExplorer";
 
 vi.mock("@xyflow/react", () => ({
   Background: () => null,
@@ -42,5 +42,16 @@ describe("ONNX graph explorer", () => {
     expect(screen.getAllByText(/floating point/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText(/batch/).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText("All operators").length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("shows measured operator hotspots and timing units", () => {
+    const profile: OperatorProfile = { schema_version: 1, unit: "microseconds", total_operator_duration_us: 12,
+      operators: [{ node_name: "scores-node", node_identity: "1", operator_type: "Softmax", execution_provider: "CPUExecutionProvider", invocation_count: 3, total_duration_us: 12, average_duration_us: 4 }], unmatched_events: [] };
+    const { container } = render(<GraphExplorer graph={graph} profile={profile} />);
+    expect(screen.getByRole("region", { name: "Operator profiling summary" })).toBeTruthy();
+    expect(screen.getByText(/12\.00 µs · 3 calls/)).toBeTruthy();
+    const canvas = container.querySelector('[aria-label="ONNX graph canvas"]');
+    fireEvent.click(within(canvas as HTMLElement).getByRole("button", { name: /Softmax/ }));
+    expect(within(container).getByText("4.00 µs / 3")).toBeTruthy();
   });
 });

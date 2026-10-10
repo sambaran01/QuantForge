@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// A validated input used to create a persisted experiment.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -463,6 +463,87 @@ impl ExperimentStore {
             .map_err(StoreError::Sqlite)
     }
 
+    /// Stores measured ONNX Runtime profiling evidence without changing benchmark records.
+    pub fn save_operator_profile(
+        &self,
+        profile_id: &str,
+        experiment_id: Option<&str>,
+        model_sha256: &str,
+        candidate_id: &str,
+        profile: &Value,
+    ) -> Result<(), StoreError> {
+        if !valid_store_id(profile_id)
+            || !valid_store_id(candidate_id)
+            || !is_sha256(model_sha256)
+            || !profile.is_object()
+            || profile.get("schema_version").and_then(Value::as_u64) != Some(1)
+            || profile.get("operators").and_then(Value::as_array).is_none()
+        {
+            return Err(StoreError::InvalidOperatorProfile);
+        }
+        let encoded = serde_json::to_string(profile).map_err(StoreError::Serialization)?;
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction().map_err(StoreError::Sqlite)?;
+        if let Some(id) = experiment_id {
+            let exists: bool = transaction
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM experiments WHERE id = ?1)",
+                    [id],
+                    |row| row.get(0),
+                )
+                .map_err(StoreError::Sqlite)?;
+            if !exists {
+                return Err(StoreError::UnknownExperiment);
+            }
+        }
+        transaction.execute(
+            "INSERT INTO operator_profiles (profile_id, experiment_id, model_sha256, candidate_id, profile_json, created_at_unix_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(profile_id) DO UPDATE SET experiment_id=excluded.experiment_id, model_sha256=excluded.model_sha256, candidate_id=excluded.candidate_id, profile_json=excluded.profile_json, created_at_unix_ms=excluded.created_at_unix_ms",
+            params![profile_id, experiment_id, model_sha256, candidate_id, encoded, now_unix_ms()?],
+        ).map_err(StoreError::Sqlite)?;
+        transaction.commit().map_err(StoreError::Sqlite)
+    }
+
+    /// Restores structured profile evidence by its stable profile identity.
+    pub fn operator_profile(&self, profile_id: &str) -> Result<Option<Value>, StoreError> {
+        let connection = self.lock()?;
+        connection
+            .query_row(
+                "SELECT profile_json FROM operator_profiles WHERE profile_id=?1",
+                [profile_id],
+                |row| {
+                    let encoded: String = row.get(0)?;
+                    serde_json::from_str(&encoded).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            0,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })
+                },
+            )
+            .optional()
+            .map_err(StoreError::Sqlite)
+    }
+
+    pub fn operator_profiles(&self, experiment_id: &str) -> Result<Vec<Value>, StoreError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare("SELECT profile_json FROM operator_profiles WHERE experiment_id=?1 ORDER BY created_at_unix_ms, profile_id").map_err(StoreError::Sqlite)?;
+        let rows = statement
+            .query_map([experiment_id], |row| {
+                let encoded: String = row.get(0)?;
+                serde_json::from_str(&encoded).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })
+            })
+            .map_err(StoreError::Sqlite)?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(StoreError::Sqlite)
+    }
+
     /// Verifies a digest-derived object and atomically associates it with one experiment role.
     pub fn attach_artifact(
         &self,
@@ -736,6 +817,23 @@ fn migrate(connection: Connection) -> Result<ExperimentStore, StoreError> {
             PRAGMA user_version = 4;
             COMMIT;"
         ).map_err(StoreError::Sqlite)?;
+        version = 4;
+    }
+    if version < 5 {
+        connection.execute_batch(
+            "BEGIN IMMEDIATE;
+            CREATE TABLE operator_profiles (
+                profile_id TEXT PRIMARY KEY NOT NULL CHECK (length(profile_id) BETWEEN 1 AND 128),
+                experiment_id TEXT REFERENCES experiments(id) ON DELETE CASCADE,
+                model_sha256 TEXT NOT NULL CHECK (length(model_sha256) = 64),
+                candidate_id TEXT NOT NULL CHECK (length(candidate_id) BETWEEN 1 AND 128),
+                profile_json TEXT NOT NULL CHECK (json_valid(profile_json) AND json_type(profile_json) = 'object'),
+                created_at_unix_ms INTEGER NOT NULL
+            );
+            CREATE INDEX operator_profiles_by_experiment ON operator_profiles(experiment_id, created_at_unix_ms);
+            PRAGMA user_version = 5;
+            COMMIT;"
+        ).map_err(StoreError::Sqlite)?;
     }
     Ok(ExperimentStore {
         connection: Mutex::new(connection),
@@ -868,6 +966,7 @@ pub enum StoreError {
     CalibrationValidationManifestSame,
     EventDetailsMustBeObject,
     InvalidCandidateRecord,
+    InvalidOperatorProfile,
     UnknownExperiment,
     InvalidTransition {
         from: ExperimentStatus,
@@ -898,6 +997,7 @@ impl std::fmt::Display for StoreError {
             Self::CalibrationValidationManifestSame => f.write_str("calibration and validation manifests must have different hashes"),
             Self::EventDetailsMustBeObject => f.write_str("experiment event details must be a JSON object"),
             Self::InvalidCandidateRecord => f.write_str("candidate record must be an object with a matching candidate_id and supported state"),
+            Self::InvalidOperatorProfile => f.write_str("operator profile requires a valid identity, model hash, candidate ID, and schema-v1 operator data"),
             Self::UnknownExperiment => f.write_str("experiment ID does not exist"),
             Self::InvalidTransition { from, to } => write!(f, "experiment cannot transition from {from:?} to {to:?}"),
             Self::UnsupportedSchema(version) => write!(f, "database schema version {version} is newer than supported version {SCHEMA_VERSION}"),
@@ -1277,6 +1377,41 @@ mod tests {
         );
         drop(reopened);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn schema_v5_profiles_roundtrip_without_changing_candidate_measurements() {
+        let path = temp_db();
+        let store = ExperimentStore::open(&path).unwrap();
+        store.create(&spec("profile-run")).unwrap();
+        let profile = json!({"schema_version":1,"unit":"microseconds","operators":[
+            {"node_name":"Conv_0","operator_type":"Conv","execution_provider":"CPUExecutionProvider","invocation_count":2,"total_duration_us":8.0,"average_duration_us":4.0}
+        ],"unmatched_events":[]});
+        store
+            .save_operator_profile(
+                "profile-1",
+                Some("profile-run"),
+                &"a".repeat(64),
+                "baseline",
+                &profile,
+            )
+            .unwrap();
+        assert_eq!(
+            store.operator_profile("profile-1").unwrap(),
+            Some(profile.clone())
+        );
+        drop(store);
+        let reopened = ExperimentStore::open(&path).unwrap();
+        assert_eq!(
+            reopened.operator_profiles("profile-run").unwrap(),
+            vec![profile]
+        );
+        assert_eq!(
+            reopened.get("profile-run").unwrap().unwrap().status,
+            ExperimentStatus::Queued
+        );
+        drop(reopened);
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

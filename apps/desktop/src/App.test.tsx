@@ -218,6 +218,50 @@ describe("QuantForge desktop navigation", () => {
     });
   });
 
+  it("configures, persists, restores, and prepares the bounded CSV stream path", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "hardware_profile") return Promise.resolve({ logical_processors: 8 });
+      if (command === "list_experiments") return Promise.resolve([]);
+      if (command === "inspect_dataset") return Promise.resolve({ format: "csv", row_count: 1_000_000, columns: [{ name: "f0", dtype: "float32" }, { name: "f1", dtype: "float32" }, { name: "f2", dtype: "float32" }, { name: "label", dtype: "int64" }] });
+      if (command === "prepare_dataset") return Promise.resolve({ prepared_directory: "C:\\experiments\\streamed", sample_count: 1_000_000, calibration_count: 800_000, evaluation_count: 200_000 });
+      return Promise.resolve({});
+    });
+    openMock.mockResolvedValueOnce("C:\\models\\stream.onnx").mockResolvedValueOnce("C:\\experiments").mockResolvedValueOnce("C:\\datasets\\million.csv");
+    const first = render(<App />);
+    await user.click(within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("button", { name: /Autopilot/ }));
+    await user.click(screen.getByRole("button", { name: "Browse ONNX model" }));
+    await user.click(screen.getByRole("button", { name: "Browse Experiment output folder" }));
+    await user.click(screen.getByRole("button", { name: "Browse Dataset file or image manifest" }));
+    await user.type(screen.getByRole("textbox", { name: "Configuration name" }), "Streamed CSV");
+    await user.type(screen.getByRole("textbox", { name: "Ordered feature columns" }), "f0, f1, f2");
+    await user.type(screen.getByRole("textbox", { name: "Target column" }), "label");
+    const contract = { schema_version: 2, inputs: [{ name: "input", element_type: "float32", shape: ["batch", 3], layout: "nc", source: "f0,f1,f2" }], outputs: [{ name: "output", element_type: "float32", shape: ["batch", 2], layout: "nc" }], output_adapter: { kind: "scores", tensor: "output", class_dimension: 1, labels: ["zero", "one"], logits: true, top_k: 1 } };
+    fireEvent.change(screen.getByRole("textbox", { name: "Typed tensor mapping contract JSON" }), { target: { value: JSON.stringify(contract) } });
+    await user.click(screen.getByRole("checkbox", { name: /Stream numeric CSV in bounded batches/ }));
+    await user.clear(screen.getByRole("spinbutton", { name: "Streaming batch size" }));
+    await user.type(screen.getByRole("spinbutton", { name: "Streaming batch size" }), "128");
+    await user.clear(screen.getByRole("spinbutton", { name: "Memory budget (MiB)" }));
+    await user.type(screen.getByRole("spinbutton", { name: "Memory budget (MiB)" }), "32");
+    await user.click(screen.getByRole("button", { name: "Save dataset configuration" }));
+    const saved = JSON.parse(localStorage.getItem("qf-dataset-configurations") ?? "[]");
+    expect(saved[0].settings).toMatchObject({ streaming: true, batch_size: 128, memory_budget_bytes: 32 * 1024 * 1024 });
+    first.unmount();
+    render(<App />);
+    await user.click(within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("button", { name: /Autopilot/ }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Saved dataset configuration" }), "Streamed CSV");
+    openMock.mockResolvedValueOnce("C:\\models\\stream.onnx").mockResolvedValueOnce("C:\\experiments");
+    await user.click(screen.getByRole("button", { name: "Browse ONNX model" }));
+    await user.click(screen.getByRole("button", { name: "Browse Experiment output folder" }));
+    expect((screen.getByRole("checkbox", { name: /Stream numeric CSV in bounded batches/ }) as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByDisplayValue("128")).toBeTruthy();
+    expect(screen.getByDisplayValue("32")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: "Prepare split for Autopilot" }));
+    expect(await screen.findByText(/Prepared 1000000 samples/)).toBeTruthy();
+    const prepared = invokeMock.mock.calls.find(([command]) => command === "prepare_dataset");
+    expect(prepared?.[1].settings).toMatchObject({ streaming: true, batch_size: 128, memory_budget_bytes: 32 * 1024 * 1024, typed_contract: contract });
+  });
+
   it("saves and reloads an explicit dataset mapping on this device", async () => {
     const user = userEvent.setup();
     invokeMock.mockImplementation((command: string) => {

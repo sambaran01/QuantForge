@@ -276,7 +276,7 @@ def _quantize_static(request: dict[str, Any]) -> dict[str, Any]:
         contract = json.loads(contract_path.read_text(encoding="utf-8"), object_pairs_hook=_pairs_without_duplicates)
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
         raise WorkerFailure("INVALID_INPUT", "calibration contract is not valid JSON") from error
-    contract = _object(contract, {"schema_version", "model_sha256", "dataset_id", "split", "preprocessing", "tensors", "samples"}, {"input_contract"}, "calibration contract")
+    contract = _object(contract, {"schema_version", "model_sha256", "dataset_id", "split", "preprocessing", "tensors", "samples"}, {"input_contract", "quantization_kind", "quantization_eligible"}, "calibration contract")
     if contract["schema_version"] != 1 or contract["model_sha256"] != source_sha256:
         raise WorkerFailure("INVALID_INPUT", "calibration contract version or model hash does not match")
     if not isinstance(contract["dataset_id"], str) or not contract["dataset_id"].strip() or not isinstance(contract["split"], str) or not contract["split"].strip():
@@ -306,7 +306,7 @@ def _quantize_static(request: dict[str, Any]) -> dict[str, Any]:
             raise WorkerFailure("UNSUPPORTED_MODEL", "calibration tensor must name a fixed-shape float32 model input")
         value_info = model_inputs[name].type.tensor_type
         actual_shape = tuple(dim.dim_value for dim in value_info.shape.dim)
-        if value_info.elem_type != onnx.TensorProto.FLOAT or actual_shape != tuple(shape):
+        if value_info.elem_type != onnx.TensorProto.FLOAT or len(actual_shape) != len(shape) or actual_shape[1:] != tuple(shape[1:]) or (actual_shape[0] not in (0, shape[0])):
             raise WorkerFailure("INVALID_INPUT", f"calibration tensor shape or dtype does not match model input {name}")
         tensor_specs[name] = (tuple(shape), np.dtype("<f4"))
     if set(tensor_specs) != set(model_inputs):
@@ -527,7 +527,7 @@ def _dataset_operation(request: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(inputs[name], str) or not inputs[name]:
             raise WorkerFailure("INVALID_INPUT", f"{name} must be a non-empty path or digest")
     settings = _object(request["settings"], {"seed", "validation_fraction", "preprocessing"},
-                       {"source_sha256", "labels_path", "labels_sha256", "feature_columns", "target_column", "feature_array", "label_array", "label_mapping", "missing_value_policy", "impute_value", "typed_contract", "image_manifest", "image_root", "image_path_column", "image_label_column", "image_preprocessing"},
+                       {"source_sha256", "labels_path", "labels_sha256", "feature_columns", "target_column", "feature_array", "label_array", "label_mapping", "missing_value_policy", "impute_value", "typed_contract", "image_manifest", "image_root", "image_path_column", "image_label_column", "image_preprocessing", "streaming", "batch_size", "memory_budget_bytes"},
                        "settings")
     source = Path(inputs["source_path"]).resolve(strict=True)
     if source.is_dir():

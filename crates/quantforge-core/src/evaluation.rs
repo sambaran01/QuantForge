@@ -40,6 +40,8 @@ pub struct Top1Report {
     pub execution_provider: String,
     pub runtime_version: String,
     pub benchmark: BenchmarkSummary,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streaming_evidence: Option<serde_json::Value>,
 }
 
 /// Reproducible top-1 measurements for the manifest-backed float32 tensor adapter.
@@ -490,6 +492,7 @@ pub fn evaluate_supported_manifest_top1_controlled(
             execution_provider: benchmark.execution_provider.clone(),
             runtime_version: benchmark.runtime_version.clone(),
             benchmark,
+            streaming_evidence: evaluated.streaming_evidence,
         });
     }
     if let Ok(contract) =
@@ -530,6 +533,7 @@ pub fn evaluate_supported_manifest_top1_controlled(
             execution_provider: report.execution_provider,
             runtime_version: report.runtime_version,
             benchmark: report.benchmark,
+            streaming_evidence: None,
         });
     }
     match baseline_model {
@@ -846,6 +850,7 @@ fn evaluate_uci_optdigits_top1_internal(
         execution_provider: "CPUExecutionProvider".to_owned(),
         runtime_version,
         benchmark,
+        streaming_evidence: None,
     })
 }
 
@@ -1185,6 +1190,7 @@ mod tests {
                 input_sha256: super::sha256(row.trim_end().as_bytes()),
                 inputs: None,
             }],
+            stream: None,
         };
         assert!(super::validate_uci_optdigits_manifest(&path, &manifest).is_ok());
         let mut changed_label = manifest.clone();
