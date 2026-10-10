@@ -56,3 +56,10 @@ See `docs/development/TESTING.md`, `docs/engineering/BENCHMARKING.md`, `docs/rel
 - [ ] Phase 2 image data: initial raw JPEG/PNG folder and CSV manifest reader, preprocessing, typed manifest generation, and real ONNX fixture tests are present. Autopilot/package/UI end-to-end acceptance has not been verified; current materialized size limits still apply.
 - [ ] Phase 3 out-of-core reader: not started; existing preparation limits remain.
 - [ ] Phase 4 ONNX Runtime operator profiling and Graph Explorer timing overlays: not started.
+
+## vNext implementation follow-up (2026-10-10)
+
+- [x] Image CSV manifests: tested JPEG and PNG, relative and absolute paths, deterministic labels, invalid/corrupt image rejection, and actual ONNX Runtime inference. Image folder Autopilot also ran a real static-QDQ image-calibration candidate through held-out evaluation. This is a fixture-specific compatibility result, not generic CNN quantization support.
+- [x] Bounded numeric CSV path: schema-v3 compact hash-bound split files, dynamic single-float32 input, float32 score matrix, batch cap 1024 / 64 MiB, incremental top-1/top-k, shared Autopilot and SQLite report integration. Actual 1,003,966 held-out records ran through ONNX Runtime. Parquet, NPY/NPZ, images, mixed tensors and multi-input are still materialized/not supported by this stream implementation.
+- [x] ONNX Runtime operator profiling: separate instrumented typed operation, actual event aggregation, SQLite v5 persistence/reload/export, and Graph Explorer hotspot panel/component coverage. Packaged desktop profiling interaction remains unverified.
+- [ ] Complete packaged image/stream/profiling GUI flow; graphical UI enumeration was unavailable during this implementation run. Existing packaged release startup verification is separate from workflow verification.

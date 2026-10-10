@@ -1,5 +1,9 @@
 # QuantForge
 
+## Current verified vNext scope (2026-10-10)
+
+Image folder and CSV-manifest datasets support deterministic JPEG/PNG preprocessing and typed classification evaluation. A compatible float32 CNN fixture completed static image calibration/quantization and candidate evaluation. Numeric CSV has an opt-in schema-v3 streaming Autopilot path for one dynamic-batch float32 input and score-matrix output; the real held-out run exceeded one million records with measured worker memory evidence. Protocol-v2 ONNX Runtime operator profiles persist in SQLite and display in the Graph Explorer. These slices have limits: image preparation and non-CSV sources remain materialized; streaming does not yet cover Parquet/NPY/NPZ/images/mixed or multi-input tensors; profiling has component and real worker integration tests but has not been exercised through an automated packaged desktop window. See `STATE.md`, `docs/datasets/STREAMING.md`, and `docs/engineering/PROFILING.md` for evidence and limitations.
+
 **Hardware-aware, offline-first neural network optimization workbench.**
 
 QuantForge helps ML students and engineers optimize supported ONNX models for a specific CPU, while tracking model size, predictive accuracy, and inference latency. It is a native desktop application with a scriptable CLI, not a cloud service.

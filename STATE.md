@@ -1,5 +1,34 @@
 # STATE.md — QuantForge current project state
 
+## Phase 2–4 implementation evidence (2026-10-10)
+
+### Phase 2 — image pipeline: PARTIAL
+
+- Image folder and CSV image-manifest preparation share the existing typed dataset/evaluation path. Tests cover JPEG/PNG, relative and absolute manifest paths, stable label ordering, corrupt/invalid paths, preprocessing and actual ONNX Runtime execution from a CSV manifest.
+- Image-folder Autopilot was exercised with a real small float32 CNN fixture: FP32 baseline, representative preprocessed image calibration, static ONNX Runtime QDQ quantization, actual candidate inference/evaluation, comparison, and SQLite persistence all succeeded. The tested fixture produced 1.0 baseline and candidate top-1 accuracy. This proves compatibility only for this fixture/operator set.
+- Image configuration is integrated into the existing desktop dataset panel and configuration persistence. Tauri/backend/frontend automated checks pass. A packaged desktop image workflow was not exercised: the available Windows UI automation surface enumerated no apps/windows, so import/configure/run/restore in the packaged UI remains a manual verification item.
+
+### Phase 3 — out-of-core: PARTIAL
+
+- Added opt-in schema-v3 streaming for numeric CSV only. Python reads bounded CSV batches, deterministically partitions source rows, writes compact feature/label split payloads with hashes, and avoids per-sample tensor files. The existing shared Autopilot evaluator verifies payload provenance and dispatches protocol-v2 native streaming inference. Native code keeps one ORT session, reads bounded batches, accumulates top-1/top-k counters, reports a separate representative-batch benchmark, evaluation throughput and peak worker working set.
+- Supported contract is exactly one dynamic-batch float32 input, static non-batch dimensions, and rank-two float32 score output with static class count. Batch is at most 1024 and input batch payload at most 64 MiB. Fixed-batch models, multiple inputs, mixed dtypes, class-index outputs, and streaming Parquet/NPY/NPZ/image input are not implemented. Stream quantization is marked ineligible. `memory_budget_bytes` is currently validated and persisted, with a maximum 64 MiB; the native enforced input-batch bound remains 64 MiB.
+- Real scale workflow: Windows x64, Intel Core i5-1235U (12 logical processors), ONNX Runtime 1.30.0 CPUExecutionProvider, one intra-op thread, generated dynamic-batch 3-feature/2-class classifier, batch 1024, generated CSV with 2,010,000 source records, seed 7, held-out fraction 0.5. The held-out split contained 1,003,966 records. Actual Autopilot ONNX Runtime inference returned accuracy 1.0, native evaluation duration 36.8493 ms, throughput 27,245,000 rows/s, and worker peak working set 30,916,608 bytes; dataset preparation plus Autopilot took 18.467 s. A subsequent one-million exact-sample test also passed with accuracy/top-k 1.0, 78.8811 ms native evaluation, 12,677,308 rows/s and peak worker working set 30,990,336 bytes. Variation reflects fixture/process/test conditions; no general speed claim is made. Peak working set is a process metric, not total application/system RAM. No 10-million run was attempted.
+- The stream path is integrated into CLI preparation/Autopilot and the existing desktop dataset setup/progress/report path. Automated React persistence/restore coverage passes. Streaming cancellation cleanup and packaged desktop interaction were not manually verified; preparation/evaluation are supervised processes and may leave experiment-local temporary files on abrupt cancellation.
+
+### Phase 4 — operator profiler: PARTIAL
+
+- Added separate protocol-v2 `typed_profile` instrumentation using ONNX Runtime profiling and actual emitted events. It captures node/op/provider metadata when present, aggregates duration in microseconds, invocation count, total and average time, preserves unmatched/non-operator event information, supports warmup/iterations and typed inputs, and exports structured JSON.
+- Rust CLI/Tauri paths associate profiles with model/experiment/candidate, persist and reload them in additive SQLite schema v5, and leave normal benchmark sessions uninstrumented. Graph Explorer supports hotspot ordering/filtering, latency heatmap, node details, unmatched/fused events and profile comparison warnings for uncertain identity matches.
+- Real native profile tests, Rust persistence/CLI tests and frontend component tests pass. Manual packaged desktop profiling and large-graph responsiveness were not verified. Profiling duration is instrumentation-dependent and is not official latency evidence or exact end-to-end latency.
+
+### Verification on this source state
+
+- `cargo xtask test` passed after rebuilding the native worker: Rust formatting and warning-denied Clippy; root Rust suites (33 Autopilot, 63 core, 21 CLI integration, 2 CLI unit, 7 xtask); desktop Rust suite (9); frontend typecheck/Vitest (14) and production build; native CTest (21/21); Python worker tests (27/27). The test run showed two frontend lint warnings for unnecessarily escaped parentheses; those were fixed, `npm --prefix apps/desktop run lint` passed with no warnings, and both root and desktop `cargo fmt --check` plus `git diff --check` passed.
+- Real end-to-end tests include image-folder static quantization + Autopilot, image-manifest inference through actual ORT, one-million-row CSV Autopilot through actual ORT, native operator profiling, and profile persistence/reload.
+- **Release package verification is pending.** Clean-source package and `cargo xtask verify`, locked offline release builds, packaged executable hash, and final cross-phase smoke remain to be run. A packaged interactive desktop flow is not claimed.
+
+**Next:** rerun lint after the warning cleanup; finish docs, locked release builds, and release package/manifest verification. Report GUI workflow as unverified if desktop window automation remains unavailable.
+
 ## Typed tensor inference v2 implementation (2026-10-10)
 
 - Added a protocol-v2 `typed_infer` operation to the C++ ONNX Runtime worker; v1 requests and operations remain version 1. V2 accepts ordered named float32, float16, float64, int32, int64, uint8, int8, and bool inputs; validates names/order, dtype, rank, fixed dimensions, data length, integer ranges, layout labels, finite floating values, and bounded allocations; and returns all tensor outputs with metadata and values. ONNX Runtime resolves symbolic batch dimensions at execution time.

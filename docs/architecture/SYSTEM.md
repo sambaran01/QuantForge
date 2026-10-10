@@ -27,7 +27,11 @@ The core `worker` module provides bounded stdin/stdout/stderr handling, exit-cod
 
 ## Image dataset integration
 
-The initial raw-image ingestion slice reuses the typed dataset manifest and existing evaluation path. Python decodes JPEG/PNG image-folder or CSV-manifest samples, applies explicit preprocessing and writes hash-bound typed sample tensors. This remains materialized and inherits the existing 100,000-row / 512-MiB ceiling. Out-of-core dataset processing and ONNX Runtime operator profiling are not implemented yet.
+Raw-image ingestion reuses typed manifests and the existing evaluator. Python decodes JPEG/PNG folder or CSV-manifest samples, applies explicit preprocessing and writes hash-bound typed sample tensors. A compatible float32 CNN fixture has verified image-based static QDQ calibration and Autopilot candidate evaluation. This remains materialized and inherits the image path's 100,000-sample/512-MiB ceiling.
+
+The schema-v3 out-of-core path currently supports numeric CSV, one dynamic-batch float32 input and float32 rank-two classification scores. It emits compact feature/label files and uses bounded native batch reads with incremental metrics in a single ONNX Runtime session. See `../datasets/STREAMING.md` for exact limits and measured scope. It does not yet stream Parquet, NPY, NPZ, image, multi-input or mixed-dtype datasets.
+
+Operator profiling runs in a separate instrumented `typed_profile` session, persists actual ONNX Runtime events in SQLite schema v5, and exposes summaries/heatmaps in Graph Explorer. Profile time is distinct from uninstrumented benchmark latency; optimized/fused event identities may not map to original graph nodes. See `../engineering/PROFILING.md`.
 
 ## Cross-platform distribution
 
