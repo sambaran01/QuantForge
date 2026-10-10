@@ -101,6 +101,73 @@ describe("QuantForge desktop navigation", () => {
     expect(screen.getByText(/experiment run-progress-test/)).toBeTruthy();
   });
 
+  it("prepares a custom CSV classification dataset and passes its generated contracts to Autopilot", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "hardware_profile") return Promise.resolve({ logical_processors: 8 });
+      if (command === "list_experiments") return Promise.resolve([]);
+      if (command === "inspect_dataset") return Promise.resolve({ format: "csv", row_count: 12, columns: [{ name: "f0", dtype: "float64" }, { name: "f1", dtype: "float64" }, { name: "label", dtype: "int64" }] });
+      if (command === "prepare_dataset") return Promise.resolve({ prepared_directory: "C:\\experiments\\dataset-inputs", sample_count: 12, calibration_count: 9, evaluation_count: 3 });
+      if (command === "run_optimization") return Promise.resolve({ experiment_id: "custom-data-run", experiment_status: "succeeded" });
+      return Promise.resolve({});
+    });
+    openMock.mockResolvedValueOnce("C:\\models\\model.onnx").mockResolvedValueOnce("C:\\experiments").mockResolvedValueOnce("C:\\datasets\\classes.csv");
+    render(<App />);
+    const navigation = within(screen.getByRole("navigation", { name: "Main navigation" }));
+    await user.click(navigation.getByRole("button", { name: /Autopilot/ }));
+    await user.click(screen.getByRole("button", { name: "Browse ONNX model" }));
+    await user.click(screen.getByRole("button", { name: "Browse Experiment output folder" }));
+    await user.click(screen.getByRole("button", { name: "Browse Dataset file" }));
+    expect(await screen.findByText("CSV · 12 rows")).toBeTruthy();
+    await user.clear(screen.getByRole("textbox", { name: "Ordered feature columns" }));
+    await user.type(screen.getByRole("textbox", { name: "Ordered feature columns" }), "f0, f1");
+    await user.type(screen.getByRole("textbox", { name: "Target column" }), "label");
+    await user.click(screen.getByRole("button", { name: "Prepare split for Autopilot" }));
+    expect(await screen.findByText(/Prepared 12 samples: 9 calibration, 3 held-out/)).toBeTruthy();
+    const preparation = invokeMock.mock.calls.find(([command]) => command === "prepare_dataset");
+    expect(preparation?.[1]).toMatchObject({
+      sourcePath: "C:\\datasets\\classes.csv",
+      modelPath: "C:\\models\\model.onnx",
+      settings: { feature_columns: ["f0", "f1"], target_column: "label", seed: 42, validation_fraction: 0.2, preprocessing: { kind: "none" } },
+    });
+    await user.click(screen.getByRole("button", { name: "Start Autopilot" }));
+    const optimization = invokeMock.mock.calls.find(([command]) => command === "run_optimization");
+    expect(optimization?.[1].request).toMatchObject({
+      dataset: "C:\\experiments\\dataset-inputs",
+      calibration: "C:\\experiments\\dataset-inputs\\calibration-contract.json",
+      validation: "C:\\experiments\\dataset-inputs\\validation-manifest.json",
+      preprocess: "C:\\experiments\\dataset-inputs\\input-contract.json",
+    });
+  });
+
+  it("saves and reloads an explicit dataset mapping on this device", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "hardware_profile") return Promise.resolve({ logical_processors: 8 });
+      if (command === "list_experiments") return Promise.resolve([]);
+      if (command === "inspect_dataset") return Promise.resolve({ format: "csv", row_count: 12, columns: [{ name: "f0", dtype: "float64" }, { name: "f1", dtype: "float64" }, { name: "f2", dtype: "float64" }, { name: "class", dtype: "int64" }] });
+      return Promise.resolve({});
+    });
+    openMock.mockResolvedValueOnce("C:\\datasets\\reusable.csv");
+    const first = render(<App />);
+    const navigation = within(screen.getByRole("navigation", { name: "Main navigation" }));
+    await user.click(navigation.getByRole("button", { name: /Autopilot/ }));
+    await user.click(screen.getByRole("button", { name: "Browse Dataset file" }));
+    await user.type(screen.getByRole("textbox", { name: "Configuration name" }), "Reusable table");
+    await user.type(screen.getByRole("textbox", { name: "Ordered feature columns" }), "f2, f0, f1");
+    await user.type(screen.getByRole("textbox", { name: "Target column" }), "class");
+    await user.click(screen.getByRole("button", { name: "Save dataset configuration" }));
+    expect(JSON.parse(localStorage.getItem("qf-dataset-configurations") ?? "[]")).toMatchObject([{ name: "Reusable table", source: "C:\\datasets\\reusable.csv", settings: { feature_columns: ["f2", "f0", "f1"], target_column: "class" } }]);
+
+    first.unmount();
+    render(<App />);
+    await user.click(within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("button", { name: /Autopilot/ }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Saved dataset configuration" }), "Reusable table");
+    expect(await screen.findByDisplayValue("f2, f0, f1")).toBeTruthy();
+    expect(screen.getByDisplayValue("class")).toBeTruthy();
+    expect(screen.getByText("Loaded saved dataset configuration “Reusable table”.")).toBeTruthy();
+  });
+
   it("invokes the backend model export for the persisted selected experiment", async () => {
     const user = userEvent.setup();
     const report = {

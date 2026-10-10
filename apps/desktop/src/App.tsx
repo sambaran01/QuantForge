@@ -38,6 +38,13 @@ type OptimizationProgress = {
   status: string; elapsed_ms: number; experiment_id?: string | null;
   candidate_id?: string | null; candidate_stage?: string | null;
 };
+type SavedDatasetConfiguration = { name: string; source: string; labels: string; settings: Record<string, unknown> };
+const readDatasetConfigurations = (): SavedDatasetConfiguration[] => {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem("qf-dataset-configurations") ?? "[]");
+    return Array.isArray(value) ? value.filter((item): item is SavedDatasetConfiguration => item != null && typeof item === "object" && typeof item.name === "string" && typeof item.source === "string" && typeof item.settings === "object") : [];
+  } catch { return []; }
+};
 const navigation: { name: View; icon: typeof LayoutDashboard; caption: string }[] = [
   { name: "Overview", icon: LayoutDashboard, caption: "Workspace" },
   { name: "Models", icon: FileBox, caption: "Library" },
@@ -68,6 +75,22 @@ export default function App() {
   const [modelInspection, setModelInspection] = useState<Record<string, unknown> | null>(null);
   const [modelGraph, setModelGraph] = useState<GraphInspection | null>(null);
   const [graphBusy, setGraphBusy] = useState(false);
+  const [datasetSource, setDatasetSource] = useState("");
+  const [datasetLabels, setDatasetLabels] = useState("");
+  const [datasetPreview, setDatasetPreview] = useState<Record<string, unknown> | null>(null);
+  const [datasetFeatureColumns, setDatasetFeatureColumns] = useState("");
+  const [datasetTarget, setDatasetTarget] = useState("");
+  const [datasetFeatureArray, setDatasetFeatureArray] = useState("");
+  const [datasetLabelArray, setDatasetLabelArray] = useState("");
+  const [datasetLabelMapping, setDatasetLabelMapping] = useState("{}");
+  const [datasetPreprocessing, setDatasetPreprocessing] = useState("none");
+  const [datasetMissingPolicy, setDatasetMissingPolicy] = useState("reject");
+  const [datasetImputeValue, setDatasetImputeValue] = useState("0");
+  const [datasetSeed, setDatasetSeed] = useState("42");
+  const [datasetValidationFraction, setDatasetValidationFraction] = useState("0.2");
+  const [datasetConfigName, setDatasetConfigName] = useState("");
+  const [savedDatasetConfigurations, setSavedDatasetConfigurations] = useState<SavedDatasetConfiguration[]>(readDatasetConfigurations);
+  const [datasetBusy, setDatasetBusy] = useState(false);
   const [request, setRequest] = useState<OptimizationRequest>(emptyRequest);
   const [running, setRunning] = useState(false);
   const [progress, setProgress] = useState<OptimizationProgress | null>(null);
@@ -91,6 +114,7 @@ export default function App() {
   }, [workspace]);
   useEffect(() => { void refresh(); }, [refresh]);
   useEffect(() => { localStorage.setItem("qf-workspace", workspace); }, [workspace]);
+  useEffect(() => { localStorage.setItem("qf-dataset-configurations", JSON.stringify(savedDatasetConfigurations)); }, [savedDatasetConfigurations]);
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
@@ -125,6 +149,103 @@ export default function App() {
       setModelGraph(envelope.result); setNotice("ONNX graph metadata was extracted from the model protobuf.");
     } catch (cause) { setError(String(cause)); }
     finally { setGraphBusy(false); }
+  };
+  const datasetSettings = () => {
+    const seed = Number(datasetSeed);
+    const validationFraction = Number(datasetValidationFraction);
+    if (!Number.isInteger(seed) || seed < 0 || seed > 0xffffffff) throw new Error("Split seed must be a uint32 integer.");
+    if (!Number.isFinite(validationFraction) || validationFraction < 0.05 || validationFraction > 0.5) throw new Error("Held-out fraction must be between 0.05 and 0.5.");
+    const settings: Record<string, unknown> = { seed, validation_fraction: validationFraction, preprocessing: { kind: datasetPreprocessing }, missing_value_policy: datasetMissingPolicy };
+    if (datasetMissingPolicy === "impute") {
+      const value = Number(datasetImputeValue);
+      if (!Number.isFinite(value)) throw new Error("Missing-value imputation requires a finite numeric value.");
+      settings.impute_value = value;
+    }
+    if (/\.csv$/i.test(datasetSource) || /\.parquet$/i.test(datasetSource)) {
+      settings.feature_columns = datasetFeatureColumns.split(",").map((name) => name.trim()).filter(Boolean);
+      settings.target_column = datasetTarget.trim();
+    }
+    if (/\.npz$/i.test(datasetSource)) {
+      settings.feature_array = datasetFeatureArray.trim();
+      settings.label_array = datasetLabelArray.trim();
+    }
+    try { settings.label_mapping = JSON.parse(datasetLabelMapping); }
+    catch { throw new Error("Class label mapping must be valid JSON."); }
+    return settings;
+  };
+  const saveDatasetConfiguration = () => {
+    const name = datasetConfigName.trim();
+    if (!name || !datasetSource || !datasetPreview) { setError("Inspect a dataset and enter a name before saving its configuration."); return; }
+    try {
+      const configuration = { name, source: datasetSource, labels: datasetLabels, settings: datasetSettings() };
+      const next = [...savedDatasetConfigurations.filter((item) => item.name !== name), configuration].sort((left, right) => left.name.localeCompare(right.name));
+      setSavedDatasetConfigurations(next); setNotice(`Saved dataset configuration “${name}” on this device.`); setError("");
+    } catch (cause) { setError(String(cause)); }
+  };
+  const loadDatasetConfiguration = async (name: string) => {
+    const configuration = savedDatasetConfigurations.find((item) => item.name === name);
+    if (!configuration) return;
+    const settings = configuration.settings;
+    const preprocessing = settings.preprocessing as { kind?: string } | undefined;
+    setDatasetSource(configuration.source); setDatasetLabels(configuration.labels); setDatasetConfigName(configuration.name);
+    setDatasetFeatureColumns(Array.isArray(settings.feature_columns) ? settings.feature_columns.join(", ") : "");
+    setDatasetTarget(typeof settings.target_column === "string" ? settings.target_column : "");
+    setDatasetFeatureArray(typeof settings.feature_array === "string" ? settings.feature_array : "");
+    setDatasetLabelArray(typeof settings.label_array === "string" ? settings.label_array : "");
+    setDatasetLabelMapping(JSON.stringify(settings.label_mapping ?? {}));
+    setDatasetPreprocessing(typeof preprocessing?.kind === "string" ? preprocessing.kind : "none");
+    setDatasetMissingPolicy(typeof settings.missing_value_policy === "string" ? settings.missing_value_policy : "reject");
+    setDatasetImputeValue(String(settings.impute_value ?? "0"));
+    setDatasetSeed(String(settings.seed ?? 42)); setDatasetValidationFraction(String(settings.validation_fraction ?? 0.2));
+    setDatasetBusy(true); setDatasetPreview(null); setError("");
+    try {
+      const inspectSettings = /\.npz$/i.test(configuration.source) ? { feature_array: settings.feature_array ?? "", label_array: settings.label_array ?? "" } : {};
+      const preview = await invoke<Record<string, unknown>>("inspect_dataset", { sourcePath: configuration.source, labelsPath: configuration.labels || null, settings: inspectSettings });
+      setDatasetPreview(preview); setNotice(`Loaded saved dataset configuration “${name}”.`);
+    } catch (cause) { setError(String(cause)); }
+    finally { setDatasetBusy(false); }
+  };
+  const importDataset = async () => {
+    const source = await choosePath({ multiple: false, title: "Choose classification dataset", filters: [{ name: "Supported datasets", extensions: ["csv", "parquet", "npy", "npz"] }] });
+    if (!source) return;
+    setDatasetSource(source); setDatasetPreview(null); setError(""); setDatasetBusy(true);
+    try {
+      let labelsPath = datasetLabels;
+      if (/\.npy$/i.test(source) && !labelsPath) {
+        labelsPath = await choosePath({ multiple: false, title: "Choose the matching NPY labels array", filters: [{ name: "NumPy array", extensions: ["npy"] }] });
+        if (!labelsPath) throw new Error("An explicit labels NPY file is required for feature NPY input.");
+        setDatasetLabels(labelsPath);
+      }
+      const settings = /\.npz$/i.test(source) ? { feature_array: datasetFeatureArray, label_array: datasetLabelArray } : {};
+      const result = await invoke<Record<string, unknown>>("inspect_dataset", { sourcePath: source, labelsPath: labelsPath || null, settings });
+      setDatasetPreview(result);
+      if (/\.csv$/i.test(source) || /\.parquet$/i.test(source)) setDatasetFeatureColumns("");
+      setNotice(`Dataset schema read from ${String(result.format)} (${String(result.row_count)} rows).`);
+    } catch (cause) { setError(String(cause)); }
+    finally { setDatasetBusy(false); }
+  };
+  const inspectSelectedDataset = async () => {
+    if (!datasetSource) return;
+    setDatasetBusy(true); setError("");
+    try {
+      const settings = /\.npz$/i.test(datasetSource) ? { feature_array: datasetFeatureArray, label_array: datasetLabelArray } : {};
+      const result = await invoke<Record<string, unknown>>("inspect_dataset", { sourcePath: datasetSource, labelsPath: datasetLabels || null, settings });
+      setDatasetPreview(result); setNotice(`Dataset schema read from ${String(result.format)} (${String(result.row_count)} rows).`);
+    } catch (cause) { setError(String(cause)); }
+    finally { setDatasetBusy(false); }
+  };
+  const prepareCustomDataset = async () => {
+    if (!datasetSource || !request.model || !request.output) { setError("Select a dataset, ONNX model, and experiment output folder first."); return; }
+    setDatasetBusy(true); setError(""); setNotice("");
+    try {
+      const prepared = await invoke<{ prepared_directory: string; sample_count: number; calibration_count: number; evaluation_count: number; input_shape?: number[] }>("prepare_dataset", {
+        sourcePath: datasetSource, modelPath: request.model, labelsPath: datasetLabels || null, outputPath: request.output, settings: datasetSettings(),
+      });
+      const root = prepared.prepared_directory;
+      setRequest((current) => ({ ...current, dataset: root, calibration: `${root}\\calibration-contract.json`, validation: `${root}\\validation-manifest.json`, preprocess: `${root}\\input-contract.json` }));
+      setNotice(`Prepared ${prepared.sample_count} samples: ${prepared.calibration_count} calibration, ${prepared.evaluation_count} held-out${prepared.input_shape ? ` · model input [${prepared.input_shape.join(", ")}]` : ""}. Input paths and split evidence are ready for Autopilot.`);
+    } catch (cause) { setError(String(cause)); }
+    finally { setDatasetBusy(false); }
   };
   const run = async () => {
     let optimizerCompleted = false;
@@ -213,6 +334,7 @@ export default function App() {
       setNotice(`Selected model exported to ${result.path} · ${result.artifact_bytes} bytes · SHA-256 ${result.sha256}`);
     } catch (cause) { setError(String(cause)); }
   };
+  const datasetSetup = <div className="dataset-setup"><div className="panel-title"><div><h3>Custom classification dataset</h3><p>CSV, Parquet, NPY, and NPZ with explicit mappings and deterministic split evidence.</p></div><Database size={16} /></div><div className="two-fields"><label className="field"><span>Configuration name</span><input value={datasetConfigName} onChange={(event) => setDatasetConfigName(event.target.value)} placeholder="My image classifier" /></label><label className="field"><span>Saved configurations</span><select aria-label="Saved dataset configuration" value="" onChange={(event) => void loadDatasetConfiguration(event.target.value)}><option value="">Load saved mapping</option>{savedDatasetConfigurations.map((item) => <option key={item.name} value={item.name}>{item.name}</option>)}</select></label></div><button type="button" className="pill secondary" disabled={!datasetPreview || !datasetConfigName.trim()} onClick={saveDatasetConfiguration}>Save dataset configuration</button><PathField label="Dataset file" value={datasetSource} onBrowse={() => void importDataset()} /><div className="form-actions"><button type="button" className="pill secondary" disabled={!datasetSource || datasetBusy} onClick={() => void inspectSelectedDataset()}>{datasetBusy ? <LoaderCircle className="spin" size={14} /> : <Search size={14} />} Inspect dataset</button></div>{datasetPreview && <div className="dataset-preview" role="status"><b>{String(datasetPreview.format).toUpperCase()} · {String(datasetPreview.row_count)} rows</b><span>{(Array.isArray(datasetPreview.columns) ? datasetPreview.columns as { name: string; dtype?: string }[] : []).map((column) => `${column.name} (${column.dtype ?? "array"})`).join(" · ")}</span></div>}{(/\.csv$/i.test(datasetSource) || /\.parquet$/i.test(datasetSource)) && <><label className="field"><span>Ordered feature columns</span><input value={datasetFeatureColumns} onChange={(event) => setDatasetFeatureColumns(event.target.value)} placeholder="feature_a, feature_b, feature_c" /></label><label className="field"><span>Target column</span><input value={datasetTarget} onChange={(event) => setDatasetTarget(event.target.value)} placeholder="label" /></label></>}{/\.npy$/i.test(datasetSource) && <PathField label="Labels NPY" value={datasetLabels} onBrowse={async () => setDatasetLabels(await choosePath({ multiple: false, filters: [{ name: "NumPy labels", extensions: ["npy"] }] }))} />}{/\.npz$/i.test(datasetSource) && <div className="two-fields"><label className="field"><span>Feature array key</span><input value={datasetFeatureArray} onChange={(event) => setDatasetFeatureArray(event.target.value)} /></label><label className="field"><span>Label array key</span><input value={datasetLabelArray} onChange={(event) => setDatasetLabelArray(event.target.value)} /></label></div>}{datasetPreview && <><label className="field"><span>String class mapping · JSON</span><input value={datasetLabelMapping} onChange={(event) => setDatasetLabelMapping(event.target.value)} aria-label="String class label mapping JSON" /></label><label className="field"><span>Preprocessing</span><select value={datasetPreprocessing} onChange={(event) => setDatasetPreprocessing(event.target.value)}><option value="none">None</option><option value="standardize">Standardize using calibration partition</option><option value="min_max">Min-max using calibration partition</option></select></label><div className="two-fields"><label className="field"><span>Missing feature values</span><select value={datasetMissingPolicy} onChange={(event) => setDatasetMissingPolicy(event.target.value)}><option value="reject">Reject missing values</option><option value="impute">Impute with a constant</option></select></label>{datasetMissingPolicy === "impute" && <label className="field"><span>Imputation constant</span><input type="number" value={datasetImputeValue} onChange={(event) => setDatasetImputeValue(event.target.value)} /></label>}</div><button type="button" className="pill secondary" disabled={datasetBusy || !datasetSource || !request.model || !request.output || (/\.csv$|\.parquet$/i.test(datasetSource) && (!datasetTarget.trim() || !datasetFeatureColumns.trim()))} onClick={() => void prepareCustomDataset()}>{datasetBusy ? <LoaderCircle className="spin" size={14} /> : <Check size={14} />} Prepare split for Autopilot</button><small>Seed 42 · 20% held out · sample hashes are checked for overlap.</small></>}</div>;
   const filteredExperiments = useMemo(() => experiments.filter((row) => row.id.toLowerCase().includes(search.toLowerCase())), [experiments, search]);
   const updateRequest = (key: keyof OptimizationRequest, value: string | number | boolean) => setRequest((current) => ({ ...current, [key]: value }));
 
@@ -233,7 +355,7 @@ export default function App() {
         {notice && <div role="status" className="alert success"><Check size={16} /><span>{notice}</span><button type="button" onClick={() => setNotice("")} aria-label="Dismiss message"><X size={15} /></button></div>}
         {view === "Overview" && <Overview hardware={hardware} experiments={filteredExperiments} search={search} setSearch={setSearch} onNavigate={setView} onOpenExperiment={(id) => { void loadReport(id); setView("Reports"); }} onChooseWorkspace={() => void pickWorkspace()} />}
         {view === "Models" && <section><PageHeading eyebrow="MODEL LIBRARY" title="Models" detail="Inspect model inputs and explore the real ONNX computation graph." /><div className="panel model-import"><div className="import-icon"><FileBox size={24} /></div><div className="import-copy"><h3>{selectedModel ? selectedModel.split(/[\\/]/).at(-1) : "Import an ONNX model"}</h3><p>{selectedModel || "Select a local .onnx file. Model contents stay on this machine."}</p></div><button type="button" className="pill secondary" onClick={async () => { const path = await choosePath({ multiple: false, title: "Import ONNX model", filters: [{ name: "ONNX model", extensions: ["onnx"] }] }); if (path) { setSelectedModel(path); setModelInspection(null); setModelGraph(null); } }}><FilePlus2 size={15} /> Browse</button><button type="button" className="pill secondary" disabled={!selectedModel || busy || graphBusy} onClick={() => void inspect()}>{busy ? <LoaderCircle className="spin" size={15} /> : <ShieldCheck size={15} />} Validate model</button><button type="button" className="pill primary" disabled={!selectedModel || graphBusy} onClick={() => void inspectGraph()}>{graphBusy ? <LoaderCircle className="spin" size={15} /> : <Radar size={15} />} Explore graph</button></div>{modelInspection && <JsonPanel title="ONNX Runtime inspection" value={modelInspection} />}{modelGraph && <GraphExplorer graph={modelGraph} />}</section>}
-        {view === "Autopilot" && <section><PageHeading eyebrow="DETERMINISTIC SEARCH" title="Autopilot" detail="Run the production optimizer against a held-out dataset and a separate calibration contract." /><div className="autopilot-layout"><div className="panel form-panel"><div className="panel-title"><div><h3>Experiment inputs</h3><p>All paths are passed as separate arguments to the local CLI.</p></div><Settings2 size={17} /></div><label className="autopilot-toggle"><input type="checkbox" checked={request.autopilot} onChange={(event) => updateRequest("autopilot", event.target.checked)} /><span><b>Deterministic Autopilot search</b><small>Explore the configured candidate and CPU runtime grid.</small></span></label><PathField label="ONNX model" value={request.model} onBrowse={async () => updateRequest("model", await choosePath({ multiple: false, filters: [{ name: "ONNX model", extensions: ["onnx"] }] }))} /><PathField label="Dataset root or CSV" value={request.dataset} onBrowse={async () => updateRequest("dataset", await choosePath({ directory: true, multiple: false, title: "Choose dataset folder" }))} /><button type="button" className="csv-picker" onClick={async () => { const path = await choosePath({ multiple: false, title: "Choose validation CSV", filters: [{ name: "CSV dataset", extensions: ["csv"] }] }); if (path) updateRequest("dataset", path); }}>Choose a pinned-adapter CSV instead</button><div className="two-fields"><PathField label="Calibration contract" value={request.calibration} onBrowse={async () => updateRequest("calibration", await choosePath({ multiple: false, filters: [{ name: "JSON contract", extensions: ["json"] }] }))} /><PathField label="Held-out manifest" value={request.validation} onBrowse={async () => updateRequest("validation", await choosePath({ multiple: false, title: "Choose held-out manifest", filters: [{ name: "JSON manifest", extensions: ["json"] }] }))} /></div><PathField label="Input / preprocessing contract" value={request.preprocess} onBrowse={async () => updateRequest("preprocess", await choosePath({ multiple: false, filters: [{ name: "JSON contract", extensions: ["json"] }] }))} /><PathField label="Experiment output folder" value={request.output} onBrowse={async () => updateRequest("output", await choosePath({ directory: true, multiple: false, title: "Choose experiment output folder" }))} /><div className="two-fields"><label className="field"><span>Candidate families</span><input value={request.candidates} onChange={(e) => updateRequest("candidates", e.target.value)} /></label><label className="field"><span>Candidate budget</span><input type="number" min={1} max={40} value={request.max_candidates} onChange={(e) => updateRequest("max_candidates", Number(e.target.value))} /></label></div><div className="two-fields"><label className="field"><span>Maximum accuracy loss</span><input value={request.max_accuracy_loss} onChange={(e) => updateRequest("max_accuracy_loss", e.target.value)} /></label><label className="field"><span>Maximum artifact size</span><input value={request.max_size} onChange={(e) => updateRequest("max_size", e.target.value)} /></label></div><div className="two-fields"><label className="field"><span>Experiment time budget</span><input value={request.time_budget} onChange={(e) => updateRequest("time_budget", e.target.value)} /></label><label className="field"><span>Candidate timeout</span><input value={request.candidate_timeout} onChange={(e) => updateRequest("candidate_timeout", e.target.value)} /></label></div><div className="form-footnote"><ShieldCheck size={14} /> Absolute percentage-point tolerance · measured median latency objective</div><div className="form-actions"><button type="button" className="pill primary large" disabled={running || !request.model || !request.dataset || !request.calibration || !request.validation || !request.preprocess || !request.output} onClick={() => void run()}>{running ? <><LoaderCircle className="spin" size={16} /> Running experiment</> : <><Play size={15} fill="currentColor" /> Start {request.autopilot ? "Autopilot" : "optimization"}</>}</button>{running && <button type="button" className="pill danger" onClick={() => void cancel()}><Square size={13} fill="currentColor" /> Cancel</button>}</div>{(running || progress) && <p className="progress-copy" role="status">{progress ? `Optimizer ${progress.status} · elapsed ${fmtElapsed(progress.elapsed_ms)}${progress.experiment_id ? ` · experiment ${progress.experiment_id}` : ""}${progress.candidate_id ? ` · ${progress.candidate_id}${progress.candidate_stage ? `: ${progress.candidate_stage}` : ""}` : ""}` : "Preparing local optimizer…"}</p>}</div><div className="panel search-panel"><div className="radar-art"><div className="radar-ring ring-one" /><div className="radar-ring ring-two" /><div className="radar-center"><Radar size={25} /></div><i className="radar-point point-a" /><i className="radar-point point-b" /></div><div className="search-note"><span className="eyebrow">SUPPORTED SEARCH SPACE</span><p>FP32 baseline</p><p>Static INT8 · QDQ</p><p>Dynamic INT8</p><p>Graph levels · CPU thread profiles</p><div className="divider" /><small>One candidate is benchmarked at a time. Unsupported candidates remain visible and cannot be selected.</small></div></div></div></section>}
+        {view === "Autopilot" && <section><PageHeading eyebrow="DETERMINISTIC SEARCH" title="Autopilot" detail="Run the production optimizer against a held-out dataset and a separate calibration contract." /><div className="autopilot-layout"><div className="panel form-panel"><div className="panel-title"><div><h3>Experiment inputs</h3><p>All paths are passed as separate arguments to the local CLI.</p></div><Settings2 size={17} /></div>{datasetSetup}<label className="autopilot-toggle"><input type="checkbox" checked={request.autopilot} onChange={(event) => updateRequest("autopilot", event.target.checked)} /><span><b>Deterministic Autopilot search</b><small>Explore the configured candidate and CPU runtime grid.</small></span></label><PathField label="ONNX model" value={request.model} onBrowse={async () => updateRequest("model", await choosePath({ multiple: false, filters: [{ name: "ONNX model", extensions: ["onnx"] }] }))} /><PathField label="Dataset root or CSV" value={request.dataset} onBrowse={async () => updateRequest("dataset", await choosePath({ directory: true, multiple: false, title: "Choose dataset folder" }))} /><button type="button" className="csv-picker" onClick={async () => { const path = await choosePath({ multiple: false, title: "Choose validation CSV", filters: [{ name: "CSV dataset", extensions: ["csv"] }] }); if (path) updateRequest("dataset", path); }}>Choose a pinned-adapter CSV instead</button><div className="two-fields"><PathField label="Calibration contract" value={request.calibration} onBrowse={async () => updateRequest("calibration", await choosePath({ multiple: false, filters: [{ name: "JSON contract", extensions: ["json"] }] }))} /><PathField label="Held-out manifest" value={request.validation} onBrowse={async () => updateRequest("validation", await choosePath({ multiple: false, title: "Choose held-out manifest", filters: [{ name: "JSON manifest", extensions: ["json"] }] }))} /></div><PathField label="Input / preprocessing contract" value={request.preprocess} onBrowse={async () => updateRequest("preprocess", await choosePath({ multiple: false, filters: [{ name: "JSON contract", extensions: ["json"] }] }))} /><PathField label="Experiment output folder" value={request.output} onBrowse={async () => updateRequest("output", await choosePath({ directory: true, multiple: false, title: "Choose experiment output folder" }))} /><div className="two-fields"><label className="field"><span>Candidate families</span><input value={request.candidates} onChange={(e) => updateRequest("candidates", e.target.value)} /></label><label className="field"><span>Candidate budget</span><input type="number" min={1} max={40} value={request.max_candidates} onChange={(e) => updateRequest("max_candidates", Number(e.target.value))} /></label></div><div className="two-fields"><label className="field"><span>Maximum accuracy loss</span><input value={request.max_accuracy_loss} onChange={(e) => updateRequest("max_accuracy_loss", e.target.value)} /></label><label className="field"><span>Maximum artifact size</span><input value={request.max_size} onChange={(e) => updateRequest("max_size", e.target.value)} /></label></div><div className="two-fields"><label className="field"><span>Experiment time budget</span><input value={request.time_budget} onChange={(e) => updateRequest("time_budget", e.target.value)} /></label><label className="field"><span>Candidate timeout</span><input value={request.candidate_timeout} onChange={(e) => updateRequest("candidate_timeout", e.target.value)} /></label></div><div className="form-footnote"><ShieldCheck size={14} /> Absolute percentage-point tolerance · measured median latency objective</div><div className="form-actions"><button type="button" className="pill primary large" disabled={running || !request.model || !request.dataset || !request.calibration || !request.validation || !request.preprocess || !request.output} onClick={() => void run()}>{running ? <><LoaderCircle className="spin" size={16} /> Running experiment</> : <><Play size={15} fill="currentColor" /> Start {request.autopilot ? "Autopilot" : "optimization"}</>}</button>{running && <button type="button" className="pill danger" onClick={() => void cancel()}><Square size={13} fill="currentColor" /> Cancel</button>}</div>{(running || progress) && <p className="progress-copy" role="status">{progress ? `Optimizer ${progress.status} · elapsed ${fmtElapsed(progress.elapsed_ms)}${progress.experiment_id ? ` · experiment ${progress.experiment_id}` : ""}${progress.candidate_id ? ` · ${progress.candidate_id}${progress.candidate_stage ? `: ${progress.candidate_stage}` : ""}` : ""}` : "Preparing local optimizer…"}</p>}</div><div className="panel search-panel"><div className="radar-art"><div className="radar-ring ring-one" /><div className="radar-ring ring-two" /><div className="radar-center"><Radar size={25} /></div><i className="radar-point point-a" /><i className="radar-point point-b" /></div><div className="search-note"><span className="eyebrow">SUPPORTED SEARCH SPACE</span><p>FP32 baseline</p><p>Static INT8 · QDQ</p><p>Dynamic INT8</p><p>Graph levels · CPU thread profiles</p><div className="divider" /><small>One candidate is benchmarked at a time. Unsupported candidates remain visible and cannot be selected.</small></div></div></div></section>}
         {view === "Benchmarks" && <section><PageHeading eyebrow="MEASUREMENTS" title="Benchmarks" detail="Compare persisted candidate results from a completed experiment." /><div className="toolbar"><label className="select-wrap"><Database size={15} /><select aria-label="Experiment" defaultValue="" onChange={(event) => void loadComparison(event.target.value)}><option value="" disabled>Select experiment</option>{experiments.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.status}</option>)}</select><ChevronDown size={14} /></label>{busy && <LoaderCircle className="spin muted" size={16} />}</div>{comparison ? <ComparisonTable comparison={comparison} /> : <EmptyState icon={Gauge} title="No comparison loaded" detail="Choose an experiment to inspect measured latency, accuracy, size, and feasibility." />}</section>}
         {view === "Reports" && <section><PageHeading eyebrow="REPRODUCIBILITY" title="Reports" detail="Open or export persisted experiment evidence and the selected feasible model." /><div className="toolbar"><label className="select-wrap"><FileBox size={15} /><select aria-label="Report experiment" defaultValue="" onChange={(event) => void loadReport(event.target.value)}><option value="" disabled>Select experiment</option>{experiments.map((item) => <option key={item.id} value={item.id}>{item.id} · {item.status}</option>)}</select><ChevronDown size={14} /></label><button type="button" className="pill secondary" disabled={!activeReport} onClick={() => void exportModel()}><ArrowDownToLine size={15} /> Export selected model</button><button type="button" className="pill secondary" disabled={!activeReport} onClick={() => void exportReport()}><ArrowDownToLine size={15} /> Export JSON</button></div>{activeReport ? <JsonPanel title="Experiment report · persisted evidence" value={activeReport} /> : <EmptyState icon={FilePlus2} title="No report selected" detail="Select an experiment with an optimization.json report or finish a run." />}</section>}
       </div>

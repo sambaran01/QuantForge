@@ -9,7 +9,7 @@ use serde_json::Value;
 use std::{
     collections::HashSet,
     fs::{self, OpenOptions},
-    io,
+    io::{self, Write},
     path::{Path, PathBuf},
     process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
@@ -216,6 +216,131 @@ async fn inspect_model_graph(app: tauri::AppHandle, model_path: String) -> Resul
     let model = canonical_file(&model_path, "ONNX model")?;
     let model_text = model.to_str().ok_or("model path must be valid Unicode")?;
     cli_json(&app, &["inspect", "--graph", "--model", model_text]).await
+}
+
+fn write_dataset_settings(app: &tauri::AppHandle, settings: &Value) -> Result<PathBuf, String> {
+    let bytes = serde_json::to_vec(settings)
+        .map_err(|error| format!("cannot encode dataset settings: {error}"))?;
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("cannot resolve application data directory: {error}"))?
+        .join("dataset-requests");
+    fs::create_dir_all(&directory)
+        .map_err(|error| format!("cannot create dataset request directory: {error}"))?;
+    let name = format!(
+        "request-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let path = directory.join(name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .map_err(|error| format!("cannot create dataset request file: {error}"))?;
+    if let Err(error) = file.write_all(&bytes) {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(format!("cannot write dataset settings: {error}"));
+    }
+    drop(file);
+    Ok(path)
+}
+
+#[tauri::command]
+async fn inspect_dataset(
+    app: tauri::AppHandle,
+    source_path: String,
+    labels_path: Option<String>,
+    settings: Value,
+) -> Result<Value, String> {
+    let source = canonical_file(&source_path, "dataset source")?;
+    let labels = labels_path
+        .map(|path| canonical_file(&path, "dataset labels"))
+        .transpose()?;
+    let config = write_dataset_settings(&app, &settings)?;
+    let mut arguments = vec![
+        "dataset".to_owned(),
+        "inspect".to_owned(),
+        "--source".to_owned(),
+        source.to_string_lossy().into_owned(),
+        "--config".to_owned(),
+        config.to_string_lossy().into_owned(),
+    ];
+    if let Some(labels) = labels {
+        arguments.extend(["--labels".to_owned(), labels.to_string_lossy().into_owned()]);
+    }
+    let refs = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+    let result = cli_json(&app, &refs).await;
+    let _ = fs::remove_file(config);
+    result
+}
+
+#[tauri::command]
+async fn prepare_dataset(
+    app: tauri::AppHandle,
+    source_path: String,
+    model_path: String,
+    labels_path: Option<String>,
+    output_path: String,
+    settings: Value,
+) -> Result<Value, String> {
+    let source = canonical_file(&source_path, "dataset source")?;
+    let model = canonical_file(&model_path, "ONNX model")?;
+    let labels = labels_path
+        .map(|path| canonical_file(&path, "dataset labels"))
+        .transpose()?;
+    let output_parent = PathBuf::from(output_path);
+    fs::create_dir_all(&output_parent)
+        .map_err(|error| format!("cannot create experiment output folder: {error}"))?;
+    let output_parent = output_parent
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve experiment output folder: {error}"))?;
+    let destination = output_parent.join("dataset-inputs");
+    if destination.exists() {
+        return Err("dataset-inputs already exists in this experiment folder; choose a new folder or remove that generated dataset configuration".into());
+    }
+    let config = write_dataset_settings(&app, &settings)?;
+    if let Err(error) = fs::create_dir(&destination) {
+        let _ = fs::remove_file(&config);
+        return Err(format!("cannot reserve dataset output directory: {error}"));
+    }
+    let mut arguments = vec![
+        "dataset".to_owned(),
+        "prepare".to_owned(),
+        "--source".to_owned(),
+        source.to_string_lossy().into_owned(),
+        "--model".to_owned(),
+        model.to_string_lossy().into_owned(),
+        "--config".to_owned(),
+        config.to_string_lossy().into_owned(),
+        "--output".to_owned(),
+        destination.to_string_lossy().into_owned(),
+    ];
+    if let Some(labels) = labels {
+        arguments.extend(["--labels".to_owned(), labels.to_string_lossy().into_owned()]);
+    }
+    let refs = arguments.iter().map(String::as_str).collect::<Vec<_>>();
+    let result = cli_json(&app, &refs).await;
+    let _ = fs::remove_file(config);
+    let mut result = match result {
+        Ok(result) => result,
+        Err(error) => {
+            let _ = fs::remove_dir_all(&destination);
+            return Err(error);
+        }
+    };
+    if let Some(object) = result.as_object_mut() {
+        object.insert(
+            "prepared_directory".into(),
+            Value::String(destination.to_string_lossy().into_owned()),
+        );
+    }
+    Ok(result)
 }
 
 #[tauri::command]
@@ -813,6 +938,8 @@ fn main() {
             hardware_profile,
             inspect_model,
             inspect_model_graph,
+            inspect_dataset,
+            prepare_dataset,
             list_experiments,
             compare_experiment,
             read_report,

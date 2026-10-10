@@ -107,6 +107,7 @@ fn main() -> ExitCode {
 Usage:
   quantforge --version
   quantforge inspect --model PATH [--worker PATH] [--graph] [--quantization-worker PATH] [--json]
+  quantforge dataset inspect --source PATH [--config JSON] [--labels PATH] [--worker PATH] [--json]
   quantforge dataset prepare --source PATH --model PATH --config JSON --output DIR [--labels PATH] [--worker PATH] [--json]
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
   quantforge evaluate candidate --model PATH --baseline-model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
