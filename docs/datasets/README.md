@@ -1,5 +1,7 @@
 # Evaluation datasets and model fixtures
 
+For raw JPEG/PNG classification sources, explicit preprocessing, path safety, quantization eligibility, and verified fixture scope, see [Image classification datasets](IMAGES.md).
+
 ## UCI Optical Recognition of Handwritten Digits
 
 The evaluation adapter uses the official UCI `optdigits.tes` held-out split (1,797 examples). The UCI page identifies the collection as CC BY 4.0 and cites E. Alpaydin and C. Kaynak (1998), *Optical Recognition of Handwritten Digits*, DOI [10.24432/C50P49](https://doi.org/10.24432/C50P49). Attribute the dataset to the authors and UCI Machine Learning Repository when redistributing it. The related `optdigits.tra` split is kept separate and is not read by the baseline evaluator.

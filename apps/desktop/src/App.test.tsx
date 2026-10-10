@@ -377,4 +377,61 @@ describe("QuantForge desktop navigation", () => {
     expect(await screen.findByText(/Optimizer cancelled/)).toBeTruthy();
     expect(await screen.findByText("Experiment cancelled. Completed evidence has been preserved.")).toBeTruthy();
   });
+
+  it("persists and restores an image manifest root and preprocessing in the Autopilot workflow", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation((command: string, args?: { settings?: Record<string, unknown> }) => {
+      if (command === "hardware_profile") return Promise.resolve({ logical_processors: 8 });
+      if (command === "list_experiments") return Promise.resolve([]);
+      if (command === "inspect_dataset") return Promise.resolve(args?.settings?.image_manifest
+        ? { format: "image_manifest", row_count: 8, classes: ["bright", "dark"], class_counts: { bright: 4, dark: 4 } }
+        : { format: "csv", row_count: 8, columns: [{ name: "image_path" }, { name: "label" }] });
+      if (command === "prepare_dataset") return Promise.resolve({ prepared_directory: "C:\\experiments\\image-inputs", sample_count: 8, calibration_count: 6, evaluation_count: 2 });
+      return Promise.resolve({});
+    });
+    openMock.mockResolvedValueOnce("C:\\datasets\\images.csv").mockResolvedValueOnce("C:\\datasets\\images");
+    const first = render(<App />);
+    await user.click(within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("button", { name: /Autopilot/ }));
+    await user.click(screen.getByRole("button", { name: "Browse Dataset file or image manifest" }));
+    await user.click(screen.getByRole("checkbox", { name: /CSV is an image path and label manifest/ }));
+    await user.click(screen.getByRole("button", { name: "Browse Image manifest image root (optional)" }));
+    await user.click(screen.getByRole("button", { name: "Inspect dataset" }));
+    expect(await screen.findByText("IMAGE_MANIFEST · 8 rows")).toBeTruthy();
+    await user.type(screen.getByRole("textbox", { name: "Configuration name" }), "Image manifest");
+    const contract = { schema_version: 2, inputs: [{ name: "pixels", element_type: "float32", shape: ["batch", 1, 4, 4], layout: "nchw", source: "image" }], outputs: [{ name: "scores", element_type: "float32", shape: ["batch", 2], layout: "nc" }], output_adapter: { kind: "scores", tensor: "scores", class_dimension: 1, labels: ["bright", "dark"], logits: true, top_k: 1 } };
+    fireEvent.change(screen.getByRole("textbox", { name: "Typed tensor mapping contract JSON" }), { target: { value: JSON.stringify(contract) } });
+    await user.click(screen.getByRole("button", { name: "Save dataset configuration" }));
+    expect(JSON.parse(localStorage.getItem("qf-dataset-configurations") ?? "[]")[0].settings).toMatchObject({ image_manifest: true, image_root: "C:\\datasets\\images", typed_contract: contract });
+    first.unmount();
+    render(<App />);
+    await user.click(within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("button", { name: /Autopilot/ }));
+    await user.selectOptions(screen.getByRole("combobox", { name: "Saved dataset configuration" }), "Image manifest");
+    expect(await screen.findByText("IMAGE_MANIFEST · 8 rows")).toBeTruthy();
+    const restoreInspect = invokeMock.mock.calls.filter(([command]) => command === "inspect_dataset").at(-1);
+    expect(restoreInspect?.[1].settings).toMatchObject({ image_manifest: true, image_root: "C:\\datasets\\images" });
+  });
+
+  it("requests cancellation while image dataset preparation is active", async () => {
+    const user = userEvent.setup();
+    let cancelPrepare: (() => void) | undefined;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "hardware_profile") return Promise.resolve({ logical_processors: 8 });
+      if (command === "list_experiments") return Promise.resolve([]);
+      if (command === "inspect_dataset") return Promise.resolve({ format: "image_folder", row_count: 8, classes: ["bright", "dark"], class_counts: { bright: 4, dark: 4 } });
+      if (command === "prepare_dataset") return new Promise((_resolve, reject) => { cancelPrepare = () => reject("image dataset preparation cancelled by user"); });
+      if (command === "cancel_dataset_preparation") { cancelPrepare?.(); return Promise.resolve(); }
+      return Promise.resolve({});
+    });
+    openMock.mockResolvedValueOnce("C:\\models\\image.onnx").mockResolvedValueOnce("C:\\experiments").mockResolvedValueOnce("C:\\datasets\\images");
+    render(<App />);
+    await user.click(within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("button", { name: /Autopilot/ }));
+    await user.click(screen.getByRole("button", { name: "Browse ONNX model" }));
+    await user.click(screen.getByRole("button", { name: "Browse Experiment output folder" }));
+    await user.click(screen.getByRole("button", { name: "Choose image folder" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "Typed tensor mapping contract JSON" }), { target: { value: JSON.stringify({ schema_version: 2, inputs: [{ name: "image", element_type: "float32", shape: ["batch", 3, 1, 1], layout: "nchw", source: "image" }], outputs: [{ name: "scores", element_type: "float32", shape: ["batch", 2], layout: "nc" }], output_adapter: { kind: "scores", tensor: "scores", class_dimension: 1, labels: [], logits: true, top_k: 1 } }) } });
+    await user.click(screen.getByRole("button", { name: "Prepare split for Autopilot" }));
+    await user.click(await screen.findByRole("button", { name: "Cancel dataset preparation" }));
+    expect(invokeMock.mock.calls.some(([command]) => command === "cancel_dataset_preparation")).toBe(true);
+    expect(await screen.findByRole("alert")).toBeTruthy();
+  });
 });

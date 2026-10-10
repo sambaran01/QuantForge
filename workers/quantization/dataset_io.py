@@ -99,7 +99,7 @@ def _image_files(root: Path) -> list[Path]:
         if not resolved.is_file():
             raise DatasetFailure("INVALID_INPUT", "image dataset entry is not a regular file")
         files.append(resolved)
-    return sorted(files, key=lambda path: path.relative_to(root).as_posix().casefold())
+    return sorted(files, key=lambda path: (path.relative_to(root).as_posix().casefold(), path.relative_to(root).as_posix()))
 
 
 def _image_source_digest(root: Path, files: list[Path]) -> tuple[str, int]:
@@ -116,7 +116,7 @@ def _image_source_digest(root: Path, files: list[Path]) -> tuple[str, int]:
 
 
 def _inspect_image_folder(root: Path) -> dict[str, Any]:
-    classes = sorted((path for path in root.iterdir() if path.is_dir()), key=lambda path: path.name.casefold())
+    classes = sorted((path for path in root.iterdir() if path.is_dir()), key=lambda path: (path.name.casefold(), path.name))
     if len(classes) < 2:
         raise DatasetFailure("INVALID_INPUT", "image folder must contain at least two class directories")
     files = _image_files(root)
@@ -164,7 +164,7 @@ def _inspect_image_manifest(manifest: Path, settings: dict[str, Any]) -> dict[st
     for image, _ in rows:
         image_hash, size = _hash_file(image); digest.update(image_hash.encode("ascii")); total += size
     return {"schema_version": 1, "format": "image_manifest", "source_path": str(manifest), "image_root": str(root),
-            "row_count": len(rows), "classes": sorted(labels, key=str.casefold), "class_counts": labels,
+            "row_count": len(rows), "classes": sorted(labels, key=lambda label: (label.casefold(), label)), "class_counts": labels,
             "sha256": digest.hexdigest(), "source_bytes": total,
             "preview": [{"path": str(image.relative_to(root)), "label": label} for image, label in rows[:8]]}
 
@@ -883,7 +883,7 @@ def _prepare_streaming_csv(source: Path, output_directory: str, model_path: str,
         raise DatasetFailure("INVALID_INPUT", f"cannot scan streaming CSV: {error}") from error
     if row_count < 2 or len(labels_seen) < 2:
         raise DatasetFailure("INVALID_INPUT", "stream CSV requires at least two rows and two classes")
-    classes = sorted(labels_seen, key=str.casefold)
+    classes = sorted(labels_seen, key=lambda label: (label.casefold(), label))
     label_map = {label: index for index, label in enumerate(classes)}
     if validation_count == 0 or validation_count == row_count:
         raise DatasetFailure("INVALID_INPUT", "deterministic streaming split did not produce both calibration and evaluation partitions")
@@ -958,7 +958,7 @@ def _read_image_rows(source: Path, settings: dict[str, Any]) -> dict[str, Any]:
         raise DatasetFailure("UNSUPPORTED_MODEL", "image datasets require the bundled Pillow decoder") from error
     if source.is_dir():
         root = source
-        classes = sorted((path.name for path in root.iterdir() if path.is_dir()), key=str.casefold)
+        classes = sorted((path.name for path in root.iterdir() if path.is_dir()), key=lambda name: (name.casefold(), name))
         if len(classes) < 2:
             raise DatasetFailure("INVALID_INPUT", "image folder must contain at least two class directories")
         records = [(path, path.relative_to(root).parts[0]) for path in _image_files(root)]
@@ -980,6 +980,8 @@ def _read_image_rows(source: Path, settings: dict[str, Any]) -> dict[str, Any]:
     preset = config.get("preset")
     defaults = {"mnist": {"color": "grayscale", "mean": [0.0], "std": [1.0]},
                 "imagenet": {"color": "rgb", "mean": [0.485, 0.456, 0.406], "std": [0.229, 0.224, 0.225]}}
+    if preset is not None and preset not in defaults:
+        raise DatasetFailure("INVALID_INPUT", "image preprocessing preset must be mnist or imagenet")
     merged = {**defaults.get(preset, {}), **config}
     color = merged.get("color")
     layout = merged.get("layout")
@@ -998,8 +1000,14 @@ def _read_image_rows(source: Path, settings: dict[str, Any]) -> dict[str, Any]:
     if resampling is None:
         raise DatasetFailure("INVALID_INPUT", "image interpolation must be nearest, bilinear, bicubic, or lanczos")
     channels = 1 if color == "grayscale" else 3
-    mean = np.asarray(merged.get("mean", [0.0] * channels), dtype=np.float32)
-    std = np.asarray(merged.get("std", [1.0] * channels), dtype=np.float32)
+    mean_values, std_values = merged.get("mean", [0.0] * channels), merged.get("std", [1.0] * channels)
+    if not isinstance(mean_values, list) or not isinstance(std_values, list):
+        raise DatasetFailure("INVALID_INPUT", "image mean and std must be channel-value arrays")
+    try:
+        mean = np.asarray(mean_values, dtype=np.float32)
+        std = np.asarray(std_values, dtype=np.float32)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise DatasetFailure("INVALID_INPUT", "image mean and std must contain numeric values") from error
     if mean.shape != (channels,) or std.shape != (channels,) or not np.isfinite(mean).all() or not np.isfinite(std).all() or np.any(std <= 0):
         raise DatasetFailure("INVALID_INPUT", f"image mean/std must each contain {channels} finite values and std must be positive")
     if dtype == "uint8" and (np.any(mean != 0) or np.any(std != 1) or merged.get("scale", "none") != "none"):
@@ -1009,13 +1017,26 @@ def _read_image_rows(source: Path, settings: dict[str, Any]) -> dict[str, Any]:
     if len(records) < 2 or len(records) > MAX_ROWS:
         raise DatasetFailure("RESOURCE_LIMIT", f"image dataset sample count must be in 2..={MAX_ROWS} for this materialized preparation path")
     mapping = {label: index for index, label in enumerate(classes)}
-    output = np.empty((len(records), channels * (crop or size)[0] * (crop or size)[1]), dtype=np.uint8 if dtype == "uint8" else np.float32)
+    output_shape = crop or size
+    element_bytes = 1 if dtype == "uint8" else 4
+    expected_bytes = len(records) * channels * output_shape[0] * output_shape[1] * element_bytes
+    if expected_bytes > MAX_TENSOR_BYTES:
+        raise DatasetFailure("RESOURCE_LIMIT", "preprocessed image tensors exceed 512 MiB")
+    output = np.empty((len(records), channels * output_shape[0] * output_shape[1]), dtype=np.uint8 if dtype == "uint8" else np.float32)
     labels = np.empty(len(records), dtype=np.uint32)
     for index, (path, label) in enumerate(records):
+        cancel_file = settings.get("cancel_file")
+        if cancel_file is not None:
+            if not isinstance(cancel_file, str) or not cancel_file:
+                raise DatasetFailure("INVALID_INPUT", "cancel_file must be a non-empty path")
+            if Path(cancel_file).is_file():
+                raise DatasetFailure("CANCELLED", "image dataset preparation was cancelled")
         if label not in mapping:
             raise DatasetFailure("INVALID_INPUT", f"image dataset label '{label}' is not in the deterministic class mapping")
         try:
             with Image.open(path) as opened:
+                if opened.width < 1 or opened.height < 1 or opened.width * opened.height > 40_000_000:
+                    raise DatasetFailure("RESOURCE_LIMIT", f"image '{path.name}' exceeds the 40-megapixel decode limit")
                 image = ImageOps.exif_transpose(opened).convert("RGB" if color == "rgb" else "L")
                 image = image.resize((size[1], size[0]), resampling)
                 if crop:
@@ -1040,8 +1061,6 @@ def _read_image_rows(source: Path, settings: dict[str, Any]) -> dict[str, Any]:
                 array = (array.reshape(reshape) - mean) / std
         output[index] = array.reshape(-1)
         labels[index] = mapping[label]
-    if output.nbytes > MAX_TENSOR_BYTES:
-        raise DatasetFailure("RESOURCE_LIMIT", "preprocessed image tensors exceed 512 MiB")
     return {"features": output, "labels": labels, "sha256": digest, "source_bytes": source_bytes,
             "preprocessing": {**merged, "class_mapping": mapping, "sample_count": len(records)}}
 

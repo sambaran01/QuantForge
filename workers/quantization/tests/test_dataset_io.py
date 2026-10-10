@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[3]
 MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "tiny-classifier-1x3.onnx"
 TYPED_MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "typed-two-input.onnx"
 IMAGE_MODEL = ROOT / "workers" / "quantization" / "tests" / "fixtures" / "image-classifier" / "image-classifier.onnx"
+GRAY_IMAGE_MODEL = ROOT / "workers" / "quantization" / "tests" / "fixtures" / "grayscale-cnn" / "grayscale-cnn.onnx"
+UINT8_IMAGE_MODEL = ROOT / "workers" / "quantization" / "tests" / "fixtures" / "uint8-classifier" / "uint8-classifier.onnx"
 STREAM_MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "stream-classifier-dynamic-batch.onnx"
 
 
@@ -319,6 +321,72 @@ class DatasetReaderTests(unittest.TestCase):
             correct += int(np.argmax(session.run(["scores"], {"image": image})[0][0])) == sample["label"]
         self.assertEqual(correct, len(validation["samples"]))
 
+    def test_structurally_distinct_grayscale_cnn_quantizes_and_evaluates_real_images(self) -> None:
+        import onnx
+        from PIL import Image
+        from dataset_io import prepare_dataset
+        from worker import _quantize_static
+        image_root = self.root / "gray-images"
+        for label, pixel in (("bright", 255), ("dark", 0)):
+            (image_root / label).mkdir(parents=True)
+            for index in range(8):
+                Image.new("L", (6, 6), pixel).save(image_root / label / f"sample-{index}.png")
+        digest = hashlib.sha256(GRAY_IMAGE_MODEL.read_bytes()).hexdigest()
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "pixels", "element_type": "float32", "shape": ["batch", 1, 4, 4], "layout": "nchw", "source": "image"}],
+            "outputs": [{"name": "scores", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "scores", "class_dimension": 1, "labels": ["bright", "dark"], "logits": True, "top_k": 1}}
+        settings = {"source_sha256": "image-folder", "seed": 9, "validation_fraction": 0.25,
+            "preprocessing": {"kind": "none"}, "typed_contract": contract,
+            "image_preprocessing": {"preset": "mnist", "resize": [6, 6], "center_crop": [4, 4], "color": "grayscale", "layout": "nchw", "dtype": "float32", "scale": "zero_one", "interpolation": "nearest"}}
+        prepared_root = self.root / "gray-prepared"; prepared_root.mkdir()
+        prepared = prepare_dataset(str(image_root), str(prepared_root), str(GRAY_IMAGE_MODEL), digest, settings)
+        self.assertTrue(prepared["quantization_eligible"], prepared.get("quantization_reason"))
+        contract_path = prepared_root / "calibration-contract.json"
+        candidate_dir = self.root / "gray-int8"; candidate_dir.mkdir()
+        result = _quantize_static({"inputs": {"model_path": str(GRAY_IMAGE_MODEL), "model_sha256": digest,
+                    "calibration_contract_path": str(contract_path)},
+            "settings": {"quant_format": "QDQ", "calibration_method": "MinMax", "per_channel": False,
+                         "reduce_range": False, "op_types_to_quantize": ["Conv"]}, "output_dir": str(candidate_dir)})
+        self.assertTrue(result["validated_onnx"])
+        self.assertEqual(result["calibration_sample_count"], prepared["calibration_count"])
+        graph = onnx.load(result["model_path"])
+        self.assertTrue(any(node.op_type == "QuantizeLinear" for node in graph.graph.node))
+        validation = json.loads((prepared_root / "validation-manifest.json").read_text())
+        session = ort.InferenceSession(result["model_path"], providers=["CPUExecutionProvider"])
+        correct = 0
+        for sample in validation["samples"]:
+            image = np.fromfile(prepared_root / sample["inputs"]["pixels"]["path"], dtype="<f4").reshape(1, 1, 4, 4)
+            correct += int(np.argmax(session.run(["scores"], {"pixels": image})[0][0])) == sample["label"]
+        # Synthetic bright/dark labels are functional fixture labels, not a practical accuracy benchmark.
+        self.assertEqual(correct, len(validation["samples"]))
+
+    def test_uint8_image_dataset_runs_real_typed_onnx_inference(self) -> None:
+        from PIL import Image
+        image_root = self.root / "uint8-images"
+        for label, pixel in (("red", (255, 0, 0)), ("blue", (0, 0, 255))):
+            (image_root / label).mkdir(parents=True)
+            for index in range(2):
+                Image.new("RGB", (1, 1), pixel).save(image_root / label / f"{index}.png")
+        model_hash = hashlib.sha256(UINT8_IMAGE_MODEL.read_bytes()).hexdigest()
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "image", "element_type": "uint8", "shape": ["batch", 3, 1, 1], "layout": "nchw", "source": "image"}],
+            "outputs": [{"name": "scores", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "scores", "class_dimension": 1, "labels": ["red", "blue"], "logits": True, "top_k": 1}}
+        settings = {"source_sha256": "image-folder", "seed": 3, "validation_fraction": 0.5,
+            "preprocessing": {"kind": "none"}, "typed_contract": contract,
+            "image_preprocessing": {"resize": [1, 1], "color": "rgb", "layout": "nchw", "dtype": "uint8", "scale": "none"}}
+        output = self.root / "uint8-prepared"; output.mkdir()
+        result = prepare_dataset(str(image_root), str(output), str(UINT8_IMAGE_MODEL), model_hash, settings)
+        self.assertFalse(result["quantization_eligible"])
+        self.assertTrue(result.get("quantization_reason"))
+        validation = json.loads((output / "validation-manifest.json").read_text())
+        session = ort.InferenceSession(str(UINT8_IMAGE_MODEL), providers=["CPUExecutionProvider"])
+        for sample in validation["samples"]:
+            image = np.fromfile(output / sample["inputs"]["image"]["path"], dtype=np.uint8).reshape(1, 3, 1, 1)
+            scores = session.run(["scores"], {"image": image})[0]
+            self.assertEqual(int(scores.argmax(axis=1)[0]), sample["label"])
+
     def test_streaming_csv_preparation_produces_compact_hash_bound_batches(self) -> None:
         source, settings = self._source("csv")
         contract = {"schema_version": 2,
@@ -348,6 +416,39 @@ class DatasetReaderTests(unittest.TestCase):
             (root / label / "bad.png").write_bytes(b"not a PNG")
         with self.assertRaisesRegex(DatasetFailure, "cannot decode image"):
             _read_image_rows(root, {"image_preprocessing": {"resize": [1, 1], "color": "grayscale", "layout": "nchw", "dtype": "float32"}})
+
+    def test_image_preprocessing_values_layout_scaling_normalization_and_crop(self) -> None:
+        from PIL import Image
+        from dataset_io import _read_image_rows
+        root = self.root / "pixel-values"
+        (root / "a").mkdir(parents=True); (root / "b").mkdir()
+        pixels = np.asarray([[[255, 0, 0], [0, 255, 0], [0, 0, 255]],
+                             [[255, 255, 255], [0, 0, 0], [128, 64, 32]],
+                             [[10, 20, 30], [40, 50, 60], [70, 80, 90]]], dtype=np.uint8)
+        Image.fromarray(pixels).save(root / "a" / "one.png")
+        Image.fromarray(pixels).save(root / "b" / "two.jpg", quality=100, subsampling=0)
+        base = {"resize": [3, 3], "color": "rgb", "layout": "nchw", "dtype": "float32", "scale": "none", "interpolation": "nearest"}
+        nchw = _read_image_rows(root, {"image_preprocessing": base})["features"][0].reshape(3, 3, 3)
+        np.testing.assert_array_equal(nchw[:, 0, 0], np.asarray([255, 0, 0], dtype=np.float32))
+        nhwc_config = {**base, "layout": "nhwc", "center_crop": [1, 1], "mean": [10, 20, 30], "std": [5, 10, 15]}
+        center = _read_image_rows(root, {"image_preprocessing": nhwc_config})["features"][0].reshape(1, 1, 3)
+        np.testing.assert_array_equal(center[0, 0], np.asarray([-2.0, -2.0, -2.0], dtype=np.float32))
+        uint8 = _read_image_rows(root, {"image_preprocessing": {**base, "dtype": "uint8"}})["features"]
+        self.assertEqual(uint8.dtype, np.uint8)
+        self.assertEqual(int(uint8[0, 0]), 255)
+
+    def test_image_invalid_preset_and_cancel_marker_are_actionable(self) -> None:
+        from PIL import Image
+        from dataset_io import _read_image_rows
+        root = self.root / "image-errors"
+        for label in ("a", "b"):
+            (root / label).mkdir(parents=True)
+            Image.new("RGB", (1, 1), (1, 2, 3)).save(root / label / "x.png")
+        with self.assertRaisesRegex(DatasetFailure, "preset must be mnist or imagenet"):
+            _read_image_rows(root, {"image_preprocessing": {"preset": "guess", "resize": [1, 1], "color": "rgb", "layout": "nchw", "dtype": "float32"}})
+        cancel = self.root / "cancel.marker"; cancel.write_text("cancel", encoding="utf-8")
+        with self.assertRaisesRegex(DatasetFailure, "cancelled"):
+            _read_image_rows(root, {"cancel_file": str(cancel), "image_preprocessing": {"resize": [1, 1], "color": "rgb", "layout": "nchw", "dtype": "float32"}})
 
 
 if __name__ == "__main__":

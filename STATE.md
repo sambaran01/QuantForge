@@ -1,12 +1,15 @@
 # STATE.md — QuantForge current project state
 
-## Phase 2–4 implementation evidence (2026-10-10)
+## Phase 2–4 implementation evidence (2026-10-11 follow-up; prior Phase 2–4 evidence below is historical)
 
-### Phase 2 — image pipeline: PARTIAL
+### Phase 2 — image pipeline: IMPLEMENTATION COMPLETE; PACKAGED INTERACTIVE VERIFICATION INCOMPLETE
 
 - Image folder and CSV image-manifest preparation share the existing typed dataset/evaluation path. Tests cover JPEG/PNG, relative and absolute manifest paths, stable label ordering, corrupt/invalid paths, preprocessing and actual ONNX Runtime execution from a CSV manifest.
 - Image-folder Autopilot was exercised with a real small float32 CNN fixture: FP32 baseline, representative preprocessed image calibration, static ONNX Runtime QDQ quantization, actual candidate inference/evaluation, comparison, and SQLite persistence all succeeded. The tested fixture produced 1.0 baseline and candidate top-1 accuracy. This proves compatibility only for this fixture/operator set.
 - Image configuration is integrated into the existing desktop dataset panel and configuration persistence. Tauri/backend/frontend automated checks pass. A packaged desktop image workflow was not exercised: the available Windows UI automation surface enumerated no apps/windows, so import/configure/run/restore in the packaged UI remains a manual verification item.
+- Follow-up hardening validates preset names, numeric normalization arrays, tensor allocation bounds and 40-megapixel decode limits; deterministic ordering includes a stable case-sensitive tie-break. Tauri now passes a cooperative cancellation marker to image preparation and the desktop exposes cancellation. CSV image-manifest `image_root` is selectable, persisted and restored before reinspection; absolute paths remain constrained under that root.
+- Exact preprocessing-value coverage verifies RGB/NCHW channel order, NHWC center crop, mean/std, uint8 preservation, cancellation and invalid presets. A reproducible fixture generator creates both the existing RGB Conv+Flatten model and a structurally distinct grayscale Conv+GlobalAveragePool+Flatten+Gemm model. The grayscale fixture completed actual static QDQ quantization and held-out ORT inference; synthetic bright/dark labels are functional checks, not a quality benchmark.
+- The full frontend suite passes image manifest-root persistence/restore and cancellation-dispatch tests. `cargo xtask test` passed after these changes: 33 Autopilot, 63 core, 21 CLI integration, 2 CLI unit, 7 xtask; desktop 9; frontend 16; CTest 21; Python worker 31; build/lint/typecheck passed. The package and `verify` still need to be rebuilt from this follow-up commit. Interactive packaged desktop import/configure/run/restart/export remains unverified because the available Windows automation surface has no enumerable app window; manual checklist: launch the packaged app, select an ONNX image model, choose a folder and a CSV manifest (including an explicit root), configure preprocessing, prepare/run Autopilot, inspect real baseline/QDQ results, close/reopen, restore the experiment, and export/reload the selected model.
 
 ### Phase 3 — out-of-core: PARTIAL
 

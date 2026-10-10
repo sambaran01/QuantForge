@@ -28,6 +28,7 @@ static EXPORT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 struct DesktopState {
     active: Mutex<Option<Child>>,
     cancel_marker: Mutex<Option<PathBuf>>,
+    preparation_cancel_marker: Mutex<Option<PathBuf>>,
 }
 
 #[derive(Deserialize)]
@@ -383,6 +384,7 @@ async fn inspect_dataset(
 #[tauri::command]
 async fn prepare_dataset(
     app: tauri::AppHandle,
+    state: State<'_, DesktopState>,
     source_path: String,
     model_path: String,
     labels_path: Option<String>,
@@ -404,9 +406,37 @@ async fn prepare_dataset(
     if destination.exists() {
         return Err("dataset-inputs already exists in this experiment folder; choose a new folder or remove that generated dataset configuration".into());
     }
-    let config = write_dataset_settings(&app, &settings)?;
+    let cancel_marker = output_parent.join(format!(
+        ".quantforge-dataset-cancel-{}-{}.marker",
+        std::process::id(),
+        EXPORT_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    {
+        let mut active = state.preparation_cancel_marker.lock().await;
+        if active.is_some() {
+            return Err("dataset preparation is already active".into());
+        }
+        *active = Some(cancel_marker.clone());
+    }
+    let mut settings = settings;
+    let Some(object) = settings.as_object_mut() else {
+        state.preparation_cancel_marker.lock().await.take();
+        return Err("dataset settings must be a JSON object".into());
+    };
+    object.insert(
+        "cancel_file".into(),
+        Value::String(cancel_marker.to_string_lossy().into_owned()),
+    );
+    let config = match write_dataset_settings(&app, &settings) {
+        Ok(config) => config,
+        Err(error) => {
+            state.preparation_cancel_marker.lock().await.take();
+            return Err(error);
+        }
+    };
     if let Err(error) = fs::create_dir(&destination) {
         let _ = fs::remove_file(&config);
+        state.preparation_cancel_marker.lock().await.take();
         return Err(format!("cannot reserve dataset output directory: {error}"));
     }
     let mut arguments = vec![
@@ -427,6 +457,13 @@ async fn prepare_dataset(
     let refs = arguments.iter().map(String::as_str).collect::<Vec<_>>();
     let result = cli_json(&app, &refs).await;
     let _ = fs::remove_file(config);
+    state.preparation_cancel_marker.lock().await.take();
+    let cancelled = cancel_marker.is_file();
+    let _ = fs::remove_file(&cancel_marker);
+    if cancelled {
+        let _ = fs::remove_dir_all(&destination);
+        return Err("image dataset preparation cancelled by user".into());
+    }
     let mut result = match result {
         Ok(result) => result,
         Err(error) => {
@@ -1043,6 +1080,17 @@ async fn cancel_optimization(state: State<'_, DesktopState>) -> Result<(), Strin
     }
 }
 
+#[tauri::command]
+async fn cancel_dataset_preparation(state: State<'_, DesktopState>) -> Result<(), String> {
+    let marker = state.preparation_cancel_marker.lock().await;
+    if let Some(path) = marker.as_ref() {
+        std::fs::write(path, b"cancel")
+            .map_err(|error| format!("could not request dataset preparation cancellation: {error}"))
+    } else {
+        Err("no dataset preparation is currently active".into())
+    }
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -1061,7 +1109,8 @@ fn main() {
             export_report,
             export_model,
             run_optimization,
-            cancel_optimization
+            cancel_optimization,
+            cancel_dataset_preparation
         ])
         .run(tauri::generate_context!())
         .expect("failed to run QuantForge desktop application");

@@ -527,7 +527,7 @@ def _dataset_operation(request: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(inputs[name], str) or not inputs[name]:
             raise WorkerFailure("INVALID_INPUT", f"{name} must be a non-empty path or digest")
     settings = _object(request["settings"], {"seed", "validation_fraction", "preprocessing"},
-                       {"source_sha256", "labels_path", "labels_sha256", "feature_columns", "target_column", "feature_array", "label_array", "label_mapping", "missing_value_policy", "impute_value", "typed_contract", "image_manifest", "image_root", "image_path_column", "image_label_column", "image_preprocessing", "streaming", "batch_size", "memory_budget_bytes"},
+                       {"source_sha256", "labels_path", "labels_sha256", "feature_columns", "target_column", "feature_array", "label_array", "label_mapping", "missing_value_policy", "impute_value", "typed_contract", "image_manifest", "image_root", "image_path_column", "image_label_column", "image_preprocessing", "streaming", "batch_size", "memory_budget_bytes", "cancel_file"},
                        "settings")
     source = Path(inputs["source_path"]).resolve(strict=True)
     if source.is_dir():
