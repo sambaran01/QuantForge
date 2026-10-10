@@ -87,6 +87,7 @@ describe("QuantForge desktop navigation", () => {
     const optimizeCall = invokeMock.mock.calls.find(([command]) => command === "run_optimization");
     expect(optimizeCall?.[1].request.time_budget).toBe("30m");
     expect(optimizeCall?.[1].request.candidate_timeout).toBe("10m");
+    expect(optimizeCall?.[1].request.max_candidates).toBe(35);
 
     const onProgress = listenMock.mock.calls[0]?.[1] as ((event: { payload: { status: string; elapsed_ms: number; experiment_id?: string; candidate_id?: string; candidate_stage?: string } }) => void) | undefined;
     expect(onProgress).toBeTruthy();
@@ -182,5 +183,6 @@ describe("QuantForge desktop navigation", () => {
     await user.click(await screen.findByRole("button", { name: "Cancel" }));
     expect(invokeMock.mock.calls.some(([command]) => command === "cancel_optimization")).toBe(true);
     expect(await screen.findByText(/Optimizer cancelled/)).toBeTruthy();
+    expect(await screen.findByText("Experiment cancelled. Completed evidence has been preserved.")).toBeTruthy();
   });
 });

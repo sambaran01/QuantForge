@@ -171,10 +171,11 @@ fn validate_cli_candidate(
 
 async fn cli_json(app: &tauri::AppHandle, args: &[&str]) -> Result<Value, String> {
     let executable = cli_path(app)?;
-    let output = Command::new(executable)
-        .args(args)
-        .arg("--json")
-        .stdin(Stdio::null())
+    let mut command = Command::new(executable);
+    command.args(args).arg("--json").stdin(Stdio::null());
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: GUI actions must not open a console.
+    let output = command
         .output()
         .await
         .map_err(|error| format!("could not start QuantForge CLI: {error}"))?;
@@ -282,6 +283,12 @@ fn read_report(output_dir: String, experiment_id: String) -> Result<Value, Strin
         return Err("report experiment ID does not match the selected history record".into());
     }
     Ok(report)
+}
+
+fn report_baseline(report: &Value) -> Result<&Value, String> {
+    report
+        .get("baseline")
+        .ok_or_else(|| "baseline artifact evidence is missing from the experiment report".into())
 }
 
 #[tauri::command]
@@ -561,9 +568,11 @@ async fn export_model(
         .get("artifact_bytes")
         .and_then(Value::as_u64)
         .ok_or("selected candidate artifact size is unavailable")?;
-    let baseline = comparison
-        .get("baseline")
-        .ok_or("baseline artifact evidence is missing")?;
+    // `compare --json` intentionally returns ranked candidates and the selection,
+    // while the optimization report carries the baseline's source-artifact
+    // metadata needed for integrity checks and external-data handling.
+    let report = read_report(root_text.to_owned(), experiment_id)?;
+    let baseline = report_baseline(&report)?;
     let has_external_data = baseline.get("model_sha256").and_then(Value::as_str) == Some(digest)
         && baseline
             .get("external_tensor_data")
@@ -656,6 +665,8 @@ async fn run_optimization(
     } else {
         "optimize"
     };
+    // Keep the reservation locked through spawn and registration. Otherwise two invoke calls can
+    // both observe an empty slot and the later child can replace the first one in DesktopState.
     let mut child_command = Command::new(executable);
     child_command
         .args([command, "--model"])
@@ -695,8 +706,8 @@ async fn run_optimization(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    // Keep the reservation locked through spawn and registration. Otherwise two invoke calls can
-    // both observe an empty slot and the later child can replace the first one in DesktopState.
+    #[cfg(windows)]
+    child_command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW keeps the desktop session window-only.
     let mut active = reserve_inactive(&state.active).await?;
     let _ = std::fs::remove_file(&cancel_marker);
     *state.cancel_marker.lock().await = Some(cancel_marker.clone());
@@ -810,7 +821,7 @@ fn main() {
 mod tests {
     use super::{
         export_report, export_verified_model, journal_candidate_progress, read_report,
-        reserve_inactive, validate_cli_candidate,
+        report_baseline, reserve_inactive, validate_cli_candidate,
     };
     use quantforge_core::store::{ExperimentSpec, ExperimentStatus, ExperimentStore};
     use serde_json::json;
@@ -897,6 +908,26 @@ mod tests {
             serde_json::from_slice::<serde_json::Value>(&fs::read(destination).unwrap()).unwrap(),
             report
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn comparison_output_can_use_persisted_report_baseline_for_export_metadata() {
+        let root = temp_dir();
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join("optimization.json"),
+            br#"{"experiment_id":"run-2","baseline":{"model_sha256":"abc","onnx_file_bytes":12,"external_tensor_data":[]}}"#,
+        )
+        .unwrap();
+
+        // The `compare --json` contract does not repeat baseline metadata.
+        let comparison = serde_json::json!({"comparison":{"selected_candidate_id":"baseline"}});
+        assert!(comparison.get("baseline").is_none());
+        let report = read_report(root.to_string_lossy().into_owned(), "run-2".into()).unwrap();
+        let baseline = report_baseline(&report).unwrap();
+        assert_eq!(baseline["model_sha256"], "abc");
+        assert_eq!(baseline["onnx_file_bytes"], 12);
         let _ = fs::remove_dir_all(root);
     }
 

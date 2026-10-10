@@ -46,7 +46,7 @@ const navigation: { name: View; icon: typeof LayoutDashboard; caption: string }[
 ];
 const emptyRequest: OptimizationRequest = {
   model: "", dataset: "", calibration: "", validation: "", preprocess: "", output: "",
-  candidates: "baseline,static-int8,dynamic-int8", max_candidates: 12,
+  candidates: "baseline,static-int8,dynamic-int8", max_candidates: 35,
   max_accuracy_loss: "1pp", max_size: "256MiB", time_budget: "30m",
   candidate_timeout: "10m", autopilot: true,
 };
@@ -130,6 +130,11 @@ export default function App() {
       setView("Reports");
     } catch (cause) {
       const message = String(cause);
+      if (/cancel(?:led|ed)/i.test(message)) {
+        setNotice("Experiment cancelled. Completed evidence has been preserved.");
+      } else {
+        setNotice("");
+      }
       if (!optimizerCompleted) {
         setProgress((current) => ({
           status: /cancel(?:led|ed)/i.test(message) ? "cancelled" : "failed",
@@ -143,7 +148,7 @@ export default function App() {
     } finally { setRunning(false); void refresh(); }
   };
   const cancel = async () => {
-    try { await invoke("cancel_optimization"); setNotice("Cancellation requested. The active worker process tree is being stopped."); }
+    try { await invoke("cancel_optimization"); }
     catch (cause) { setError(String(cause)); }
   };
   const loadComparison = async (id: string) => {
