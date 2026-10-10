@@ -122,13 +122,17 @@ describe("QuantForge desktop navigation", () => {
     await user.clear(screen.getByRole("textbox", { name: "Ordered feature columns" }));
     await user.type(screen.getByRole("textbox", { name: "Ordered feature columns" }), "f0, f1");
     await user.type(screen.getByRole("textbox", { name: "Target column" }), "label");
+    await user.clear(screen.getByRole("spinbutton", { name: "Split seed" }));
+    await user.type(screen.getByRole("spinbutton", { name: "Split seed" }), "77");
+    await user.clear(screen.getByRole("spinbutton", { name: "Held-out fraction" }));
+    await user.type(screen.getByRole("spinbutton", { name: "Held-out fraction" }), "0.25");
     await user.click(screen.getByRole("button", { name: "Prepare split for Autopilot" }));
     expect(await screen.findByText(/Prepared 12 samples: 9 calibration, 3 held-out/)).toBeTruthy();
     const preparation = invokeMock.mock.calls.find(([command]) => command === "prepare_dataset");
     expect(preparation?.[1]).toMatchObject({
       sourcePath: "C:\\datasets\\classes.csv",
       modelPath: "C:\\models\\model.onnx",
-      settings: { feature_columns: ["f0", "f1"], target_column: "label", seed: 42, validation_fraction: 0.2, preprocessing: { kind: "none" } },
+      settings: { feature_columns: ["f0", "f1"], target_column: "label", seed: 77, validation_fraction: 0.25, preprocessing: { kind: "none" } },
     });
     await user.click(screen.getByRole("button", { name: "Start Autopilot" }));
     const optimization = invokeMock.mock.calls.find(([command]) => command === "run_optimization");

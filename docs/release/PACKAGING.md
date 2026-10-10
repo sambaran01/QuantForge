@@ -85,3 +85,9 @@ The graph-inspection worker operation is included in the packaged PyInstaller wo
 ## Artifact naming convention
 
 `QuantForge-<version>-windows-x64-setup.exe`. The name is planned and may change with packaging tools.
+
+## Desktop working-directory and custom dataset smoke — 2026-10-10
+
+The desktop backend must not rely on the process working directory inherited from Explorer. Tauri metadata CLI calls use a writable application-data `working` directory; an optimization CLI child uses its experiment output directory so evaluator scratch tensors are created in writable experiment storage. Mutable experiment outputs belong in a user-selected writable directory, not the portable installation folder.
+
+The repository-local production executable was interactively exercised with the real CSV classification flow. The UI inspected the 30-row `f0,f1,f2,class` dataset, configured a 24/6 calibration/held-out split, completed a real 12-candidate baseline Autopilot search, loaded SQLite-backed comparison, exported and natively inspected the selected ONNX model, exported a report whose experiment ID, winner, candidate count, and dataset fingerprint match persisted evidence, and restored the succeeded experiment after closing and reopening the app. The measured winner was `baseline-threads-8-graph-basic` (median 3.2 µs, P95 3.4 µs, 500 samples; host-specific measurement). This is a development-host CSV workflow smoke, not clean-machine or network-isolated qualification. A separate cancellation attempt with the 30-row fixture completed before the UI cancel action; do not treat that attempt as cancellation verification. Prior cancellation evidence is in `STATE.md`.

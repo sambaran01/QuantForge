@@ -171,8 +171,13 @@ fn validate_cli_candidate(
 
 async fn cli_json(app: &tauri::AppHandle, args: &[&str]) -> Result<Value, String> {
     let executable = cli_path(app)?;
+    let working_directory = app_working_directory(app)?;
     let mut command = Command::new(executable);
-    command.args(args).arg("--json").stdin(Stdio::null());
+    command
+        .args(args)
+        .arg("--json")
+        .current_dir(working_directory)
+        .stdin(Stdio::null());
     #[cfg(windows)]
     command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: GUI actions must not open a console.
     let output = command
@@ -184,6 +189,23 @@ async fn cli_json(app: &tauri::AppHandle, args: &[&str]) -> Result<Value, String
     }
     serde_json::from_slice(&output.stdout)
         .map_err(|error| format!("QuantForge CLI returned invalid JSON: {error}"))
+}
+
+fn app_working_directory(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| format!("cannot resolve application data directory: {error}"))?
+        .join("working");
+    create_writable_working_directory(&directory)
+}
+
+fn create_writable_working_directory(directory: &Path) -> Result<PathBuf, String> {
+    fs::create_dir_all(directory)
+        .map_err(|error| format!("cannot create application working directory: {error}"))?;
+    directory
+        .canonicalize()
+        .map_err(|error| format!("cannot resolve application working directory: {error}"))
 }
 
 #[tauri::command]
@@ -834,6 +856,11 @@ async fn run_optimization(
         .args(["--cancel-file"])
         .arg(&cancel_marker)
         .arg("--json")
+        // The evaluator stages its batched input tensor in the current
+        // directory. A GUI app launched by Explorer can inherit System32 or
+        // another unwritable directory, so use this experiment's writable
+        // output directory instead of inheriting the desktop process CWD.
+        .current_dir(&output)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -955,8 +982,9 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        export_report, export_verified_model, journal_candidate_progress, read_report,
-        report_baseline, reserve_inactive, validate_cli_candidate,
+        create_writable_working_directory, export_report, export_verified_model,
+        journal_candidate_progress, read_report, report_baseline, reserve_inactive,
+        validate_cli_candidate,
     };
     use quantforge_core::store::{ExperimentSpec, ExperimentStatus, ExperimentStore};
     use serde_json::json;
@@ -1000,6 +1028,15 @@ mod tests {
             validate_cli_candidate(canonical_cli.clone(), Some(&canonical_desktop)).unwrap(),
             canonical_cli
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn creates_and_canonicalizes_a_writable_worker_directory() {
+        let root = temp_dir();
+        let working = create_writable_working_directory(&root.join("working")).unwrap();
+        assert!(working.is_absolute());
+        assert!(working.is_dir());
         let _ = fs::remove_dir_all(root);
     }
 
