@@ -43,6 +43,42 @@ def invoke(payload: bytes, env: dict[str, str] | None = None) -> tuple[subproces
 
 
 class WorkerProtocolTests(unittest.TestCase):
+    def test_dataset_preparation_is_exposed_through_worker_protocol(self) -> None:
+        model = Path(__file__).resolve().parents[3] / "native" / "benchmark-worker" / "tests" / "fixtures" / "tiny-classifier-1x3.onnx"
+        with tempfile.TemporaryDirectory(prefix="quantforge-dataset-protocol-") as temporary:
+            root = Path(temporary)
+            source = root / "rows.csv"
+            source.write_text("f0,f1,f2,label\n1,0,0,0\n0,1,0,1\n0,0,1,0\n1,1,0,0\n0,1,1,1\n1,0,1,0\n", encoding="utf-8")
+            output = root / "prepared"
+            output.mkdir()
+            payload = {
+                "protocol_version": 1,
+                "request_id": "prepare-dataset-protocol-test",
+                "operation": "prepare_dataset",
+                "inputs": {
+                    "source_path": str(source),
+                    "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                    "model_path": str(model),
+                    "model_sha256": hashlib.sha256(model.read_bytes()).hexdigest(),
+                },
+                "settings": {
+                    "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                    "feature_columns": ["f0", "f1", "f2"],
+                    "target_column": "label",
+                    "seed": 7,
+                    "validation_fraction": 0.33,
+                    "preprocessing": {"kind": "none"},
+                },
+                "limits": {"timeout_seconds": 60},
+                "output_dir": str(output),
+            }
+            process, response = invoke(json.dumps(payload).encode() + b"\n", os.environ.copy())
+            self.assertEqual(process.returncode, 0, process.stderr.decode(errors="replace"))
+            self.assertEqual(response["request_id"], payload["request_id"])
+            self.assertEqual(response["status"], "ok", response)
+            self.assertTrue((output / "validation-manifest.json").is_file())
+            self.assertEqual(response["result"]["sample_count"], 6)
+
     def test_graph_inspection_is_available_through_the_versioned_worker_protocol(self) -> None:
         fixture = Path(__file__).parent / "fixtures" / "dynamic-classifier.onnx"
         digest = hashlib.sha256(fixture.read_bytes()).hexdigest()

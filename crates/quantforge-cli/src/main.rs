@@ -107,6 +107,7 @@ fn main() -> ExitCode {
 Usage:
   quantforge --version
   quantforge inspect --model PATH [--worker PATH] [--graph] [--quantization-worker PATH] [--json]
+  quantforge dataset prepare --source PATH --model PATH --config JSON --output DIR [--labels PATH] [--worker PATH] [--json]
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
   quantforge evaluate candidate --model PATH --baseline-model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
   quantforge evaluate tensors --model PATH --manifest PATH --contract PATH --input-root DIR --output DIR [--worker PATH] [--json]
@@ -203,6 +204,16 @@ Optimize options:
         Some("quantize") => {
             let options: Vec<String> = arguments.collect();
             match quantize_command(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    ExitCode::from(code)
+                }
+            }
+        }
+        Some("dataset") => {
+            let options: Vec<String> = arguments.collect();
+            match dataset_command(&options) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err((code, message)) => {
                     eprintln!("{message}");
@@ -2206,6 +2217,340 @@ fn gc_command(options: &[String]) -> Result<(), (u8, String)> {
         println!("Removed {indexed_files_removed} unreferenced indexed artifact(s) and {orphan_files_removed} aged unindexed object(s)");
     }
     Ok(())
+}
+
+fn dataset_command(options: &[String]) -> Result<(), (u8, String)> {
+    if options.first().map(String::as_str) == Some("inspect") {
+        return dataset_inspect_command(&options[1..]);
+    }
+    if options.first().map(String::as_str) != Some("prepare") {
+        return Err((
+            2,
+            "dataset requires the supported action 'prepare'".to_owned(),
+        ));
+    }
+    let mut source = None;
+    let mut model = None;
+    let mut config_path = None;
+    let mut output_dir = None;
+    let mut labels = None;
+    let mut worker = None;
+    let mut json_output = false;
+    let mut index = 1;
+    while index < options.len() {
+        if options[index] == "--json" {
+            if json_output {
+                return Err((2, "--json was provided more than once".to_owned()));
+            }
+            json_output = true;
+            index += 1;
+            continue;
+        }
+        let option = options[index].as_str();
+        let value = options
+            .get(index + 1)
+            .filter(|value| !value.is_empty() && !value.starts_with("--"))
+            .ok_or_else(|| (2, format!("{option} requires a path")))?;
+        let destination = match option {
+            "--source" => &mut source,
+            "--model" => &mut model,
+            "--config" => &mut config_path,
+            "--output" => &mut output_dir,
+            "--labels" => &mut labels,
+            "--worker" => &mut worker,
+            _ => return Err((2, format!("unknown dataset option '{option}'"))),
+        };
+        if destination.replace(PathBuf::from(value)).is_some() {
+            return Err((2, format!("{option} was provided more than once")));
+        }
+        index += 2;
+    }
+    let source = source.ok_or_else(|| (2, "dataset prepare requires --source PATH".to_owned()))?;
+    let model = model.ok_or_else(|| (2, "dataset prepare requires --model PATH".to_owned()))?;
+    let config_path =
+        config_path.ok_or_else(|| (2, "dataset prepare requires --config JSON".to_owned()))?;
+    let output_dir =
+        output_dir.ok_or_else(|| (2, "dataset prepare requires --output DIR".to_owned()))?;
+    let source = std::fs::canonicalize(source)
+        .map_err(|error| (2, format!("cannot access dataset source: {error}")))?;
+    let model = std::fs::canonicalize(model)
+        .map_err(|error| (2, format!("cannot access ONNX model: {error}")))?;
+    let source_hash = quantforge_core::artifacts::fingerprint_file(&source)
+        .map_err(|error| (2, format!("cannot fingerprint dataset source: {error}")))?
+        .0;
+    let model_hash = quantforge_core::artifacts::fingerprint_file(&model)
+        .map_err(|error| (2, format!("cannot fingerprint ONNX model: {error}")))?
+        .0;
+    let config_bytes = std::fs::read(config_path)
+        .map_err(|error| (2, format!("cannot read dataset configuration: {error}")))?;
+    let mut settings: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&config_bytes).map_err(|error| {
+            (
+                2,
+                format!("dataset configuration must be a JSON object: {error}"),
+            )
+        })?;
+    settings.insert(
+        "source_sha256".to_owned(),
+        serde_json::Value::String(source_hash.clone()),
+    );
+    let mut inputs = serde_json::Map::from_iter([
+        (
+            "source_path".to_owned(),
+            serde_json::Value::String(source.to_string_lossy().into_owned()),
+        ),
+        (
+            "source_sha256".to_owned(),
+            serde_json::Value::String(source_hash),
+        ),
+        (
+            "model_path".to_owned(),
+            serde_json::Value::String(model.to_string_lossy().into_owned()),
+        ),
+        (
+            "model_sha256".to_owned(),
+            serde_json::Value::String(model_hash),
+        ),
+    ]);
+    if let Some(labels) = labels {
+        let labels = std::fs::canonicalize(labels)
+            .map_err(|error| (2, format!("cannot access labels file: {error}")))?;
+        let labels_hash = quantforge_core::artifacts::fingerprint_file(&labels)
+            .map_err(|error| (2, format!("cannot fingerprint labels file: {error}")))?
+            .0;
+        settings.insert(
+            "labels_path".to_owned(),
+            serde_json::Value::String(labels.to_string_lossy().into_owned()),
+        );
+        settings.insert(
+            "labels_sha256".to_owned(),
+            serde_json::Value::String(labels_hash.clone()),
+        );
+        inputs.insert(
+            "labels_path".to_owned(),
+            serde_json::Value::String(labels.to_string_lossy().into_owned()),
+        );
+        inputs.insert(
+            "labels_sha256".to_owned(),
+            serde_json::Value::String(labels_hash),
+        );
+    }
+    if let Some(parent) = output_dir.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| (3, format!("cannot create dataset output parent: {error}")))?;
+    }
+    std::fs::create_dir_all(&output_dir).map_err(|error| {
+        (
+            3,
+            format!("cannot create dataset output directory: {error}"),
+        )
+    })?;
+    if std::fs::read_dir(&output_dir)
+        .map_err(|error| {
+            (
+                3,
+                format!("cannot inspect dataset output directory: {error}"),
+            )
+        })?
+        .next()
+        .is_some()
+    {
+        return Err((2, "dataset output directory must be empty".to_owned()));
+    }
+    let worker_path = locate_quantization_worker(worker)?;
+    let working_directory = env::current_dir()
+        .map_err(|error| (3, format!("could not determine current directory: {error}")))?;
+    let request = quantforge_core::protocol::WorkerRequest::new(
+        format!(
+            "dataset-prepare-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ),
+        "prepare_dataset",
+        inputs.into_iter().collect(),
+        settings.into_iter().collect(),
+        600,
+        output_dir.to_string_lossy(),
+    )
+    .map_err(|error| (2, format!("invalid dataset preparation request: {error}")))?;
+    let specification = quantforge_core::worker::WorkerSpec::new(worker_path, working_directory)
+        .timeout(Duration::from_secs(600));
+    let output = quantforge_core::worker::run_protocol_worker(
+        &specification,
+        &request,
+        &quantforge_core::worker::CancellationToken::default(),
+    )
+    .map_err(|error| (3, format!("dataset preparation worker failed: {error}")))?;
+    match &output.response {
+        quantforge_core::protocol::WorkerResponse::Ok { result, .. } => {
+            let value = serde_json::to_value(result).map_err(|error| (3, error.to_string()))?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string(&value).map_err(|error| (3, error.to_string()))?
+                );
+            } else {
+                println!(
+                    "Dataset prepared: {} rows, {} calibration and {} held-out samples\nOutput: {}",
+                    value["sample_count"],
+                    value["calibration_count"],
+                    value["evaluation_count"],
+                    output_dir.display()
+                );
+            }
+            Ok(())
+        }
+        quantforge_core::protocol::WorkerResponse::Error { error, .. } => Err((
+            3,
+            format!(
+                "dataset preparation rejected ({:?}): {}",
+                error.code, error.message
+            ),
+        )),
+        quantforge_core::protocol::WorkerResponse::Cancelled { .. } => {
+            Err((3, "dataset preparation was cancelled".to_owned()))
+        }
+    }
+}
+
+fn dataset_inspect_command(options: &[String]) -> Result<(), (u8, String)> {
+    let mut source = None;
+    let mut config_path = None;
+    let mut labels = None;
+    let mut worker = None;
+    let mut json_output = false;
+    let mut index = 0;
+    while index < options.len() {
+        if options[index] == "--json" {
+            if json_output {
+                return Err((2, "--json was provided more than once".into()));
+            }
+            json_output = true;
+            index += 1;
+            continue;
+        }
+        let option = options[index].as_str();
+        let value = options
+            .get(index + 1)
+            .filter(|value| !value.is_empty() && !value.starts_with("--"))
+            .ok_or_else(|| (2, format!("{option} requires a path")))?;
+        let destination = match option {
+            "--source" => &mut source,
+            "--config" => &mut config_path,
+            "--labels" => &mut labels,
+            "--worker" => &mut worker,
+            _ => return Err((2, format!("unknown dataset inspect option '{option}'"))),
+        };
+        if destination.replace(PathBuf::from(value)).is_some() {
+            return Err((2, format!("{option} was provided more than once")));
+        }
+        index += 2;
+    }
+    let source = std::fs::canonicalize(
+        source.ok_or_else(|| (2, "dataset inspect requires --source PATH".into()))?,
+    )
+    .map_err(|error| (2, format!("cannot access dataset source: {error}")))?;
+    let (source_hash, _) = quantforge_core::artifacts::fingerprint_file(&source)
+        .map_err(|error| (2, format!("cannot fingerprint dataset source: {error}")))?;
+    let mut settings = serde_json::Map::new();
+    if let Some(config_path) = config_path {
+        settings = serde_json::from_slice(
+            &std::fs::read(config_path)
+                .map_err(|error| (2, format!("cannot read dataset configuration: {error}")))?,
+        )
+        .map_err(|error| {
+            (
+                2,
+                format!("dataset inspection settings must be a JSON object: {error}"),
+            )
+        })?;
+    }
+    let mut inputs = serde_json::Map::from_iter([
+        (
+            "source_path".to_owned(),
+            serde_json::Value::String(source.to_string_lossy().into_owned()),
+        ),
+        (
+            "source_sha256".to_owned(),
+            serde_json::Value::String(source_hash),
+        ),
+    ]);
+    if let Some(labels) = labels {
+        let labels = std::fs::canonicalize(labels)
+            .map_err(|error| (2, format!("cannot access labels file: {error}")))?;
+        let (digest, _) = quantforge_core::artifacts::fingerprint_file(&labels)
+            .map_err(|error| (2, error.to_string()))?;
+        inputs.insert(
+            "labels_path".to_owned(),
+            serde_json::Value::String(labels.to_string_lossy().into_owned()),
+        );
+        inputs.insert(
+            "labels_sha256".to_owned(),
+            serde_json::Value::String(digest),
+        );
+    }
+    let output_dir = source
+        .parent()
+        .ok_or((2, "dataset source has no parent directory".into()))?;
+    let worker = locate_quantization_worker(worker)?;
+    let cwd = env::current_dir().map_err(|error| (3, error.to_string()))?;
+    let request = quantforge_core::protocol::WorkerRequest::new(
+        format!(
+            "dataset-inspect-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ),
+        "inspect_dataset",
+        inputs.into_iter().collect(),
+        settings.into_iter().collect(),
+        120,
+        output_dir.to_string_lossy(),
+    )
+    .map_err(|error| (2, error.to_string()))?;
+    let spec =
+        quantforge_core::worker::WorkerSpec::new(worker, cwd).timeout(Duration::from_secs(120));
+    let output = quantforge_core::worker::run_protocol_worker(
+        &spec,
+        &request,
+        &quantforge_core::worker::CancellationToken::default(),
+    )
+    .map_err(|error| (3, format!("dataset inspection worker failed: {error}")))?;
+    match output.response {
+        quantforge_core::protocol::WorkerResponse::Ok { result, .. } => {
+            let result = serde_json::to_value(result).map_err(|error| (3, error.to_string()))?;
+            if json_output {
+                println!(
+                    "{}",
+                    serde_json::to_string(&result).map_err(|error| (3, error.to_string()))?
+                );
+            } else {
+                println!(
+                    "{} dataset: {} rows, {} columns\nSource SHA-256: {}",
+                    result["format"],
+                    result["row_count"],
+                    result["columns"].as_array().map_or(0, Vec::len),
+                    result["sha256"]
+                );
+            }
+            Ok(())
+        }
+        quantforge_core::protocol::WorkerResponse::Error { error, .. } => Err((
+            3,
+            format!(
+                "dataset inspection rejected ({:?}): {}",
+                error.code, error.message
+            ),
+        )),
+        quantforge_core::protocol::WorkerResponse::Cancelled { .. } => {
+            Err((3, "dataset inspection was cancelled".into()))
+        }
+    }
 }
 
 fn quantize_command(options: &[String]) -> Result<(), (u8, String)> {

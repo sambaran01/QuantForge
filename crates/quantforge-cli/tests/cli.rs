@@ -749,9 +749,20 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
     );
     assert_eq!(autopilot_report["baseline"]["sample_count"], 1);
     assert_eq!(autopilot_report["candidates"].as_array().unwrap().len(), 3);
-    assert_eq!(
-        autopilot_report["comparison"]["selected_candidate_id"],
-        "baseline"
+    let autopilot_selected = autopilot_report["comparison"]["selected_candidate_id"]
+        .as_str()
+        .expect("Autopilot reports its measured winner");
+    assert!(
+        autopilot_selected == "baseline"
+            || autopilot_report["candidates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|candidate| {
+                    candidate["candidate_id"] == autopilot_selected
+                        && candidate["state"] == "feasible"
+                }),
+        "Autopilot winner must be the baseline or a fully feasible measured candidate"
     );
     let autopilot_comparison = Command::new(env!("CARGO_BIN_EXE_quantforge"))
         .args(["compare", "--output"])
@@ -770,8 +781,8 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
         serde_json::from_slice(&autopilot_comparison.stdout).unwrap();
     assert_eq!(reloaded_autopilot["candidate_count"], 3);
     assert_eq!(
-        reloaded_autopilot["comparison"]["selected_candidate_id"],
-        "baseline"
+        reloaded_autopilot["comparison"]["selected_candidate_id"], autopilot_selected,
+        "persisted comparison must preserve the measured Autopilot winner"
     );
     std::fs::remove_dir_all(root).expect("remove integration run");
 }

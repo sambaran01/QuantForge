@@ -496,6 +496,57 @@ def _inspect_graph(request: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _dataset_operation(request: dict[str, Any]) -> dict[str, Any]:
+    operation = request["operation"]
+    if operation == "inspect_dataset":
+        inputs = _object(request["inputs"], {"source_path", "source_sha256"}, {"labels_path", "labels_sha256"}, "inputs")
+        if not isinstance(inputs["source_path"], str) or not isinstance(inputs["source_sha256"], str):
+            raise WorkerFailure("INVALID_INPUT", "source_path and source_sha256 must be strings")
+        source = Path(inputs["source_path"]).resolve(strict=True)
+        if _hash_file(source)[0] != inputs["source_sha256"]:
+            raise WorkerFailure("INVALID_INPUT", "dataset source SHA-256 does not match the request")
+        settings = _object(request["settings"], set(), {"labels_path", "feature_array", "label_array"}, "settings")
+        if inputs.get("labels_path"):
+            labels = Path(inputs["labels_path"]).resolve(strict=True)
+            if not isinstance(inputs.get("labels_sha256"), str) or _hash_file(labels)[0] != inputs["labels_sha256"]:
+                raise WorkerFailure("INVALID_INPUT", "labels source SHA-256 does not match the request")
+            settings["labels_path"] = str(labels)
+        settings.update({key: value for key, value in inputs.items() if key in {"feature_array", "label_array"}})
+        try:
+            from dataset_io import DatasetFailure, inspect_dataset
+            return inspect_dataset(str(source), settings)
+        except DatasetFailure as error:
+            raise WorkerFailure(error.code, str(error)) from error
+
+    inputs = _object(request["inputs"], {"source_path", "source_sha256", "model_path", "model_sha256"},
+                      {"labels_path", "labels_sha256"}, "inputs")
+    for name in ("source_path", "source_sha256", "model_path", "model_sha256"):
+        if not isinstance(inputs[name], str) or not inputs[name]:
+            raise WorkerFailure("INVALID_INPUT", f"{name} must be a non-empty path or digest")
+    settings = _object(request["settings"], {"seed", "validation_fraction", "preprocessing"},
+                       {"source_sha256", "labels_path", "labels_sha256", "feature_columns", "target_column", "feature_array", "label_array", "label_mapping", "missing_value_policy", "impute_value"},
+                       "settings")
+    source = Path(inputs["source_path"]).resolve(strict=True)
+    if _hash_file(source)[0] != inputs["source_sha256"]:
+        raise WorkerFailure("INVALID_INPUT", "dataset source SHA-256 does not match the request")
+    if settings.get("source_sha256") != inputs["source_sha256"]:
+        raise WorkerFailure("INVALID_INPUT", "dataset settings source SHA-256 does not match the request")
+    model = Path(inputs["model_path"]).resolve(strict=True)
+    if _hash_file(model)[0] != inputs["model_sha256"]:
+        raise WorkerFailure("INVALID_INPUT", "model SHA-256 does not match the request")
+    if inputs.get("labels_path"):
+        labels = Path(inputs["labels_path"]).resolve(strict=True)
+        if not isinstance(inputs.get("labels_sha256"), str) or _hash_file(labels)[0] != inputs["labels_sha256"]:
+            raise WorkerFailure("INVALID_INPUT", "labels source SHA-256 does not match the request")
+        settings["labels_path"] = str(labels)
+        settings["labels_sha256"] = inputs["labels_sha256"]
+    try:
+        from dataset_io import DatasetFailure, prepare_dataset
+        return prepare_dataset(str(source), request["output_dir"], str(model), inputs["model_sha256"], settings)
+    except DatasetFailure as error:
+        raise WorkerFailure(error.code, str(error)) from error
+
+
 def _respond(request_id: str, status: str, *, result: dict[str, Any] | None = None,
              error: dict[str, str] | None = None, duration_ms: float | None = None) -> None:
     response: dict[str, Any] = {
@@ -533,7 +584,7 @@ def main() -> int:
             raise WorkerFailure("INVALID_INPUT", "request_id must contain 1..=128 characters")
         if request["protocol_version"] != PROTOCOL_VERSION:
             raise WorkerFailure("INVALID_INPUT", "unsupported protocol version")
-        if request["operation"] not in {"quantize_dynamic", "quantize_static", "inspect_graph"}:
+        if request["operation"] not in {"quantize_dynamic", "quantize_static", "inspect_graph", "inspect_dataset", "prepare_dataset"}:
             raise WorkerFailure("INVALID_INPUT", "unsupported quantization worker operation")
         if not isinstance(request["inputs"], dict) or not isinstance(request["settings"], dict):
             raise WorkerFailure("INVALID_INPUT", "inputs and settings must be objects")
@@ -545,6 +596,8 @@ def main() -> int:
         start = time.perf_counter()
         if request["operation"] == "inspect_graph":
             result = _inspect_graph(request)
+        elif request["operation"] in {"inspect_dataset", "prepare_dataset"}:
+            result = _dataset_operation(request)
         elif request["operation"] == "quantize_static":
             result = _quantize_static(request)
         else:

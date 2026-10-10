@@ -1,0 +1,119 @@
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+import onnxruntime as ort
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dataset_io import DatasetFailure, inspect_dataset, prepare_dataset  # noqa: E402
+
+
+ROOT = Path(__file__).resolve().parents[3]
+MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "tiny-classifier-1x3.onnx"
+
+
+class DatasetReaderTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory(prefix="quantforge-dataset-")
+        self.root = Path(self.temporary.name)
+        self.features = np.asarray(
+            [[float(index % 3), float((index + 1) % 2), float(index % 2)] for index in range(30)],
+            dtype=np.float32,
+        )
+        session = ort.InferenceSession(str(MODEL), providers=["CPUExecutionProvider"])
+        self.labels = np.asarray(
+            [int(np.argmax(session.run(None, {"input": row[None, :]} )[0][0])) for row in self.features],
+            dtype=np.int64,
+        )
+        self.settings = {"feature_columns": ["f0", "f1", "f2"], "target_column": "label",
+                         "seed": 123, "validation_fraction": 0.2, "preprocessing": {"kind": "none"}}
+
+    def tearDown(self) -> None:
+        self.temporary.cleanup()
+
+    def _source(self, file_format: str) -> tuple[Path, dict]:
+        labels_path = None
+        settings = dict(self.settings)
+        path = self.root / f"data.{file_format}"
+        if file_format == "csv":
+            with path.open("w", newline="", encoding="utf-8") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["f0", "f1", "f2", "label"])
+                writer.writerows([*map(float, row), int(label)] for row, label in zip(self.features, self.labels, strict=True))
+        elif file_format == "parquet":
+            import pyarrow as pa
+            import pyarrow.parquet as pq
+            pq.write_table(pa.table({**{f"f{i}": self.features[:, i] for i in range(3)}, "label": self.labels}), path)
+        elif file_format == "npy":
+            np.save(path, self.features, allow_pickle=False)
+            labels_path = self.root / "labels.npy"
+            np.save(labels_path, self.labels, allow_pickle=False)
+            settings["labels_path"] = str(labels_path)
+        else:
+            np.savez(path, features=self.features, labels=self.labels)
+            settings.update({"feature_array": "features", "label_array": "labels"})
+        return path, settings
+
+    def test_all_supported_formats_prepare_disjoint_partitions_and_run_real_onnx_inference(self) -> None:
+        for file_format in ("csv", "parquet", "npy", "npz"):
+            with self.subTest(file_format=file_format):
+                source, settings = self._source(file_format)
+                settings["source_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+                if settings.get("labels_path"):
+                    settings["labels_sha256"] = hashlib.sha256(Path(settings["labels_path"]).read_bytes()).hexdigest()
+                metadata = inspect_dataset(str(source), settings)
+                self.assertEqual(metadata["row_count"], len(self.labels))
+                model_digest = hashlib.sha256(MODEL.read_bytes()).hexdigest()
+                output = self.root / f"prepared-{file_format}"
+                output.mkdir()
+                result = prepare_dataset(str(source), str(output), str(MODEL), model_digest, settings)
+                calibration = json.loads((output / "calibration-manifest.json").read_text())
+                evaluation = json.loads((output / "validation-manifest.json").read_text())
+                self.assertFalse({row["id"] for row in calibration["samples"]} & {row["id"] for row in evaluation["samples"]})
+                self.assertFalse({row["input_sha256"] for row in calibration["samples"]} & {row["input_sha256"] for row in evaluation["samples"]})
+                self.assertEqual(result["calibration_count"] + result["evaluation_count"], len(self.labels))
+                session = ort.InferenceSession(str(MODEL), providers=["CPUExecutionProvider"])
+                for sample in evaluation["samples"]:
+                    tensor = np.fromfile(output / sample["input_path"], dtype="<f4").reshape(1, 3)
+                    prediction = int(np.argmax(session.run(None, {"input": tensor})[0][0]))
+                    self.assertEqual(prediction, sample["label"])
+
+    def test_split_is_stable_and_preprocessing_uses_training_partition_only(self) -> None:
+        source, settings = self._source("csv")
+        settings.update({"source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                         "preprocessing": {"kind": "standardize"}})
+        model_digest = hashlib.sha256(MODEL.read_bytes()).hexdigest()
+        first, second = self.root / "first", self.root / "second"
+        first.mkdir(); second.mkdir()
+        prepare_dataset(str(source), str(first), str(MODEL), model_digest, settings)
+        prepare_dataset(str(source), str(second), str(MODEL), model_digest, settings)
+        self.assertEqual((first / "dataset-config.json").read_bytes(), (second / "dataset-config.json").read_bytes())
+        self.assertEqual((first / "validation-manifest.json").read_bytes(), (second / "validation-manifest.json").read_bytes())
+
+    def test_rejects_wrong_feature_count_missing_values_and_wrong_npz_keys(self) -> None:
+        source, settings = self._source("csv")
+        with self.assertRaisesRegex(DatasetFailure, "does not match model input shape"):
+            wrong = dict(settings, feature_columns=["f0", "f1"])
+            wrong["source_sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
+            output = self.root / "wrong-shape"; output.mkdir()
+            prepare_dataset(str(source), str(output), str(MODEL), hashlib.sha256(MODEL.read_bytes()).hexdigest(), wrong)
+        missing = self.root / "missing.csv"
+        missing.write_text("f0,f1,f2,label\n1,,0,0\n0,1,0,1\n", encoding="utf-8")
+        with self.assertRaisesRegex(DatasetFailure, "require an explicit"):
+            missing_settings = dict(settings, source_sha256=hashlib.sha256(missing.read_bytes()).hexdigest())
+            output = self.root / "missing-out"; output.mkdir()
+            prepare_dataset(str(missing), str(output), str(MODEL), hashlib.sha256(MODEL.read_bytes()).hexdigest(), missing_settings)
+        archive = self.root / "bad.npz"; np.savez(archive, x=self.features, y=self.labels)
+        with self.assertRaisesRegex(DatasetFailure, "feature_array"):
+            inspect_dataset(str(archive), {"feature_array": "absent", "label_array": "y"})
+
+
+if __name__ == "__main__":
+    unittest.main()
