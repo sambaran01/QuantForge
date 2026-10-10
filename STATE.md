@@ -27,7 +27,19 @@
 - Real end-to-end tests include image-folder static quantization + Autopilot, image-manifest inference through actual ORT, one-million-row CSV Autopilot through actual ORT, native operator profiling, and profile persistence/reload.
 - **Release package verification is pending.** Clean-source package and `cargo xtask verify`, locked offline release builds, packaged executable hash, and final cross-phase smoke remain to be run. A packaged interactive desktop flow is not claimed.
 
-**Next:** rerun lint after the warning cleanup; finish docs, locked release builds, and release package/manifest verification. Report GUI workflow as unverified if desktop window automation remains unavailable.
+**Next:** keep the documented stream limitations explicit; extend bounded readers/contracts and exercise packaged desktop interactions when graphical automation is available.
+
+### Final integration and release verification
+
+- Commits: `bc3a1c2` (`feat: add bounded evaluation and ONNX profiling`) and `2549998` (`docs: record image streaming and profiling scope`).
+- Both `cargo build --workspace --release --locked --offline` and `cargo build --manifest-path apps/desktop/src-tauri/Cargo.toml --release --locked --offline` passed.
+- `cargo xtask package` passed on clean commit `2549998b5a037b73f1a098eabb1950de9658a7a1`: native CTest 21/21; bundled Python worker build and standalone ONNX Runtime quantization smoke; production frontend/Tauri build; portable staging with 789 hashed files (228,010,636 bytes) and 136 x64 PE files; six-second executable startup with Vite port 1420 unbound. `cargo xtask verify` independently passed all 789 hashes/sizes, x64 checks, and startup.
+- The exact packaged CLI and packaged workers completed an image-folder dataset-preparation and Autopilot workflow against the real JPEG/PNG classifier fixture. Four image samples split 2 calibration/2 held-out. Baseline accuracy was 1.0; static QDQ candidate was created, measured, and achieved 1.0 accuracy; report status was succeeded and `experiments.sqlite` was created. Dynamic quantization was not produced for this fixture. This is packaged CLI/native/quantizer workflow evidence, not an interactive desktop UI run.
+- The exact packaged CLI/native worker also profiled the real Conv/Flatten image fixture through ONNX Runtime: 8 operator events over 2 profiling iterations, `Conv` 4 invocations/246 µs total/61.5 µs average, `Flatten` 4/94 µs/23.5 µs, CPUExecutionProvider, units microseconds. This validates packaged profile event capture, not packaged Graph Explorer visualization.
+- `releases\\windows-x64\\QuantForge.exe` SHA-256 at package commit: `1988C259CEF4BFE8CAD062E2F0F0D951A53F8E433F23B82CFCB333749C6B805F`.
+- GUI automation could not target a Windows app: the available CUA surface reported no enumerated apps. The Graph Explorer component test and Tauri backend tests pass, but packaged desktop image mapping/run/restore and profile heatmap interaction are not claimed as manually verified. The startup guard verifies launch/assets and unbound dev port only.
+- Phase outcome remains **PARTIAL** for Phases 2, 3 and 4 against the user’s full acceptance criteria: raw image inference and a compatible static-quantization fixture are verified; one-million-row numeric CSV streaming is verified; and actual operator profiling/persistence/Graph Explorer components are implemented and tested. Broader streaming formats/contracts and full interactive packaged desktop cross-phase workflow remain incomplete/unverified.
+- `cargo xtask test` passed after the final code change; frontend lint was separately rerun clean after fixing two test-only lint warnings. No source changes followed the clean package except this release evidence update.
 
 ## Typed tensor inference v2 implementation (2026-10-10)
 
