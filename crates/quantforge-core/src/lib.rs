@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod quantization;
 pub mod store;
 pub mod tensor_dataset;
+pub mod typed_inference;
 pub mod worker;
 
 /// Product version from the Cargo package metadata.

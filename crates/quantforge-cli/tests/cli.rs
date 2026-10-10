@@ -374,6 +374,185 @@ fn inspect_command_runs_the_native_onnx_worker() {
 
 #[cfg(windows)]
 #[test]
+fn typed_infer_command_uses_protocol_v2_with_real_onnx_runtime() {
+    use quantforge_core::input_contract::{
+        ModelTensorElementType as DType, ModelTensorSpec, OutputAdapterV2, TensorContractV2,
+        TensorDimension as Dim, TensorLayout as Layout,
+    };
+    use quantforge_core::typed_inference::{TypedInferencePayload, TypedTensorPayload};
+    use serde_json::json;
+
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model = repository.join("native/benchmark-worker/tests/fixtures/typed-two-input.onnx");
+    let worker =
+        repository.join("build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe");
+    let root = std::env::temp_dir().join(format!("quantforge-typed-infer-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let payload_path = root.join("payload.json");
+    let payload = TypedInferencePayload {
+        contract: TensorContractV2 {
+            schema_version: 2,
+            inputs: vec![
+                ModelTensorSpec {
+                    name: "left".into(),
+                    element_type: DType::Float32,
+                    shape: vec![Dim::Dynamic("batch".into()), Dim::Fixed(1)],
+                    layout: Layout::Nc,
+                    source: Some("features".into()),
+                },
+                ModelTensorSpec {
+                    name: "right".into(),
+                    element_type: DType::Int64,
+                    shape: vec![Dim::Dynamic("batch".into()), Dim::Fixed(1)],
+                    layout: Layout::Nc,
+                    source: Some("token".into()),
+                },
+            ],
+            outputs: vec![
+                ModelTensorSpec {
+                    name: "sum".into(),
+                    element_type: DType::Float32,
+                    shape: vec![Dim::Dynamic("batch".into()), Dim::Fixed(1)],
+                    layout: Layout::Nc,
+                    source: None,
+                },
+                ModelTensorSpec {
+                    name: "scores".into(),
+                    element_type: DType::Float32,
+                    shape: vec![Dim::Dynamic("batch".into()), Dim::Fixed(2)],
+                    layout: Layout::Nc,
+                    source: None,
+                },
+            ],
+            output_adapter: OutputAdapterV2::Scores {
+                tensor: "scores".into(),
+                class_dimension: 1,
+                labels: vec!["positive".into(), "negative".into()],
+                logits: true,
+                top_k: 2,
+            },
+        },
+        tensors: vec![
+            TypedTensorPayload {
+                name: "left".into(),
+                element_type: DType::Float32,
+                shape: vec![1, 1],
+                layout: "nc".into(),
+                data: vec![json!(3.0)],
+            },
+            TypedTensorPayload {
+                name: "right".into(),
+                element_type: DType::Int64,
+                shape: vec![1, 1],
+                layout: "nc".into(),
+                data: vec![json!(2)],
+            },
+        ],
+        labels: Some(vec![0]),
+    };
+    std::fs::write(&payload_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["infer", "--model"])
+        .arg(model)
+        .args(["--payload"])
+        .arg(payload_path)
+        .args(["--worker"])
+        .arg(worker)
+        .arg("--json")
+        .output()
+        .expect("typed CLI launches");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(response["execution_provider"], "CPUExecutionProvider");
+    assert_eq!(response["inputs"], 2);
+    assert_eq!(response["outputs"][0]["name"], "sum");
+    assert_eq!(response["outputs"][0]["data"][0], 5.0);
+    assert_eq!(response["outputs"][1]["name"], "scores");
+    assert_eq!(response["evaluation"]["top1_accuracy"], 1.0);
+    assert_eq!(response["evaluation"]["top_k_accuracy"], 1.0);
+    assert_eq!(response["evaluation"]["predictions"][0], "positive");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(windows)]
+#[test]
+fn typed_infer_evaluates_real_classification_scores_with_topk() {
+    use quantforge_core::input_contract::{
+        ModelTensorElementType as DType, ModelTensorSpec, OutputAdapterV2, TensorContractV2,
+        TensorDimension as Dim, TensorLayout as Layout,
+    };
+    use quantforge_core::typed_inference::{TypedInferencePayload, TypedTensorPayload};
+    use serde_json::json;
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = std::env::temp_dir().join(format!("quantforge-typed-eval-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let payload_path = root.join("payload.json");
+    let payload = TypedInferencePayload {
+        contract: TensorContractV2 {
+            schema_version: 2,
+            inputs: vec![ModelTensorSpec {
+                name: "input".into(),
+                element_type: DType::Float32,
+                shape: vec![Dim::Dynamic("batch".into()), Dim::Fixed(3)],
+                layout: Layout::Nc,
+                source: Some("features".into()),
+            }],
+            outputs: vec![ModelTensorSpec {
+                name: "output".into(),
+                element_type: DType::Float32,
+                shape: vec![Dim::Dynamic("batch".into()), Dim::Fixed(2)],
+                layout: Layout::Nc,
+                source: None,
+            }],
+            output_adapter: OutputAdapterV2::Scores {
+                tensor: "output".into(),
+                class_dimension: 1,
+                labels: vec!["zero".into(), "one".into()],
+                logits: true,
+                top_k: 2,
+            },
+        },
+        tensors: vec![TypedTensorPayload {
+            name: "input".into(),
+            element_type: DType::Float32,
+            shape: vec![1, 3],
+            layout: "nc".into(),
+            data: vec![json!(2.0), json!(4.0), json!(6.0)],
+        }],
+        labels: Some(vec![1]),
+    };
+    std::fs::write(&payload_path, serde_json::to_vec(&payload).unwrap()).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["infer", "--model"])
+        .arg(repository.join("native/benchmark-worker/tests/fixtures/tiny-classifier-1x3.onnx"))
+        .args(["--payload"])
+        .arg(payload_path)
+        .args(["--worker"])
+        .arg(
+            repository
+                .join("build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe"),
+        )
+        .arg("--json")
+        .output()
+        .expect("typed evaluation launches");
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let response: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(response["evaluation"]["top1_accuracy"], 1.0);
+    assert_eq!(response["evaluation"]["top_k_accuracy"], 1.0);
+    assert_eq!(response["evaluation"]["predictions"][0], "one");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[cfg(windows)]
+#[test]
 fn evaluate_tensors_runs_manifest_contract_through_native_inference_and_benchmark() {
     use quantforge_core::dataset::{DatasetManifest, DatasetSample};
     use quantforge_core::input_contract::{

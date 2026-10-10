@@ -3,6 +3,235 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Typed model boundary contract. Version 1 remains the preprocessing/evaluation
+/// contract; this version describes the complete model tensor boundary.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TensorContractV2 {
+    pub schema_version: u32,
+    pub inputs: Vec<ModelTensorSpec>,
+    pub outputs: Vec<ModelTensorSpec>,
+    pub output_adapter: OutputAdapterV2,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelTensorSpec {
+    pub name: String,
+    pub element_type: ModelTensorElementType,
+    pub shape: Vec<TensorDimension>,
+    pub layout: TensorLayout,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTensorElementType {
+    Float32,
+    Float16,
+    Float64,
+    Int32,
+    Int64,
+    Uint8,
+    Int8,
+    Bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TensorLayout {
+    Unspecified,
+    Scalar,
+    Nc,
+    Nchw,
+    Nhwc,
+    Explicit,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum OutputAdapterV2 {
+    Raw {
+        tensor: String,
+    },
+    Scores {
+        tensor: String,
+        class_dimension: usize,
+        labels: Vec<String>,
+        logits: bool,
+        top_k: usize,
+    },
+    Binary {
+        tensor: String,
+        positive_index: usize,
+        threshold: f64,
+        logits: bool,
+    },
+    ClassIndex {
+        tensor: String,
+        labels: Vec<String>,
+    },
+}
+
+impl TensorContractV2 {
+    pub fn validate(&self) -> Result<(), InputContractError> {
+        if self.schema_version != 2 {
+            return Err(InputContractError("unsupported tensor contract version"));
+        }
+        if self.inputs.is_empty()
+            || self.inputs.len() > 64
+            || self.outputs.is_empty()
+            || self.outputs.len() > 64
+        {
+            return Err(InputContractError(
+                "contract must declare 1..=64 inputs and outputs",
+            ));
+        }
+        let mut inputs = BTreeSet::new();
+        let mut outputs = BTreeSet::new();
+        validate_model_tensor_specs(&self.inputs, &mut inputs)?;
+        validate_model_tensor_specs(&self.outputs, &mut outputs)?;
+        match &self.output_adapter {
+            OutputAdapterV2::Raw { tensor } => {
+                if !outputs.contains(tensor.as_str()) {
+                    return Err(InputContractError(
+                        "raw adapter must select a declared output tensor",
+                    ));
+                }
+            }
+            OutputAdapterV2::Scores {
+                tensor,
+                class_dimension,
+                labels,
+                top_k,
+                ..
+            } => {
+                let spec = self
+                    .outputs
+                    .iter()
+                    .find(|spec| spec.name == *tensor)
+                    .ok_or(InputContractError(
+                        "scores adapter must select a declared output",
+                    ))?;
+                validate_output_selection(tensor, *class_dimension, labels, *top_k, &outputs)?;
+                if !matches!(
+                    spec.element_type,
+                    ModelTensorElementType::Float16
+                        | ModelTensorElementType::Float32
+                        | ModelTensorElementType::Float64
+                ) || *class_dimension >= spec.shape.len()
+                    || matches!(spec.shape.get(*class_dimension), Some(TensorDimension::Fixed(classes)) if *classes < 2 || *top_k > *classes as usize || (!labels.is_empty() && labels.len() != *classes as usize))
+                {
+                    return Err(InputContractError("scores output must be floating point with a valid class dimension and matching class labels"));
+                }
+            }
+            OutputAdapterV2::Binary {
+                tensor,
+                positive_index,
+                threshold,
+                ..
+            } => {
+                let spec = self
+                    .outputs
+                    .iter()
+                    .find(|spec| spec.name == *tensor)
+                    .ok_or(InputContractError(
+                        "binary adapter must select a declared output",
+                    ))?;
+                if !outputs.contains(tensor.as_str())
+                    || *positive_index > 1
+                    || !threshold.is_finite()
+                    || !(0.0..=1.0).contains(threshold)
+                    || !matches!(
+                        spec.element_type,
+                        ModelTensorElementType::Float16
+                            | ModelTensorElementType::Float32
+                            | ModelTensorElementType::Float64
+                    )
+                    || spec.shape.len() > 2
+                {
+                    return Err(InputContractError("binary adapter requires a declared output, positive index 0 or 1, and threshold in [0,1]"));
+                }
+            }
+            OutputAdapterV2::ClassIndex { tensor, labels } => {
+                let spec = self
+                    .outputs
+                    .iter()
+                    .find(|spec| spec.name == *tensor)
+                    .ok_or(InputContractError(
+                        "class-index adapter must select a declared output",
+                    ))?;
+                if !outputs.contains(tensor.as_str())
+                    || labels.len() < 2
+                    || labels.iter().any(String::is_empty)
+                    || !matches!(
+                        spec.element_type,
+                        ModelTensorElementType::Int32
+                            | ModelTensorElementType::Int64
+                            | ModelTensorElementType::Uint8
+                            | ModelTensorElementType::Int8
+                    )
+                    || spec.shape.len() != 1
+                {
+                    return Err(InputContractError("class-index adapter requires a declared output and at least two non-empty labels"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn validate_model_tensor_specs<'a>(
+    specs: &'a [ModelTensorSpec],
+    names: &mut BTreeSet<&'a str>,
+) -> Result<(), InputContractError> {
+    for spec in specs {
+        if !valid_name(&spec.name)
+            || !names.insert(spec.name.as_str())
+            || spec.shape.is_empty()
+            || spec.shape.len() > 16
+        {
+            return Err(InputContractError(
+                "tensor names must be unique and tensor rank must be between 1 and 16",
+            ));
+        }
+        for dimension in &spec.shape {
+            match dimension {
+                TensorDimension::Fixed(size) if *size == 0 => {
+                    return Err(InputContractError(
+                        "fixed tensor dimensions must be positive",
+                    ))
+                }
+                TensorDimension::Dynamic(name) if !valid_name(name) => {
+                    return Err(InputContractError(
+                        "dynamic dimensions require a valid symbolic name",
+                    ))
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_output_selection(
+    tensor: &str,
+    class_dimension: usize,
+    labels: &[String],
+    top_k: usize,
+    outputs: &BTreeSet<&str>,
+) -> Result<(), InputContractError> {
+    if !outputs.contains(tensor)
+        || class_dimension > 15
+        || top_k == 0
+        || (!labels.is_empty() && (labels.len() < 2 || labels.iter().any(String::is_empty)))
+    {
+        return Err(InputContractError("scores adapter requires a declared output, valid class dimension, non-zero top-k, and valid optional labels"));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct InputContractV1 {
@@ -309,6 +538,92 @@ impl std::error::Error for InputContractError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn typed_contract_roundtrips_multiple_named_inputs_and_output_adapters() {
+        let contract = TensorContractV2 {
+            schema_version: 2,
+            inputs: vec![
+                ModelTensorSpec {
+                    name: "features".into(),
+                    element_type: ModelTensorElementType::Float16,
+                    shape: vec![
+                        TensorDimension::Dynamic("batch".into()),
+                        TensorDimension::Fixed(3),
+                    ],
+                    layout: TensorLayout::Nc,
+                    source: Some("features".into()),
+                },
+                ModelTensorSpec {
+                    name: "token_ids".into(),
+                    element_type: ModelTensorElementType::Int64,
+                    shape: vec![
+                        TensorDimension::Dynamic("batch".into()),
+                        TensorDimension::Fixed(1),
+                    ],
+                    layout: TensorLayout::Explicit,
+                    source: Some("token_ids".into()),
+                },
+            ],
+            outputs: vec![ModelTensorSpec {
+                name: "scores".into(),
+                element_type: ModelTensorElementType::Float32,
+                shape: vec![
+                    TensorDimension::Dynamic("batch".into()),
+                    TensorDimension::Fixed(3),
+                ],
+                layout: TensorLayout::Nc,
+                source: None,
+            }],
+            output_adapter: OutputAdapterV2::Scores {
+                tensor: "scores".into(),
+                class_dimension: 1,
+                labels: vec!["a".into(), "b".into(), "c".into()],
+                logits: true,
+                top_k: 2,
+            },
+        };
+        contract.validate().unwrap();
+        let encoded = serde_json::to_vec(&contract).unwrap();
+        let decoded: TensorContractV2 = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, contract);
+    }
+
+    #[test]
+    fn typed_contract_rejects_duplicate_names_bad_output_selection_and_static_shape_errors() {
+        let mut contract = TensorContractV2 {
+            schema_version: 2,
+            inputs: vec![ModelTensorSpec {
+                name: "x".into(),
+                element_type: ModelTensorElementType::Uint8,
+                shape: vec![
+                    TensorDimension::Dynamic("batch".into()),
+                    TensorDimension::Fixed(2),
+                ],
+                layout: TensorLayout::Nhwc,
+                source: None,
+            }],
+            outputs: vec![ModelTensorSpec {
+                name: "y".into(),
+                element_type: ModelTensorElementType::Int32,
+                shape: vec![TensorDimension::Dynamic("batch".into())],
+                layout: TensorLayout::Explicit,
+                source: None,
+            }],
+            output_adapter: OutputAdapterV2::Raw { tensor: "y".into() },
+        };
+        contract.validate().unwrap();
+        contract.inputs.push(contract.inputs[0].clone());
+        assert!(contract.validate().is_err());
+        contract.inputs.pop();
+        contract.output_adapter = OutputAdapterV2::Binary {
+            tensor: "missing".into(),
+            positive_index: 0,
+            threshold: 0.5,
+            logits: false,
+        };
+        assert!(contract.validate().is_err());
+    }
 
     fn valid_contract() -> InputContractV1 {
         InputContractV1 {

@@ -1,0 +1,39 @@
+QuantForge fixture generator:Ã
+/
+right	right_f32
+cast_right"Cast*	
+to 
+'
+left
+	right_f32sum
+sum_inputs"Add
+"
+sumnegativenegative_sum"Neg
+@
+sum
+negativescoresscores_from_inputs"Concat*
+axis typed_two_inputZ
+left
+
+
+
+
+Z
+right
+
+
+
+
+b
+sum
+
+
+
+
+b
+scores
+
+
+
+
+B

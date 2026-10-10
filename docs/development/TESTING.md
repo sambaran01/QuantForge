@@ -15,6 +15,7 @@ Constraint arithmetic (MiB vs MB, percentage points), candidate lifecycle transi
 - Oversize candidate rejection, no-feasible-candidate report, timeout/cancellation and worker crash recovery.
 - Offline operation and missing runtime dependency diagnostics.
 - Windows native worker: CMake/MSVC build with warnings as errors, protocol error mapping, ONNX model metadata, float32 inference output, tensor-shape rejection, and serial benchmark report fields. Run with ctest --test-dir build/native/benchmark-worker -C Release --output-on-failure after native dependency provisioning.
+- Protocol v2 typed inference: real ONNX Runtime fixtures for float32, float16, float64, int32, int64, uint8, int8, bool, symbolic batch dimensions, and multi-input/output data flow. Rust CLI integration must include a real typed multi-input classifier and verify classification metrics. CMake generates auxiliary typed fixtures in the build directory using the dependency-free fixture generator.
 
 The current native test model is a 124-byte generated ONNX Identity graph. It verifies runtime loading and data flow, not support for a production classification model or dataset.
 

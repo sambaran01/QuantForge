@@ -9,6 +9,7 @@ use std::fmt::{self, Display, Formatter};
 
 /// Current worker protocol version.
 pub const WORKER_PROTOCOL_VERSION: u32 = 1;
+pub const TYPED_WORKER_PROTOCOL_VERSION: u32 = 2;
 
 /// A JSON object used for operation-specific worker input and output values.
 pub type JsonObject = BTreeMap<String, Value>;
@@ -36,8 +37,30 @@ impl WorkerRequest {
         timeout_seconds: u64,
         output_dir: impl Into<String>,
     ) -> Result<Self, ProtocolViolation> {
+        Self::new_versioned(
+            WORKER_PROTOCOL_VERSION,
+            request_id,
+            operation,
+            inputs,
+            settings,
+            timeout_seconds,
+            output_dir,
+        )
+    }
+
+    /// Builds an explicitly versioned request. Protocol v2 is reserved for
+    /// typed tensor inference; all existing operations remain on v1.
+    pub fn new_versioned(
+        protocol_version: u32,
+        request_id: impl Into<String>,
+        operation: impl Into<String>,
+        inputs: JsonObject,
+        settings: JsonObject,
+        timeout_seconds: u64,
+        output_dir: impl Into<String>,
+    ) -> Result<Self, ProtocolViolation> {
         let request = Self {
-            protocol_version: WORKER_PROTOCOL_VERSION,
+            protocol_version,
             request_id: request_id.into(),
             operation: operation.into(),
             inputs,
@@ -55,6 +78,13 @@ impl WorkerRequest {
         if self.operation.is_empty() {
             return Err(ProtocolViolation::EmptyOperation);
         }
+        if self.protocol_version == TYPED_WORKER_PROTOCOL_VERSION && self.operation != "typed_infer"
+        {
+            return Err(ProtocolViolation::OperationNotSupportedByVersion);
+        }
+        if self.protocol_version == TYPED_WORKER_PROTOCOL_VERSION && !self.settings.is_empty() {
+            return Err(ProtocolViolation::OperationNotSupportedByVersion);
+        }
         if self.output_dir.is_empty() {
             return Err(ProtocolViolation::EmptyOutputDirectory);
         }
@@ -70,6 +100,20 @@ impl WorkerRequest {
         response.validate()?;
         if self.request_id != response.request_id() {
             return Err(ProtocolViolation::RequestIdMismatch);
+        }
+        let response_version = match response {
+            WorkerResponse::Ok {
+                protocol_version, ..
+            }
+            | WorkerResponse::Error {
+                protocol_version, ..
+            }
+            | WorkerResponse::Cancelled {
+                protocol_version, ..
+            } => *protocol_version,
+        };
+        if self.protocol_version != response_version {
+            return Err(ProtocolViolation::UnsupportedVersion(response_version));
         }
         Ok(())
     }
@@ -215,7 +259,7 @@ impl WorkerResponse {
 }
 
 fn validate_common(version: u32, request_id: &str) -> Result<(), ProtocolViolation> {
-    if version != WORKER_PROTOCOL_VERSION {
+    if version != WORKER_PROTOCOL_VERSION && version != TYPED_WORKER_PROTOCOL_VERSION {
         return Err(ProtocolViolation::UnsupportedVersion(version));
     }
     if request_id.is_empty() {
@@ -250,6 +294,7 @@ pub enum ProtocolViolation {
     EmptyErrorMessage,
     InvalidDuration,
     RequestIdMismatch,
+    OperationNotSupportedByVersion,
 }
 
 impl Display for ProtocolViolation {
@@ -268,6 +313,9 @@ impl Display for ProtocolViolation {
             }
             Self::RequestIdMismatch => {
                 formatter.write_str("worker response request_id does not match request")
+            }
+            Self::OperationNotSupportedByVersion => {
+                formatter.write_str("worker operation is not supported by this protocol version")
             }
         }
     }
@@ -321,10 +369,18 @@ mod tests {
     use serde_json::{json, Value};
 
     const PROTOCOL_SCHEMA: &str = include_str!("../../../schemas/worker-protocol-v1.schema.json");
+    const TYPED_PROTOCOL_SCHEMA: &str =
+        include_str!("../../../schemas/worker-protocol-v2.schema.json");
 
     fn schema_validator() -> jsonschema::Validator {
         let schema: Value = serde_json::from_str(PROTOCOL_SCHEMA).expect("valid schema JSON");
         jsonschema::validator_for(&schema).expect("valid worker protocol schema")
+    }
+
+    fn typed_schema_validator() -> jsonschema::Validator {
+        let schema: Value =
+            serde_json::from_str(TYPED_PROTOCOL_SCHEMA).expect("valid v2 schema JSON");
+        jsonschema::validator_for(&schema).expect("valid v2 worker protocol schema")
     }
 
     fn assert_schema_valid(value: &Value) {
@@ -420,7 +476,7 @@ mod tests {
         ));
 
         let wrong_version = WorkerRequest {
-            protocol_version: 2,
+            protocol_version: 3,
             request_id: "r".to_owned(),
             operation: "benchmark".to_owned(),
             inputs: JsonObject::new(),
@@ -430,8 +486,37 @@ mod tests {
         };
         assert_eq!(
             wrong_version.validate(),
-            Err(ProtocolViolation::UnsupportedVersion(2))
+            Err(ProtocolViolation::UnsupportedVersion(3))
         );
+        assert_eq!(
+            WorkerRequest::new_versioned(
+                2,
+                "r",
+                "benchmark",
+                JsonObject::new(),
+                JsonObject::new(),
+                1,
+                "out"
+            )
+            .unwrap_err(),
+            ProtocolViolation::OperationNotSupportedByVersion
+        );
+        let typed = WorkerRequest::new_versioned(
+            2,
+            "r",
+            "typed_infer",
+            JsonObject::new(),
+            JsonObject::new(),
+            1,
+            "out",
+        )
+        .unwrap();
+        assert_eq!(
+            WorkerRequest::from_json_line(&typed.to_json_line().unwrap()).unwrap(),
+            typed
+        );
+        let typed_json = json!({"protocol_version":2,"request_id":"typed","operation":"typed_infer","inputs":{"model_path":"model.onnx","tensors":[{"name":"x","element_type":"int64","shape":[1,3],"layout":"nc","data":[1,2,3]}]},"settings":{},"limits":{"timeout_seconds":1},"output_dir":"out"});
+        assert!(typed_schema_validator().is_valid(&typed_json));
     }
 
     #[test]

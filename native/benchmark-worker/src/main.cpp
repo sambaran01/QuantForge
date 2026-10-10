@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdint>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -16,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -29,6 +31,7 @@ constexpr std::uint64_t kMaximumBenchmarkSamples = 10'000;
 constexpr std::uint64_t kMaximumEvaluationSamples = 100'000;
 constexpr std::uint64_t kMaximumEvaluationTensorBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr std::uint32_t kProtocolVersion = 1;
+constexpr std::uint32_t kTypedProtocolVersion = 2;
 
 class RequestError final : public std::runtime_error {
 public:
@@ -110,6 +113,20 @@ std::string element_type_name(ONNXTensorElementDataType type) {
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT4: return "uint4";
     case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT4: return "int4";
     default: return "undefined";
+    }
+}
+
+std::size_t element_size(ONNXTensorElementDataType type) {
+    switch (type) {
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT: return sizeof(float);
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16: return sizeof(std::uint16_t);
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE: return sizeof(double);
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32: return sizeof(std::int32_t);
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64: return sizeof(std::int64_t);
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8: return sizeof(std::uint8_t);
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8: return sizeof(std::int8_t);
+    case ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL: return sizeof(bool);
+    default: throw RequestError("unsupported ONNX tensor dtype");
     }
 }
 
@@ -381,6 +398,181 @@ Json infer_model(const Json& request) {
                 {"load_duration_ms", load_duration_ms},
                 {"inference_duration_ms", inference_duration_ms},
                 {"outputs", std::move(outputs)}};
+}
+
+struct TypedInputTensor {
+    std::string name;
+    std::vector<std::int64_t> shape;
+    ONNXTensorElementDataType type;
+    std::vector<std::byte> bytes;
+};
+
+template <typename T>
+void append_typed_value(std::vector<std::byte>& destination, const Json& value, std::string_view type_name) {
+    T converted{};
+    if constexpr (std::is_same_v<T, bool>) {
+        if (!value.is_boolean()) throw RequestError("bool tensor values must be JSON booleans");
+        converted = value.get<bool>();
+    } else if constexpr (std::is_integral_v<T>) {
+        if (!value.is_number_integer()) throw RequestError(std::string(type_name) + " tensor values must be integers");
+        if constexpr (std::is_unsigned_v<T>) {
+            std::uint64_t number = value.is_number_unsigned() ? value.get<std::uint64_t>() : static_cast<std::uint64_t>(std::max<std::int64_t>(0, value.get<std::int64_t>()));
+            if ((!value.is_number_unsigned() && value.get<std::int64_t>() < 0) || number > std::numeric_limits<T>::max()) throw RequestError(std::string(type_name) + " tensor value is outside its exact integer range");
+            converted = static_cast<T>(number);
+        } else {
+            std::int64_t number = 0;
+            if (value.is_number_unsigned()) {
+                const auto unsigned_number = value.get<std::uint64_t>();
+                if (unsigned_number > static_cast<std::uint64_t>(std::numeric_limits<T>::max())) throw RequestError(std::string(type_name) + " tensor value is outside its exact integer range");
+                number = static_cast<std::int64_t>(unsigned_number);
+            } else {
+                number = value.get<std::int64_t>();
+                if (number < std::numeric_limits<T>::lowest() || number > std::numeric_limits<T>::max()) throw RequestError(std::string(type_name) + " tensor value is outside its exact integer range");
+            }
+            converted = static_cast<T>(number);
+        }
+    } else {
+        if (!value.is_number()) throw RequestError(std::string(type_name) + " tensor values must be numbers");
+        const auto number = value.get<double>();
+        if (!std::isfinite(number)) throw RequestError(std::string(type_name) + " tensor values must be finite");
+        if (std::abs(number) > static_cast<double>(std::numeric_limits<T>::max()))
+            throw RequestError(std::string(type_name) + " tensor value is outside its representable range");
+        converted = static_cast<T>(number);
+    }
+    const auto* first = reinterpret_cast<const std::byte*>(&converted);
+    destination.insert(destination.end(), first, first + sizeof(T));
+}
+
+TypedInputTensor parse_typed_input(const Ort::Session& session, std::size_t index, const Json& value) {
+    if (!value.is_object() || value.size() != 5 || !value.contains("name") || !value.at("name").is_string() || !value.contains("element_type") || !value.contains("shape") || !value.contains("data") || !value.contains("layout"))
+        throw RequestError("typed input requires name, element_type, shape, data, and layout fields");
+    auto name_owner = session.GetInputNameAllocated(index, Ort::AllocatorWithDefaultOptions{});
+    TypedInputTensor tensor{std::string(name_owner.get()), read_shape(value.at("shape")), ONNX_TENSOR_ELEMENT_DATA_TYPE_UNDEFINED, {}};
+    if (value.at("name").get<std::string>() != tensor.name) throw RequestError("typed input names/order must match ONNX model metadata");
+    if (!value.at("layout").is_string()) throw RequestError("typed input layout must be a string");
+    const auto layout = value.at("layout").get<std::string>();
+    if (layout != "unspecified" && layout != "scalar" && layout != "nc" && layout != "nchw" && layout != "nhwc" && layout != "explicit") throw RequestError("typed input layout is unsupported");
+    const auto declared = value.at("element_type");
+    if (!declared.is_string()) throw RequestError("element_type must be a string");
+    const auto dtype = declared.get<std::string>();
+    if (dtype == "float32") tensor.type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT;
+    else if (dtype == "float16") tensor.type = ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16;
+    else if (dtype == "float64") tensor.type = ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE;
+    else if (dtype == "int32") tensor.type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32;
+    else if (dtype == "int64") tensor.type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64;
+    else if (dtype == "uint8") tensor.type = ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
+    else if (dtype == "int8") tensor.type = ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8;
+    else if (dtype == "bool") tensor.type = ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL;
+    else throw RequestError("unsupported typed tensor dtype '" + dtype + "'");
+    const auto model_info = session.GetInputTypeInfo(index).GetTensorTypeAndShapeInfo();
+    if (model_info.GetElementType() != tensor.type) throw RequestError("input tensor '" + tensor.name + "' dtype does not match the ONNX model");
+    const auto model_shape = model_info.GetShape();
+    if (model_shape.size() != tensor.shape.size()) throw RequestError("input tensor '" + tensor.name + "' rank does not match the ONNX model");
+    std::size_t elements = 1;
+    for (std::size_t dimension = 0; dimension < model_shape.size(); ++dimension) {
+        if (model_shape[dimension] >= 0 && model_shape[dimension] != tensor.shape[dimension]) throw RequestError("input tensor '" + tensor.name + "' shape does not match the ONNX model");
+        const auto size = static_cast<std::size_t>(tensor.shape[dimension]);
+        if (size > kMaximumTensorElements || elements > kMaximumTensorElements / size) throw RequestError("typed input exceeds the 1 Mi-element worker limit");
+        elements *= size;
+    }
+    if (!value.at("data").is_array() || value.at("data").size() != elements) throw RequestError("input tensor data length does not match its shape");
+    tensor.bytes.reserve(elements * 8);
+    for (const auto& item : value.at("data")) {
+        if (tensor.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) append_typed_value<float>(tensor.bytes, item, dtype);
+        else if (tensor.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+            if (!item.is_number()) throw RequestError("float16 tensor values must be numbers");
+            const double number = item.get<double>();
+            if (!std::isfinite(number) || std::abs(number) > std::numeric_limits<float>::max()) throw RequestError("float16 tensor values must be finite and representable");
+            const Ort::Float16_t converted(static_cast<float>(number));
+            if (!std::isfinite(converted.ToFloat())) throw RequestError("float16 tensor value overflows to a non-finite value");
+            const auto* first = reinterpret_cast<const std::byte*>(&converted);
+            tensor.bytes.insert(tensor.bytes.end(), first, first + sizeof(converted));
+        } else if (tensor.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE) append_typed_value<double>(tensor.bytes, item, dtype);
+        else if (tensor.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) append_typed_value<std::int32_t>(tensor.bytes, item, dtype);
+        else if (tensor.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) append_typed_value<std::int64_t>(tensor.bytes, item, dtype);
+        else if (tensor.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) append_typed_value<std::uint8_t>(tensor.bytes, item, dtype);
+        else if (tensor.type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8) append_typed_value<std::int8_t>(tensor.bytes, item, dtype);
+        else append_typed_value<bool>(tensor.bytes, item, dtype);
+    }
+    const auto expected_bytes = elements * static_cast<std::size_t>(element_size(tensor.type));
+    if (tensor.bytes.size() != expected_bytes) throw RequestError("typed tensor buffer size calculation mismatch");
+    return tensor;
+}
+
+Json typed_infer_model(const Json& request) {
+    require_exact_keys(request.at("inputs"), {"model_path", "tensors"}, "typed inference inputs");
+    const auto model_text = required_string(request.at("inputs"), "model_path");
+    const auto tensors_json = request.at("inputs").find("tensors");
+    if (tensors_json == request.at("inputs").end() || !tensors_json->is_array()) throw RequestError("v2 inputs.tensors must be an ordered array");
+    const auto to_path = [](const std::string& text) { std::u8string path; for (unsigned char byte : text) path.push_back(static_cast<char8_t>(byte)); return std::filesystem::path(path); };
+    const auto model = to_path(model_text);
+    std::error_code ec;
+    if (!std::filesystem::is_regular_file(model, ec) || ec) throw RequestError("model_path must identify an existing regular file");
+    Ort::Env environment(ORT_LOGGING_LEVEL_WARNING, "QuantForgeTyped");
+    Ort::SessionOptions options;
+    options.SetExecutionMode(ExecutionMode::ORT_SEQUENTIAL);
+    options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_DISABLE_ALL);
+    options.SetIntraOpNumThreads(1);
+    options.SetInterOpNumThreads(1);
+    Ort::Session session(environment, model.c_str(), options);
+    if (tensors_json->size() != session.GetInputCount()) throw RequestError("v2 must provide exactly one tensor for every ONNX input");
+    std::vector<TypedInputTensor> tensors;
+    std::set<std::string> seen;
+    for (std::size_t index = 0; index < session.GetInputCount(); ++index) {
+        auto tensor = parse_typed_input(session, index, (*tensors_json)[index]);
+        if (!seen.insert(tensor.name).second) throw RequestError("duplicate input tensor name");
+        tensors.push_back(std::move(tensor));
+    }
+    Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
+    std::vector<const char*> input_names;
+    std::vector<Ort::Value> input_values;
+    for (auto& tensor : tensors) {
+        input_names.push_back(tensor.name.c_str());
+        input_values.push_back(Ort::Value::CreateTensor(memory, tensor.bytes.data(), tensor.bytes.size(), tensor.shape.data(), tensor.shape.size(), tensor.type));
+    }
+    Ort::AllocatorWithDefaultOptions allocator;
+    std::vector<Ort::AllocatedStringPtr> output_name_owners;
+    std::vector<const char*> output_names;
+    for (std::size_t index = 0; index < session.GetOutputCount(); ++index) {
+        output_name_owners.push_back(session.GetOutputNameAllocated(index, allocator));
+        output_names.push_back(output_name_owners.back().get());
+    }
+    auto outputs = session.Run(Ort::RunOptions{}, input_names.data(), input_values.data(), input_values.size(), output_names.data(), output_names.size());
+    Json result = Json::array();
+    for (std::size_t index = 0; index < outputs.size(); ++index) {
+        if (!outputs[index].IsTensor()) throw RequestError("typed inference supports tensor outputs only");
+        const auto info = outputs[index].GetTensorTypeAndShapeInfo();
+        const auto count = info.GetElementCount();
+        if (count > kMaximumReturnedTensorElements) throw RequestError("inference output exceeds the 50 Ki-element response limit");
+        Json shape = Json::array();
+        for (const auto dimension : info.GetShape()) shape.push_back(dimension < 0 ? Json(nullptr) : Json(dimension));
+        Json data = Json::array();
+        const auto* raw = static_cast<const std::byte*>(outputs[index].GetTensorRawData());
+        const auto type = info.GetElementType();
+        if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) {
+            const auto* values = reinterpret_cast<const float*>(raw);
+            for (std::size_t element = 0; element < count; ++element) if (!std::isfinite(values[element])) throw RequestError("model produced a non-finite float32 output");
+        } else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE) {
+            const auto* values = reinterpret_cast<const double*>(raw);
+            for (std::size_t element = 0; element < count; ++element) if (!std::isfinite(values[element])) throw RequestError("model produced a non-finite float64 output");
+        } else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+            const auto* values = reinterpret_cast<const std::uint16_t*>(raw);
+            for (std::size_t element = 0; element < count; ++element) if (!std::isfinite(Ort::Float16_t::FromBits(values[element]).ToFloat())) throw RequestError("model produced a non-finite float16 output");
+        }
+        for (std::size_t element = 0; element < count; ++element) {
+            if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT) data.push_back(reinterpret_cast<const float*>(raw)[element]);
+            else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_DOUBLE) data.push_back(reinterpret_cast<const double*>(raw)[element]);
+            else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT32) data.push_back(reinterpret_cast<const std::int32_t*>(raw)[element]);
+            else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT64) data.push_back(reinterpret_cast<const std::int64_t*>(raw)[element]);
+            else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8) data.push_back(reinterpret_cast<const std::uint8_t*>(raw)[element]);
+            else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_INT8) data.push_back(reinterpret_cast<const std::int8_t*>(raw)[element]);
+            else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL) data.push_back(reinterpret_cast<const bool*>(raw)[element]);
+            else if (type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) data.push_back(Ort::Float16_t::FromBits(reinterpret_cast<const std::uint16_t*>(raw)[element]).ToFloat());
+            else throw RequestError("ONNX output has an unsupported tensor dtype");
+        }
+        result.push_back(Json{{"name", output_names[index]}, {"element_type", element_type_name(type)}, {"shape", std::move(shape)}, {"data", std::move(data)}});
+    }
+    return Json{{"runtime_version", Ort::GetVersionString()}, {"execution_provider", "CPUExecutionProvider"}, {"inputs", tensors_json->size()}, {"outputs", std::move(result)}};
 }
 
 Json evaluate_top1_model(const Json& request) {
@@ -857,14 +1049,22 @@ void validate_request(const Json& request) {
     require_exact_keys(request,
                        {"protocol_version", "request_id", "operation", "inputs", "settings", "limits", "output_dir"},
                        "request");
-    if (!request.at("protocol_version").is_number_unsigned() || request.at("protocol_version").get<std::uint64_t>() != kProtocolVersion) {
-        throw RequestError("protocol_version must be 1");
+    if (!request.at("protocol_version").is_number_unsigned() ||
+        (request.at("protocol_version").get<std::uint64_t>() != kProtocolVersion && request.at("protocol_version").get<std::uint64_t>() != kTypedProtocolVersion)) {
+        throw RequestError("protocol_version must be 1 or 2");
     }
     (void)required_string(request, "request_id");
     (void)required_string(request, "operation");
     (void)required_string(request, "output_dir");
     if (!request.at("inputs").is_object() || !request.at("settings").is_object()) {
         throw RequestError("inputs and settings must be JSON objects");
+    }
+    const auto version = request.at("protocol_version").get<std::uint64_t>();
+    if (version == kTypedProtocolVersion && request.at("operation") != "typed_infer") {
+        throw RequestError("protocol v2 currently supports only typed_infer; use protocol v1 for existing operations");
+    }
+    if (request.at("operation") == "typed_infer" && version != kTypedProtocolVersion) {
+        throw RequestError("typed_infer requires protocol_version 2");
     }
     require_exact_keys(request.at("limits"), {"timeout_seconds"}, "limits");
     const auto timeout = request.at("limits").at("timeout_seconds");
@@ -873,8 +1073,8 @@ void validate_request(const Json& request) {
     }
 }
 
-Json error_response(std::string request_id, std::string code, std::string message) {
-    return Json{{"protocol_version", kProtocolVersion},
+Json error_response(std::string request_id, std::string code, std::string message, std::uint32_t version = kProtocolVersion) {
+    return Json{{"protocol_version", version},
                 {"request_id", std::move(request_id)},
                 {"status", "error"},
                 {"error", {{"code", std::move(code)}, {"message", std::move(message)}}}};
@@ -913,7 +1113,9 @@ int main() {
             std::cerr << "invalid worker request: " << error.what() << '\n';
             return 2;
         }
-        std::cout << error_response(request_id, "INVALID_INPUT", error.what()).dump() << '\n';
+        const auto version = request.contains("protocol_version") && request.at("protocol_version").is_number_unsigned()
+            ? static_cast<std::uint32_t>(request.at("protocol_version").get<std::uint64_t>()) : kProtocolVersion;
+        std::cout << error_response(request_id, "INVALID_INPUT", error.what(), version).dump() << '\n';
         return 0;
     }
 
@@ -923,6 +1125,8 @@ int main() {
         Json result;
         if (request.at("operation") == "inspect") {
             result = inspect_model(request);
+        } else if (request.at("operation") == "typed_infer") {
+            result = typed_infer_model(request);
         } else if (request.at("operation") == "infer") {
             result = infer_model(request);
         } else if (request.at("operation") == "benchmark") {
@@ -935,17 +1139,17 @@ int main() {
             throw RequestError("unsupported operation; this worker supports 'inspect', 'infer', 'benchmark', 'evaluate_top1', and 'benchmark_file'");
         }
         const auto elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
-        response = Json{{"protocol_version", kProtocolVersion},
+        response = Json{{"protocol_version", request.at("protocol_version")},
                         {"request_id", request_id},
                         {"status", "ok"},
                         {"result", std::move(result)},
                         {"duration_ms", elapsed}};
     } catch (const RequestError& error) {
-        response = error_response(request_id, "INVALID_INPUT", error.what());
+        response = error_response(request_id, "INVALID_INPUT", error.what(), request.at("protocol_version").get<std::uint32_t>());
     } catch (const Ort::Exception& error) {
-        response = error_response(request_id, "UNSUPPORTED_MODEL", error.what());
+        response = error_response(request_id, "UNSUPPORTED_MODEL", error.what(), request.at("protocol_version").get<std::uint32_t>());
     } catch (const std::exception& error) {
-        response = error_response(request_id, "INTERNAL_ERROR", error.what());
+        response = error_response(request_id, "INTERNAL_ERROR", error.what(), request.at("protocol_version").get<std::uint32_t>());
     }
     std::cout << response.dump() << '\n';
     return std::cout ? 0 : 3;

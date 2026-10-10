@@ -107,6 +107,7 @@ fn main() -> ExitCode {
 Usage:
   quantforge --version
   quantforge inspect --model PATH [--worker PATH] [--graph] [--quantization-worker PATH] [--json]
+  quantforge infer --model PATH --payload JSON [--worker PATH] [--json]
   quantforge dataset inspect --source PATH [--config JSON] [--labels PATH] [--worker PATH] [--json]
   quantforge dataset prepare --source PATH --model PATH --config JSON --output DIR [--labels PATH] [--worker PATH] [--json]
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
@@ -141,6 +142,16 @@ Optimize options:
         Some("inspect") => {
             let options: Vec<String> = arguments.collect();
             match inspect_command(&options) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err((code, message)) => {
+                    eprintln!("{message}");
+                    ExitCode::from(code)
+                }
+            }
+        }
+        Some("infer") => {
+            let options: Vec<String> = arguments.collect();
+            match typed_infer_command(&options) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err((code, message)) => {
                     eprintln!("{message}");
@@ -3199,6 +3210,82 @@ fn inspect_command(options: &[String]) -> Result<(), (u8, String)> {
         quantforge_core::protocol::WorkerResponse::Cancelled { .. } => {
             return Err((3, "model inspection was cancelled".to_owned()));
         }
+    }
+    Ok(())
+}
+
+fn typed_infer_command(options: &[String]) -> Result<(), (u8, String)> {
+    let mut model = None;
+    let mut payload_path = None;
+    let mut worker = None;
+    let mut json_output = false;
+    let mut index = 0;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--json" if !json_output => {
+                json_output = true;
+                index += 1;
+            }
+            option @ ("--model" | "--payload" | "--worker") => {
+                let value = options
+                    .get(index + 1)
+                    .ok_or_else(|| (2, format!("{option} requires a path")))?;
+                if value.is_empty() || value.starts_with("--") {
+                    return Err((2, format!("{option} requires a path")));
+                }
+                let destination = match option {
+                    "--model" => &mut model,
+                    "--payload" => &mut payload_path,
+                    _ => &mut worker,
+                };
+                if destination.replace(PathBuf::from(value)).is_some() {
+                    return Err((2, format!("{option} was provided more than once")));
+                }
+                index += 2;
+            }
+            other => return Err((2, format!("unknown infer option '{other}'"))),
+        }
+    }
+    let model = model.ok_or_else(|| (2, "infer requires --model PATH".to_owned()))?;
+    let payload_path =
+        payload_path.ok_or_else(|| (2, "infer requires --payload JSON".to_owned()))?;
+    let model = std::fs::canonicalize(model)
+        .map_err(|error| (2, format!("cannot access model path: {error}")))?;
+    let payload_bytes = std::fs::read(&payload_path)
+        .map_err(|error| (2, format!("cannot read tensor payload: {error}")))?;
+    if payload_bytes.len() > 4 * 1024 * 1024 {
+        return Err((
+            2,
+            "typed inference payload exceeds the 4 MiB worker limit".into(),
+        ));
+    }
+    let payload: quantforge_core::typed_inference::TypedInferencePayload =
+        serde_json::from_slice(&payload_bytes)
+            .map_err(|error| (2, format!("invalid typed inference payload: {error}")))?;
+    let worker = locate_worker(worker)?;
+    let cwd = std::env::current_dir()
+        .map_err(|error| (3, format!("could not determine current directory: {error}")))?;
+    let result = quantforge_core::typed_inference::infer(
+        &model,
+        &payload,
+        &worker,
+        &cwd,
+        Duration::from_secs(300),
+    )
+    .map_err(|error| (3, error.to_string()))?;
+    if json_output {
+        println!(
+            "{}",
+            serde_json::to_string(&result).map_err(|error| (
+                3,
+                format!("could not serialize typed inference result: {error}")
+            ))?
+        );
+    } else {
+        println!(
+            "Typed ONNX inference succeeded\n{}",
+            serde_json::to_string_pretty(&result).map_err(|error| (3, error.to_string()))?
+        );
     }
     Ok(())
 }

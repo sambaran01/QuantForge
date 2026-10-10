@@ -55,6 +55,25 @@ describe("QuantForge desktop navigation", () => {
     expect(screen.getByRole("heading", { name: "Reports" })).toBeTruthy();
   });
 
+  it("routes a typed tensor payload from Models through the v2 inference command", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "hardware_profile") return Promise.resolve({ logical_processors: 8 });
+      if (command === "list_experiments") return Promise.resolve([]);
+      if (command === "typed_infer") return Promise.resolve({ execution_provider: "CPUExecutionProvider", outputs: [{ name: "scores", shape: [1, 2] }] });
+      return Promise.resolve({});
+    });
+    openMock.mockResolvedValueOnce("C:\\models\\multi-input.onnx").mockResolvedValueOnce("C:\\data\\typed-payload.json");
+    render(<App />);
+    const navigation = within(screen.getByRole("navigation", { name: "Main navigation" }));
+    await user.click(navigation.getByRole("button", { name: /Models/ }));
+    await user.click(screen.getByRole("button", { name: "Browse" }));
+    await user.click(screen.getByRole("button", { name: "Typed inference" }));
+    const typedCall = invokeMock.mock.calls.find(([command]) => command === "typed_infer");
+    expect(typedCall?.[1]).toEqual({ modelPath: "C:\\models\\multi-input.onnx", payloadPath: "C:\\data\\typed-payload.json" });
+    expect(await screen.findByText("Typed inference outputs")).toBeTruthy();
+  });
+
   it("shows elapsed time emitted by the local optimizer while it runs", async () => {
     const user = userEvent.setup();
     let finishOptimization: ((report: Record<string, unknown>) => void) | undefined;

@@ -58,6 +58,15 @@ install(FILES
 
 include(CTest)
 if(BUILD_TESTING)
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(TYPED_FIXTURE_DIR "${CMAKE_CURRENT_BINARY_DIR}/typed-fixtures")
+    execute_process(
+        COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/generate_typed_fixture.py" "${TYPED_FIXTURE_DIR}"
+        RESULT_VARIABLE TYPED_FIXTURE_RESULT
+        ERROR_VARIABLE TYPED_FIXTURE_ERROR)
+    if(NOT TYPED_FIXTURE_RESULT EQUAL 0)
+        message(FATAL_ERROR "Could not generate offline typed ONNX fixtures: ${TYPED_FIXTURE_ERROR}")
+    endif()
     add_test(NAME worker_protocol_invalid_model
         COMMAND ${CMAKE_COMMAND}
             "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
@@ -89,6 +98,32 @@ if(BUILD_TESTING)
             "-DREQUEST=${CMAKE_CURRENT_SOURCE_DIR}/tests/infer-model-request.json"
             "-DMODEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/identity.onnx"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_runs_versioned_typed_inference
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${TYPED_FIXTURE_DIR}/typed-infer-request.json"
+            "-DMODEL_PATH=${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/identity.onnx"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_runs_typed_two_input_inference
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${TYPED_FIXTURE_DIR}/typed-two-input-request.json"
+            "-DMODEL_PATH=${TYPED_FIXTURE_DIR}/typed-two-input.onnx"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    add_test(NAME worker_runs_dynamic_batch_inference
+        COMMAND ${CMAKE_COMMAND}
+            "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+            "-DREQUEST=${TYPED_FIXTURE_DIR}/typed-dynamic-batch-request.json"
+            "-DMODEL_PATH=${TYPED_FIXTURE_DIR}/typed-dynamic-batch.onnx"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    foreach(TENSOR_DTYPE IN ITEMS float16 float64 int32 int64 uint8 int8 bool)
+        add_test(NAME worker_runs_typed_${TENSOR_DTYPE}_inference
+            COMMAND ${CMAKE_COMMAND}
+                "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"
+                "-DREQUEST=${TYPED_FIXTURE_DIR}/typed-${TENSOR_DTYPE}-request.json"
+                "-DMODEL_PATH=${TYPED_FIXTURE_DIR}/typed-identity-${TENSOR_DTYPE}.onnx"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/worker_response_test.cmake")
+    endforeach()
     add_test(NAME worker_benchmarks_cpu_inference
         COMMAND ${CMAKE_COMMAND}
             "-DWORKER=$<TARGET_FILE:quantforge-benchmark-worker>"

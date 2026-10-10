@@ -234,6 +234,30 @@ async fn inspect_model(app: tauri::AppHandle, model_path: String) -> Result<Valu
 }
 
 #[tauri::command]
+async fn typed_infer(
+    app: tauri::AppHandle,
+    model_path: String,
+    payload_path: String,
+) -> Result<Value, String> {
+    let model = canonical_file(&model_path, "ONNX model")?;
+    let payload = canonical_file(&payload_path, "typed tensor payload")?;
+    let metadata = fs::metadata(&payload)
+        .map_err(|error| format!("cannot inspect tensor payload: {error}"))?;
+    if metadata.len() > 4 * 1024 * 1024 {
+        return Err("typed tensor payload exceeds the 4 MiB worker limit".into());
+    }
+    let model_text = model.to_str().ok_or("model path must be valid Unicode")?;
+    let payload_text = payload
+        .to_str()
+        .ok_or("payload path must be valid Unicode")?;
+    cli_json(
+        &app,
+        &["infer", "--model", model_text, "--payload", payload_text],
+    )
+    .await
+}
+
+#[tauri::command]
 async fn inspect_model_graph(app: tauri::AppHandle, model_path: String) -> Result<Value, String> {
     let model = canonical_file(&model_path, "ONNX model")?;
     let model_text = model.to_str().ok_or("model path must be valid Unicode")?;
@@ -964,6 +988,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             hardware_profile,
             inspect_model,
+            typed_infer,
             inspect_model_graph,
             inspect_dataset,
             prepare_dataset,
