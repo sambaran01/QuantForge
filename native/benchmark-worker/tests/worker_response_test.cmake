@@ -98,8 +98,16 @@ else()
         string(JSON event_count GET "${output}" result profiling event_count)
         string(JSON operator_count LENGTH "${output}" result profiling operators)
         string(JSON total_type TYPE "${output}" result profiling total_operator_duration_us)
+        string(JSON minimum_type TYPE "${output}" result profiling operators 0 minimum_duration_us)
+        string(JSON maximum_type TYPE "${output}" result profiling operators 0 maximum_duration_us)
+        string(JSON percentage_type TYPE "${output}" result profiling operators 0 percentage_of_operator_time)
+        string(JSON profile_wall_type TYPE "${output}" result profiling profiled_inference_wall_ms)
+        string(JSON profile_iterations GET "${output}" result profiling profiling_iterations)
         if(NOT instrumented OR NOT unit STREQUAL "microseconds" OR
-           event_count LESS 1 OR operator_count LESS 1 OR NOT total_type STREQUAL "NUMBER")
+           event_count LESS 1 OR operator_count LESS 1 OR NOT total_type STREQUAL "NUMBER" OR
+           NOT minimum_type STREQUAL "NUMBER" OR NOT maximum_type STREQUAL "NUMBER" OR
+           NOT percentage_type STREQUAL "NUMBER" OR NOT profile_wall_type STREQUAL "NUMBER" OR
+           profile_iterations LESS 1)
             message(FATAL_ERROR "ONNX Runtime operator profiling did not produce measured events: ${output}")
         endif()
     elseif(REQUEST MATCHES "typed-dynamic-batch")

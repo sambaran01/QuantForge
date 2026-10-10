@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import heapq
 import json
 import math
 import os
 import shutil
+import tempfile
+import time
 from pathlib import Path
 from typing import Any
 import zipfile
@@ -18,6 +21,25 @@ MAX_ROWS = 100_000
 MAX_FEATURES = 65_536
 MAX_TENSOR_BYTES = 512 * 1024 * 1024
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+
+
+def _publish_progress(stage: str, processed: int, total: int | None = None, batch_size: int | None = None,
+                      started: float | None = None) -> None:
+    """Coalesced sidecar telemetry consumed by the desktop poller; failures never block inference."""
+    destination = os.environ.get("QUANTFORGE_PROGRESS_FILE")
+    if not destination:
+        return
+    elapsed = max(0.0, time.monotonic() - (started if started is not None else time.monotonic()))
+    data = {"stage": stage, "records_processed": processed, "total_records": total,
+            "throughput_records_per_second": processed / elapsed if elapsed else 0.0,
+            "elapsed_ms": int(elapsed * 1000), "active_batch_size": batch_size,
+            "status": "running", "memory_bytes": None}
+    temporary = Path(destination + f".{os.getpid()}.tmp")
+    try:
+        temporary.write_text(json.dumps(data, separators=(",", ":")), encoding="utf-8")
+        os.replace(temporary, destination)
+    except OSError:
+        temporary.unlink(missing_ok=True)
 
 
 class DatasetFailure(Exception):
@@ -75,7 +97,7 @@ def inspect_dataset(source_path: str, settings: dict[str, Any]) -> dict[str, Any
     """Return actual source schema and a small preview; never infers a target column."""
     source_candidate = Path(source_path).resolve(strict=True)
     if source_candidate.is_dir():
-        return _inspect_image_folder(source_candidate)
+        return _inspect_image_folder(source_candidate, settings)
     path = _safe_file(source_path, "dataset", MAX_STREAM_FILE_BYTES)
     file_format = _format(path)
     if file_format == "csv" and settings.get("image_manifest"):
@@ -90,31 +112,26 @@ def inspect_dataset(source_path: str, settings: dict[str, Any]) -> dict[str, Any
     feature_array = settings.get("feature_array")
     label_array = settings.get("label_array")
     if not feature_array and not label_array:
-        _validate_npz_expansion(path)
         try:
-            import numpy as np
-            with np.load(path, allow_pickle=False) as archive:
-                arrays = [{"name": name, "shape": list(archive[name].shape), "dtype": str(archive[name].dtype)} for name in sorted(archive.files)]
+            arrays = _inspect_npz_headers(path)
+            source_hash, source_bytes = _hash_stream_file(path)
             return {"schema_version": 1, "format": "npz", "source_path": str(path), "row_count": None,
                     "columns": [{"name": item["name"], "dtype": item["dtype"]} for item in arrays],
-                    "arrays": arrays, "preview": [], "sha256": _hash_file(path)[0]}
+                    "arrays": arrays, "preview": [], "source_bytes": source_bytes, "sha256": source_hash}
         except (OSError, ValueError, TypeError, KeyError) as error:
             raise DatasetFailure("INVALID_INPUT", f"could not inspect NPZ arrays: {error}") from error
+    if file_format == "npz":
+        return _inspect_npz_selected(path, feature_array, label_array, settings)
     return _inspect_numpy(path, None, feature_array, label_array, "npz")
 
 
 def _image_files(root: Path) -> list[Path]:
     files = []
-    for path in root.rglob("*"):
-        if path.suffix.lower() not in IMAGE_EXTENSIONS:
-            continue
-        resolved = path.resolve(strict=True)
-        if not resolved.is_relative_to(root):
-            raise DatasetFailure("INVALID_INPUT", "image dataset contains a path outside its root")
-        if not resolved.is_file():
-            raise DatasetFailure("INVALID_INPUT", "image dataset entry is not a regular file")
-        files.append(resolved)
-    return sorted(files, key=lambda path: (path.relative_to(root).as_posix().casefold(), path.relative_to(root).as_posix()))
+    for path in _iter_image_files(root):
+        files.append(path)
+        if len(files) > MAX_ROWS:
+            raise DatasetFailure("RESOURCE_LIMIT", f"materialized image preparation is capped at {MAX_ROWS} files; enable streaming mode")
+    return files
 
 
 def _image_source_digest(root: Path, files: list[Path]) -> tuple[str, int]:
@@ -130,26 +147,131 @@ def _image_source_digest(root: Path, files: list[Path]) -> tuple[str, int]:
     return digest.hexdigest(), total
 
 
-def _iter_image_files(root: Path):
-    """Yield safe image paths in deterministic depth-first order without a dataset-sized list."""
-    stack = [root]
-    while stack:
-        directory = stack.pop()
+def _image_sort_key(relative: str) -> tuple[str, str]:
+    return relative.casefold(), relative
+
+
+def _iter_image_files(root: Path, *, cancel_file: str | None = None,
+                      temporary_disk_budget_bytes: int = 4 * 1024 * 1024 * 1024):
+    """Globally sort safe image paths using bounded external-sort runs."""
+    chunk_limit = 8192
+    merge_fan_in = 32
+    chunk: list[tuple[str, str]] = []
+    checked = 0
+    with tempfile.TemporaryDirectory(prefix="quantforge-image-sort-") as temporary:
+        temp_root = Path(temporary)
+        runs: list[Path] = []
+        temporary_bytes = 0
+
+        def cancelled() -> None:
+            if cancel_file and Path(cancel_file).is_file():
+                raise DatasetFailure("CANCELLED", "streaming image preparation was cancelled")
+
+        def write_run(items: list[tuple[str, str]], run_path: Path) -> None:
+            nonlocal temporary_bytes
+            items.sort()
+            with run_path.open("w", encoding="utf-8", newline="\n") as target:
+                for folded, relative in items:
+                    cancelled()
+                    line = json.dumps([folded, relative], ensure_ascii=False, separators=(",", ":")) + "\n"
+                    encoded_size = len(line.encode("utf-8"))
+                    if temporary_bytes + encoded_size > temporary_disk_budget_bytes:
+                        raise DatasetFailure("RESOURCE_LIMIT", "image path sorting exceeds the configured temporary disk budget")
+                    target.write(line)
+                    temporary_bytes += encoded_size
+
+        def discovered_images(directory: Path, depth: int = 0):
+            nonlocal checked
+            if depth > 256:
+                raise DatasetFailure("RESOURCE_LIMIT", "image dataset directory nesting exceeds 256 levels")
+            cancelled()
+            try:
+                iterator = os.scandir(directory)
+            except OSError as error:
+                raise DatasetFailure("INVALID_INPUT", f"cannot enumerate image directory '{directory}': {error}") from error
+            with iterator:
+                for entry in iterator:
+                    checked += 1
+                    if checked % 128 == 0:
+                        cancelled()
+                    path = Path(entry.path)
+                    if entry.is_dir(follow_symlinks=False):
+                        yield from discovered_images(path, depth + 1)
+                    elif path.suffix.lower() in IMAGE_EXTENSIONS:
+                        resolved = path.resolve(strict=True)
+                        if not resolved.is_relative_to(root) or not resolved.is_file():
+                            raise DatasetFailure("INVALID_INPUT", "image dataset contains an unsafe or non-file path")
+                        yield resolved
+
+        for image_path in discovered_images(root):
+            relative = image_path.relative_to(root).as_posix()
+            chunk.append(_image_sort_key(relative))
+            if len(chunk) >= chunk_limit:
+                run_path = temp_root / f"run-{len(runs):08d}.jsonl"
+                write_run(chunk, run_path)
+                runs.append(run_path)
+                chunk = []
+
+        if not runs:
+            for _folded, relative in sorted(chunk):
+                yield root / Path(relative)
+            return
+        if chunk:
+            run_path = temp_root / f"run-{len(runs):08d}.jsonl"
+            write_run(chunk, run_path)
+            runs.append(run_path)
+
+        generation = 0
+        while len(runs) > merge_fan_in:
+            merged_runs = []
+            for group_index in range(0, len(runs), merge_fan_in):
+                cancelled()
+                group = runs[group_index:group_index + merge_fan_in]
+                output = temp_root / f"merge-{generation:04d}-{len(merged_runs):08d}.jsonl"
+                streams = [path.open("r", encoding="utf-8") for path in group]
+                iterators = []
+                for stream in streams:
+                    def rows(handle=stream):
+                        for line in handle:
+                            folded, relative = json.loads(line)
+                            yield folded, relative
+                    iterators.append(rows())
+                try:
+                    with output.open("w", encoding="utf-8", newline="\n") as target:
+                        for folded, relative in heapq.merge(*iterators):
+                            cancelled()
+                            line = json.dumps([folded, relative], ensure_ascii=False, separators=(",", ":")) + "\n"
+                            encoded_size = len(line.encode("utf-8"))
+                            if temporary_bytes + encoded_size > temporary_disk_budget_bytes:
+                                raise DatasetFailure("RESOURCE_LIMIT", "image path sorting exceeds the configured temporary disk budget")
+                            target.write(line)
+                            temporary_bytes += encoded_size
+                finally:
+                    for stream in streams:
+                        stream.close()
+                for path in group:
+                    size = path.stat().st_size
+                    path.unlink()
+                    temporary_bytes -= size
+                merged_runs.append(output)
+            runs = merged_runs
+            generation += 1
+
+        streams = [path.open("r", encoding="utf-8") for path in runs]
+        iterators = []
+        for stream in streams:
+            def rows(handle=stream):
+                for line in handle:
+                    folded, relative = json.loads(line)
+                    yield folded, relative
+            iterators.append(rows())
         try:
-            entries = sorted(os.scandir(directory), key=lambda item: (item.name.casefold(), item.name))
-        except OSError as error:
-            raise DatasetFailure("INVALID_INPUT", f"cannot enumerate image directory '{directory}': {error}") from error
-        child_directories = []
-        for entry in entries:
-            path = Path(entry.path)
-            if entry.is_dir(follow_symlinks=False):
-                child_directories.append(path)
-            elif path.suffix.lower() in IMAGE_EXTENSIONS:
-                resolved = path.resolve(strict=True)
-                if not resolved.is_relative_to(root) or not resolved.is_file():
-                    raise DatasetFailure("INVALID_INPUT", "image dataset contains an unsafe or non-file path")
-                yield resolved
-        stack.extend(reversed(child_directories))
+            for _folded, relative in heapq.merge(*iterators):
+                cancelled()
+                yield root / Path(relative)
+        finally:
+            for stream in streams:
+                stream.close()
 
 
 def _stream_image_manifest_records(manifest: Path, root: Path, settings: dict[str, Any]):
@@ -205,7 +327,8 @@ def _stream_image_fingerprint(root: Path, records, manifest: Path | None = None,
     return digest.hexdigest(), total
 
 
-def _inspect_image_folder(root: Path) -> dict[str, Any]:
+def _inspect_image_folder(root: Path, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+    settings = settings or {}
     classes = sorted((path for path in root.iterdir() if path.is_dir()), key=lambda path: (path.name.casefold(), path.name))
     if len(classes) < 2:
         raise DatasetFailure("INVALID_INPUT", "image folder must contain at least two class directories")
@@ -216,7 +339,8 @@ def _inspect_image_folder(root: Path) -> dict[str, Any]:
     record_count = 0
     digest = hashlib.sha256()
     total = 0
-    for path in _iter_image_files(root):
+    for path in _iter_image_files(root, cancel_file=settings.get("cancel_file"),
+                                  temporary_disk_budget_bytes=settings.get("image_sort_disk_budget_bytes", 4 * 1024 * 1024 * 1024)):
         relative = path.relative_to(root)
         if relative.parts[0] in counts:
             counts[relative.parts[0]] += 1
@@ -385,20 +509,114 @@ def _validate_arrays(features: Any, labels: Any) -> None:
         raise DatasetFailure("RESOURCE_LIMIT", "NumPy dataset exceeds configured row or 512 MiB tensor-byte bounds")
 
 
-def _validate_npz_expansion(path: Path) -> None:
-    """Reject compressed archives whose declared expanded payload exceeds the memory bound."""
+def _validate_npz_expansion(path: Path, settings: dict[str, Any] | None = None) -> None:
+    """Validate ZIP metadata against explicit disk staging bounds, not a RAM tensor limit."""
+    settings = settings or {}
+    total_limit = settings.get("npz_expanded_limit_bytes", 16 * 1024 * 1024 * 1024)
+    entry_limit = settings.get("npz_entry_limit_bytes", 8 * 1024 * 1024 * 1024)
+    if not isinstance(total_limit, int) or not isinstance(entry_limit, int) or not (1 <= entry_limit <= total_limit <= 16 * 1024 * 1024 * 1024):
+        raise DatasetFailure("INVALID_INPUT", "NPZ expanded-data limits must be positive integers, with each at most 16 GiB")
     try:
         with zipfile.ZipFile(path) as archive:
             entries = archive.infolist()
             expanded = sum(entry.file_size for entry in entries)
-            if len(entries) > 128 or expanded > MAX_TENSOR_BYTES:
-                raise DatasetFailure("RESOURCE_LIMIT", "NPZ archive exceeds the 512 MiB expanded-data limit")
+            if len(entries) > 128 or expanded > total_limit:
+                raise DatasetFailure("RESOURCE_LIMIT", f"NPZ archive exceeds configured expanded-data limit ({total_limit} bytes)")
+            for entry in entries:
+                normalized = Path(entry.filename.replace("\\", "/"))
+                if normalized.is_absolute() or ".." in normalized.parts or entry.is_dir():
+                    raise DatasetFailure("INVALID_INPUT", "NPZ archive contains a directory or unsafe entry path")
+                if entry.file_size > entry_limit:
+                    raise DatasetFailure("RESOURCE_LIMIT", f"NPZ entry {entry.filename!r} exceeds configured per-entry limit ({entry_limit} bytes)")
             if any(entry.file_size and entry.compress_size == 0 for entry in entries):
                 raise DatasetFailure("INVALID_INPUT", "NPZ archive contains an invalid compressed entry")
     except DatasetFailure:
         raise
     except (OSError, zipfile.BadZipFile, RuntimeError) as error:
         raise DatasetFailure("INVALID_INPUT", f"could not inspect NPZ archive: {error}") from error
+
+
+def _inspect_npz_headers(path: Path) -> list[dict[str, Any]]:
+    """Read NPY headers from zip members without materializing array payloads."""
+    import numpy as np
+    _validate_npz_expansion(path)
+    arrays = []
+    with zipfile.ZipFile(path) as archive:
+        for entry in sorted(archive.infolist(), key=lambda item: item.filename):
+            if not entry.filename.endswith(".npy"):
+                raise DatasetFailure("INVALID_INPUT", f"NPZ entry {entry.filename!r} is not an NPY array")
+            with archive.open(entry) as stream:
+                version = np.lib.format.read_magic(stream)
+                if version == (1, 0):
+                    shape, _fortran_order, dtype = np.lib.format.read_array_header_1_0(stream)
+                elif version in {(2, 0), (3, 0)}:
+                    shape, _fortran_order, dtype = np.lib.format.read_array_header_2_0(stream)
+                else:
+                    raise DatasetFailure("INVALID_INPUT", f"unsupported NPY header version {version}")
+            arrays.append({"name": entry.filename[:-4], "shape": list(shape), "dtype": str(dtype)})
+    return arrays
+
+
+def _inspect_npz_selected(path: Path, feature_array: Any, label_array: Any,
+                          settings: dict[str, Any]) -> dict[str, Any]:
+    """Stage only configured NPZ members to disk and inspect them through read-only maps."""
+    import numpy as np
+    if not isinstance(feature_array, str) or not isinstance(label_array, str):
+        raise DatasetFailure("INVALID_INPUT", "NPZ feature_array and label_array must name existing arrays")
+    if feature_array == label_array:
+        raise DatasetFailure("INVALID_INPUT", "NPZ feature and label arrays must differ")
+    _validate_npz_expansion(path, settings)
+    disk_budget = settings.get("npz_disk_budget_bytes", 16 * 1024 * 1024 * 1024)
+    if type(disk_budget) is not int or not 1 <= disk_budget <= 16 * 1024 * 1024 * 1024:
+        raise DatasetFailure("INVALID_INPUT", "npz_disk_budget_bytes must be between 1 byte and 16 GiB")
+    with tempfile.TemporaryDirectory(prefix="quantforge-npz-inspect-") as temporary:
+        stage = Path(temporary)
+        with zipfile.ZipFile(path) as archive:
+            entries = {entry.filename: entry for entry in archive.infolist()}
+            names = [f"{feature_array}.npy", f"{label_array}.npy"]
+            if any(name not in entries or Path(name).name != name for name in names):
+                raise DatasetFailure("INVALID_INPUT", "NPZ feature_array or label_array does not name a safe existing array")
+            expanded = sum(entries[name].file_size for name in names)
+            if expanded > disk_budget or shutil.disk_usage(stage).free < expanded:
+                raise DatasetFailure("RESOURCE_LIMIT", "selected NPZ arrays exceed the available/configured disk staging budget")
+            for name in names:
+                entry = entries[name]
+                with archive.open(entry) as compressed, (stage / name).open("wb") as output:
+                    remaining = entry.file_size
+                    while remaining:
+                        if settings.get("cancel_file") and Path(settings["cancel_file"]).is_file():
+                            raise DatasetFailure("CANCELLED", "NPZ inspection was cancelled during bounded staging")
+                        block = compressed.read(min(1024 * 1024, remaining))
+                        if not block:
+                            raise DatasetFailure("INVALID_INPUT", "NPZ member ended before declared size")
+                        output.write(block)
+                        remaining -= len(block)
+                    if compressed.read(1):
+                        raise DatasetFailure("INVALID_INPUT", "NPZ member exceeded declared size")
+        try:
+            features = np.load(stage / names[0], mmap_mode="r", allow_pickle=False)
+            labels = np.load(stage / names[1], mmap_mode="r", allow_pickle=False)
+            _validate_stream_inspection_arrays(features, labels)
+            arrays = _inspect_npz_headers(path)
+            source_hash, source_bytes = _hash_stream_file(path)
+            result = {"schema_version": 1, "format": "npz", "source_path": str(path),
+                "row_count": int(features.shape[0]), "columns": [{"name": item["name"], "dtype": "array"} for item in arrays],
+                "arrays": arrays, "feature_array": feature_array, "label_array": label_array,
+                "feature_shape": list(features.shape), "feature_dtype": str(features.dtype),
+                "label_shape": list(labels.shape), "label_dtype": str(labels.dtype),
+                "preview": [{"features": np.asarray(features[i]).reshape(-1)[:32].tolist(), "label": _json_scalar(labels[i])}
+                            for i in range(min(8, len(features)))], "source_bytes": source_bytes, "sha256": source_hash}
+            del features, labels
+            return result
+        except (OSError, ValueError, TypeError, KeyError) as error:
+            raise DatasetFailure("INVALID_INPUT", f"could not inspect selected NPZ arrays: {error}") from error
+
+
+def _validate_stream_inspection_arrays(features: Any, labels: Any) -> None:
+    if features.ndim < 2 or features.ndim > 8 or labels.ndim != 1 or features.shape[0] != labels.shape[0]:
+        raise DatasetFailure("INVALID_INPUT", "NPZ features must be rank 2..8 and labels rank 1 with aligned rows")
+    if features.dtype.kind not in "iuf" or labels.dtype.kind not in "iuUS":
+        raise DatasetFailure("INVALID_INPUT", "NPZ features must be numeric and labels integer or string values")
 
 
 def _json_scalar(value: Any) -> int | float | str | bool:
@@ -978,7 +1196,11 @@ def _prepare_streaming_impl(source: Path, output_directory: str, model_path: str
         if source.is_dir():
             image_root = source
             image_classes = sorted((item.name for item in source.iterdir() if item.is_dir()), key=lambda name: (name.casefold(), name))
-            image_record_iter = lambda: ((path, path.relative_to(source).parts[0]) for path in _iter_image_files(source))
+            sort_budget = settings.get("image_sort_disk_budget_bytes", 4 * 1024 * 1024 * 1024)
+            if type(sort_budget) is not int or not 1024 * 1024 <= sort_budget <= 16 * 1024 * 1024 * 1024:
+                raise DatasetFailure("INVALID_INPUT", "image_sort_disk_budget_bytes must be between 1 MiB and 16 GiB")
+            image_record_iter = lambda: ((path, path.relative_to(source).parts[0]) for path in _iter_image_files(
+                source, cancel_file=settings.get("cancel_file"), temporary_disk_budget_bytes=sort_budget))
             image_digest, image_source_bytes = _stream_image_fingerprint(source, image_record_iter(), cancel_file=settings.get("cancel_file"))
         else:
             image_root = Path(settings.get("image_root", source.parent)).resolve(strict=True)
@@ -1024,11 +1246,14 @@ def _prepare_streaming_impl(source: Path, output_directory: str, model_path: str
                     raise DatasetFailure("INVALID_INPUT", "labels source SHA-256 does not match request")
                 array_labels = np.load(labels_path, mmap_mode="r", allow_pickle=False)
             else:
-                _validate_npz_expansion(source)
+                _validate_npz_expansion(source, settings)
                 feature_key, label_key = settings.get("feature_array"), settings.get("label_array")
                 if not isinstance(feature_key, str) or not isinstance(label_key, str) or not feature_key or not label_key:
                     raise DatasetFailure("INVALID_INPUT", "streaming NPZ requires explicit feature_array and label_array names")
                 stage_root = Path(settings.get("_stream_staging_directory", "")).resolve(strict=True)
+                disk_budget = settings.get("npz_disk_budget_bytes", 16 * 1024 * 1024 * 1024)
+                if not isinstance(disk_budget, int) or disk_budget < 1 or disk_budget > 16 * 1024 * 1024 * 1024:
+                    raise DatasetFailure("INVALID_INPUT", "npz_disk_budget_bytes must be between 1 byte and 16 GiB")
                 with zipfile.ZipFile(source) as archive:
                     entries = {entry.filename: entry for entry in archive.infolist()}
                     selected = [f"{feature_key}.npy", f"{label_key}.npy"]
@@ -1036,19 +1261,26 @@ def _prepare_streaming_impl(source: Path, output_directory: str, model_path: str
                         raise DatasetFailure("INVALID_INPUT", "NPZ stream arrays are missing or have unsafe archive names")
                     if feature_key == label_key:
                         raise DatasetFailure("INVALID_INPUT", "NPZ feature and label arrays must differ")
+                    selected_bytes = sum(entries[name].file_size for name in selected)
+                    if selected_bytes > disk_budget:
+                        raise DatasetFailure("RESOURCE_LIMIT", "selected NPZ arrays exceed the configured disk staging budget")
+                    if shutil.disk_usage(stage_root).free < selected_bytes:
+                        raise DatasetFailure("RESOURCE_LIMIT", "insufficient free disk space to stage selected NPZ arrays")
                     for name in selected:
                         entry = entries[name]
-                        if entry.file_size > MAX_TENSOR_BYTES:
-                            raise DatasetFailure("RESOURCE_LIMIT", "selected NPZ array exceeds the 512 MiB staging bound")
                         target_path = stage_root / name
                         with archive.open(entry) as compressed, target_path.open("wb") as staged:
                             remaining = entry.file_size
                             while remaining:
+                                if settings.get("cancel_file") and Path(settings["cancel_file"]).is_file():
+                                    raise DatasetFailure("CANCELLED", "NPZ staging was cancelled")
                                 chunk = compressed.read(min(1024 * 1024, remaining))
                                 if not chunk:
                                     raise DatasetFailure("INVALID_INPUT", "NPZ array ended before its declared size")
                                 staged.write(chunk)
                                 remaining -= len(chunk)
+                            if compressed.read(1):
+                                raise DatasetFailure("INVALID_INPUT", "NPZ array exceeded its declared expanded size")
                     array_features = np.load(stage_root / selected[0], mmap_mode="r", allow_pickle=False)
                     array_labels = np.load(stage_root / selected[1], mmap_mode="r", allow_pickle=False)
             if array_features.dtype.kind not in "iuf" or array_labels.dtype.kind not in "iuUS" or array_features.ndim < 2 or array_features.ndim > 8 or not array_features.flags.c_contiguous or array_labels.ndim != 1 or len(array_features) != len(array_labels):
@@ -1146,6 +1378,7 @@ def _prepare_streaming_impl(source: Path, output_directory: str, model_path: str
     labels_seen: set[str] = set()
     row_count = 0
     validation_count = 0
+    preparation_started = time.monotonic()
     try:
             for row in iter_source_rows():
                 if row_count % 1024 == 0: check_cancel()
@@ -1161,6 +1394,8 @@ def _prepare_streaming_impl(source: Path, output_directory: str, model_path: str
                 validation_count += int(int.from_bytes(digest[:8], "little") / 2**64 < float(fraction))
                 if row_count > 10_000_000:
                     raise DatasetFailure("RESOURCE_LIMIT", "stream CSV exceeds the configured 10-million-row safety bound")
+                if row_count % 8192 == 0:
+                    _publish_progress("dataset_scan", row_count, None, batch_size, preparation_started)
     except (OSError, UnicodeError, csv.Error) as error:
         raise DatasetFailure("INVALID_INPUT", f"cannot scan streaming {dataset_format}: {error}") from error
     if row_count < 2 or len(labels_seen) < 2:
@@ -1196,6 +1431,7 @@ def _prepare_streaming_impl(source: Path, output_directory: str, model_path: str
             for input_index, (_spec, _fields, dtype, _elements) in enumerate(mappings):
                 np.asarray([row[input_index] for row in rows], dtype=dtype).tofile(writers[split][input_index])
             counts[split] += len(rows); rows.clear()
+            _publish_progress("dataset_prepare", counts["calibration"] + counts["test"], row_count, batch_size, preparation_started)
         if label_batch[split]:
             np.asarray(label_batch[split], dtype="<u4").tofile(label_writers[split]); label_batch[split].clear()
     try:
@@ -1454,6 +1690,8 @@ def _read_image_rows(source: Path, settings: dict[str, Any]) -> dict[str, Any]:
         records = []
         with source.open("r", encoding="utf-8-sig", newline="") as stream:
             for row in csv.DictReader(stream):
+                if len(records) >= MAX_ROWS:
+                    raise DatasetFailure("RESOURCE_LIMIT", f"materialized image preparation is capped at {MAX_ROWS} files; enable streaming mode")
                 raw = Path(row[settings.get("image_path_column", "image_path")])
                 image = raw.resolve(strict=True) if raw.is_absolute() else (root / raw).resolve(strict=True)
                 records.append((image, row[settings.get("image_label_column", "label")]))

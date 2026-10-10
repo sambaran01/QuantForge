@@ -51,11 +51,30 @@ struct OptimizationRequest {
 
 #[derive(Clone, serde::Serialize)]
 struct OptimizationProgress {
-    status: &'static str,
+    status: String,
     elapsed_ms: u64,
     experiment_id: Option<String>,
     candidate_id: Option<String>,
     candidate_stage: Option<String>,
+    stage: Option<String>,
+    records_processed: Option<u64>,
+    total_records: Option<u64>,
+    percentage: Option<f64>,
+    throughput_records_per_second: Option<f64>,
+    active_batch_size: Option<u64>,
+    memory_bytes: Option<u64>,
+    cancellation_requested: bool,
+}
+
+#[derive(Deserialize)]
+struct StreamTelemetry {
+    status: Option<String>,
+    stage: Option<String>,
+    records_processed: Option<u64>,
+    total_records: Option<u64>,
+    throughput_records_per_second: Option<f64>,
+    active_batch_size: Option<u64>,
+    memory_bytes: Option<u64>,
 }
 
 async fn reserve_inactive<T>(
@@ -932,6 +951,7 @@ async fn run_optimization(
         .map(|records| records.into_iter().map(|record| record.id).collect())
         .unwrap_or_default();
     let cancel_marker = output.join(format!(".quantforge-cancel-{}.flag", std::process::id()));
+    let telemetry_path = output.join(format!(".quantforge-progress-{}.json", std::process::id()));
     let candidates = request.candidates.trim();
     if candidates.is_empty() {
         return Err("select at least one candidate family".into());
@@ -978,6 +998,7 @@ async fn run_optimization(
         .arg(&output)
         .args(["--cancel-file"])
         .arg(&cancel_marker)
+        .env("QUANTFORGE_PROGRESS_FILE", &telemetry_path)
         .arg("--json")
         // The evaluator stages its batched input tensor in the current
         // directory. A GUI app launched by Explorer can inherit System32 or
@@ -992,12 +1013,14 @@ async fn run_optimization(
     child_command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW keeps the desktop session window-only.
     let mut active = reserve_inactive(&state.active).await?;
     let _ = std::fs::remove_file(&cancel_marker);
+    let _ = std::fs::remove_file(&telemetry_path);
     *state.cancel_marker.lock().await = Some(cancel_marker.clone());
     let mut child = match child_command.spawn() {
         Ok(child) => child,
         Err(error) => {
             state.cancel_marker.lock().await.take();
             let _ = std::fs::remove_file(&cancel_marker);
+            let _ = std::fs::remove_file(&telemetry_path);
             return Err(format!("could not launch QuantForge CLI: {error}"));
         }
     };
@@ -1036,12 +1059,41 @@ async fn run_optimization(
             .as_ref()
             .map(|store| journal_candidate_progress(store, &previous_experiment_ids))
             .unwrap_or((None, None, None));
+        let telemetry = fs::read(&telemetry_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<StreamTelemetry>(&bytes).ok());
+        let percentage = telemetry.as_ref().and_then(|item| {
+            match (item.records_processed, item.total_records) {
+                (Some(done), Some(total)) if total > 0 => {
+                    Some((100.0 * done as f64 / total as f64).clamp(0.0, 100.0))
+                }
+                _ => None,
+            }
+        });
+        let cancellation_requested = cancel_marker.is_file();
         let progress = OptimizationProgress {
-            status: "running",
+            status: if cancellation_requested {
+                "cancelling".into()
+            } else {
+                telemetry
+                    .as_ref()
+                    .and_then(|item| item.status.clone())
+                    .unwrap_or_else(|| "running".into())
+            },
             elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             experiment_id,
             candidate_id,
             candidate_stage,
+            stage: telemetry.as_ref().and_then(|item| item.stage.clone()),
+            records_processed: telemetry.as_ref().and_then(|item| item.records_processed),
+            total_records: telemetry.as_ref().and_then(|item| item.total_records),
+            percentage,
+            throughput_records_per_second: telemetry
+                .as_ref()
+                .and_then(|item| item.throughput_records_per_second),
+            active_batch_size: telemetry.as_ref().and_then(|item| item.active_batch_size),
+            memory_bytes: telemetry.as_ref().and_then(|item| item.memory_bytes),
+            cancellation_requested,
         };
         let _ = app.emit("optimization-progress", progress);
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1050,6 +1102,7 @@ async fn run_optimization(
     state.cancel_marker.lock().await.take();
     let was_cancelled = cancel_marker.is_file();
     let _ = std::fs::remove_file(&cancel_marker);
+    let _ = std::fs::remove_file(&telemetry_path);
     let stdout = stdout_task
         .await
         .map_err(|error| format!("CLI output task failed: {error}"))?

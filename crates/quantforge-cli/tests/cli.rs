@@ -487,7 +487,8 @@ fn typed_profile_captures_real_onnx_runtime_operator_events() {
     use quantforge_core::worker::CancellationToken;
     use std::time::Duration;
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let model = repository.join("native/benchmark-worker/tests/fixtures/typed-two-input.onnx");
+    let model =
+        repository.join("workers/quantization/tests/fixtures/grayscale-cnn/grayscale-cnn.onnx");
     let worker =
         repository.join("build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe");
     let output = std::env::temp_dir().join(format!("quantforge-profile-{}", std::process::id()));
@@ -496,33 +497,22 @@ fn typed_profile_captures_real_onnx_runtime_operator_events() {
     let contract: TensorContractV2 = serde_json::from_value(serde_json::json!({
         "schema_version": 2,
         "inputs": [
-            {"name":"left","element_type":"float32","shape":[1,1],"layout":"nc","source":"x"},
-            {"name":"right","element_type":"int64","shape":[1,1],"layout":"nc","source":"y"}
+            {"name":"pixels","element_type":"float32","shape":[1,1,4,4],"layout":"nchw","source":"pixels"}
         ],
         "outputs": [
-            {"name":"sum","element_type":"float32","shape":[1,1],"layout":"nc"},
-            {"name":"scores","element_type":"float32","shape":[1,2],"layout":"nc"}
+            {"name":"scores","element_type":"float32","shape":["batch",2],"layout":"nc"}
         ],
         "output_adapter":{"kind":"scores","tensor":"scores","class_dimension":1,"labels":[],"logits":true,"top_k":1}
     })).unwrap();
     let payload = TypedInferencePayload {
         contract,
-        tensors: vec![
-            TypedTensorPayload {
-                name: "left".into(),
-                element_type: quantforge_core::input_contract::ModelTensorElementType::Float32,
-                shape: vec![1, 1],
-                layout: "nc".into(),
-                data: vec![serde_json::json!(3.0)],
-            },
-            TypedTensorPayload {
-                name: "right".into(),
-                element_type: quantforge_core::input_contract::ModelTensorElementType::Int64,
-                shape: vec![1, 1],
-                layout: "nc".into(),
-                data: vec![serde_json::json!(2)],
-            },
-        ],
+        tensors: vec![TypedTensorPayload {
+            name: "pixels".into(),
+            element_type: quantforge_core::input_contract::ModelTensorElementType::Float32,
+            shape: vec![1, 1, 4, 4],
+            layout: "nchw".into(),
+            data: vec![serde_json::json!(0.25); 16],
+        }],
         labels: None,
     };
     let settings = JsonObject::from([
@@ -549,6 +539,23 @@ fn typed_profile_captures_real_onnx_runtime_operator_events() {
         .as_array()
         .unwrap()
         .is_empty());
+    let operators = result["profiling"]["operators"].as_array().unwrap();
+    for operator in ["Conv", "GlobalAveragePool", "Flatten", "Gemm"] {
+        assert!(
+            operators
+                .iter()
+                .any(|item| item["operator_type"] == operator),
+            "missing {operator}: {result}"
+        );
+    }
+    for operator in operators {
+        assert!(operator["invocation_count"].as_u64().unwrap() > 0);
+        assert!(
+            operator["minimum_duration_us"].as_f64().unwrap()
+                <= operator["maximum_duration_us"].as_f64().unwrap()
+        );
+        assert!(operator["percentage_of_operator_time"].as_f64().unwrap() >= 0.0);
+    }
     assert_eq!(result["profiling"]["unit"], "microseconds");
     assert!(PathBuf::from(result["profiling"]["profile_path"].as_str().unwrap()).is_file());
     std::fs::remove_dir_all(output).unwrap();

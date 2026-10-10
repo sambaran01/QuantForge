@@ -108,10 +108,11 @@ describe("QuantForge desktop navigation", () => {
     expect(optimizeCall?.[1].request.candidate_timeout).toBe("10m");
     expect(optimizeCall?.[1].request.max_candidates).toBe(35);
 
-    const onProgress = listenMock.mock.calls[0]?.[1] as ((event: { payload: { status: string; elapsed_ms: number; experiment_id?: string; candidate_id?: string; candidate_stage?: string } }) => void) | undefined;
+    const onProgress = listenMock.mock.calls[0]?.[1] as ((event: { payload: { status: string; elapsed_ms: number; experiment_id?: string; candidate_id?: string; candidate_stage?: string; stage?: string; records_processed?: number; total_records?: number; percentage?: number; throughput_records_per_second?: number; active_batch_size?: number; memory_bytes?: number } }) => void) | undefined;
     expect(onProgress).toBeTruthy();
-    act(() => onProgress?.({ payload: { status: "running", elapsed_ms: 65_000, experiment_id: "run-progress-test", candidate_id: "dynamic-int8", candidate_stage: "quantizing" } }));
-    expect(screen.getByText("Optimizer running · elapsed 01:05 · experiment run-progress-test · dynamic-int8: quantizing")).toBeTruthy();
+    act(() => onProgress?.({ payload: { status: "running", elapsed_ms: 65_000, experiment_id: "run-progress-test", candidate_id: "dynamic-int8", candidate_stage: "quantizing", stage: "onnx_inference", records_processed: 50_000, total_records: 1_000_000, percentage: 5, throughput_records_per_second: 12_500, active_batch_size: 256, memory_bytes: 32 * 1024 * 1024 } }));
+    expect(screen.getByRole("status").textContent).toContain("Optimizer running · onnx_inference · elapsed 01:05 · experiment run-progress-test · dynamic-int8: quantizing");
+    expect(screen.getByRole("status").textContent).toContain("50,000 / 10,00,000 records · 5.0% · 12,500 rows/s · batch 256 · worker 0.0 GB");
 
     finishOptimization?.({ experiment_id: "run-progress-test" });
     expect(await screen.findByRole("heading", { name: "Reports" })).toBeTruthy();

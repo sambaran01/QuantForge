@@ -2,18 +2,21 @@ from __future__ import annotations
 
 import csv
 import hashlib
+import io
 import json
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
+import zipfile
 from pathlib import Path
 
 import numpy as np
 import onnxruntime as ort
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from dataset_io import DatasetFailure, inspect_dataset, prepare_dataset  # noqa: E402
+from dataset_io import DatasetFailure, _iter_image_files, inspect_dataset, prepare_dataset  # noqa: E402
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -438,6 +441,111 @@ class DatasetReaderTests(unittest.TestCase):
         predictions = session.run(["output"], {"input": payload})[0].argmax(axis=1)
         np.testing.assert_array_equal(predictions.astype(np.uint32), labels)
 
+    def test_npz_archive_over_512_mib_runs_selected_arrays_through_real_ort_stream(self) -> None:
+        source = self.root / "large-expanded.npz"
+        feature_buffer, label_buffer = io.BytesIO(), io.BytesIO()
+        np.save(feature_buffer, self.features, allow_pickle=False)
+        np.save(label_buffer, self.labels, allow_pickle=False)
+        header = io.BytesIO()
+        expanded_payload = 512 * 1024 * 1024 + 1
+        np.lib.format.write_array_header_1_0(header, {"descr": np.dtype("u1").str,
+            "fortran_order": False, "shape": (expanded_payload,)})
+        header_bytes = header.getvalue()
+        with zipfile.ZipFile(source, "w", compression=zipfile.ZIP_STORED, allowZip64=True) as archive:
+            archive.writestr("features.npy", feature_buffer.getvalue())
+            archive.writestr("labels.npy", label_buffer.getvalue())
+            with archive.open("unused.npy", "w", force_zip64=True) as entry:
+                entry.write(header_bytes)
+                remaining = expanded_payload
+                zeros = bytes(1024 * 1024)
+                while remaining:
+                    count = min(len(zeros), remaining)
+                    entry.write(zeros[:count])
+                    remaining -= count
+        self.assertGreater(source.stat().st_size, 512 * 1024 * 1024)
+        inspected = inspect_dataset(str(source), {})
+        self.assertEqual(inspected["row_count"], None)
+        self.assertEqual([array["name"] for array in inspected["arrays"]], ["features", "labels", "unused"])
+        self.assertGreater(inspected["source_bytes"], 512 * 1024 * 1024)
+        selected_inspection = inspect_dataset(str(source), {"feature_array": "features", "label_array": "labels"})
+        self.assertEqual(selected_inspection["row_count"], len(self.labels))
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "input", "element_type": "float32", "shape": ["batch", 3], "layout": "nc", "source": "feature_0,feature_1,feature_2"}],
+            "outputs": [{"name": "output", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "output", "class_dimension": 1, "labels": ["zero", "one"], "logits": True, "top_k": 1}}
+        with source.open("rb") as stream:
+            source_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+        settings = {"streaming": True, "typed_contract": contract, "target_column": "label",
+            "feature_array": "features", "label_array": "labels", "seed": 19,
+            "validation_fraction": 0.2, "batch_size": 8, "memory_budget_bytes": 1024,
+            "source_sha256": source_hash}
+        output = self.root / "large-expanded-stream"; output.mkdir()
+        result = prepare_dataset(str(source), str(output), str(STREAM_MODEL),
+            hashlib.sha256(STREAM_MODEL.read_bytes()).hexdigest(), settings)
+        validation = json.loads((output / "validation-manifest.json").read_text())
+        inference = self._run_native_stream(STREAM_MODEL, output, validation, contract)
+        self.assertEqual(inference["sample_count"], result["evaluation_count"])
+        self.assertEqual(inference["correct_count"], result["evaluation_count"])
+        with zipfile.ZipFile(source) as archive:
+            expanded_bytes = sum(item.file_size for item in archive.infolist())
+        print("NPZ_SCALE_EVIDENCE " + json.dumps({"archive_bytes": source.stat().st_size,
+            "expanded_bytes": expanded_bytes, "expanded_unused_member_bytes": expanded_payload,
+            "evaluated_records": inference["sample_count"], "correct": inference["correct_count"],
+            "native_worker_peak_working_set_bytes": inference["peak_working_set_bytes"],
+            "staged_selected_array_bytes": sum(path.stat().st_size for path in output.rglob("*") if path.is_file())}, sort_keys=True))
+
+    def test_one_million_csv_and_parquet_rows_run_through_real_streamed_onnx_inference(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        row_count = 1_000_000
+        patterns = np.asarray([[0, 0, 0], [1, 0, 1], [2, 1, 0]], dtype=np.float32)
+        session = ort.InferenceSession(str(STREAM_MODEL), providers=["CPUExecutionProvider"])
+        labels_by_pattern = session.run(["output"], {"input": patterns})[0].argmax(axis=1).astype(np.int64)
+        indices = np.arange(row_count, dtype=np.int32) % len(patterns)
+        features = patterns[indices]
+        labels = labels_by_pattern[indices].copy()
+        table = pa.table({"f0": features[:, 0], "f1": features[:, 1], "f2": features[:, 2], "label": labels})
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "input", "element_type": "float32", "shape": ["batch", 3], "layout": "nc", "source": "f0,f1,f2"}],
+            "outputs": [{"name": "output", "element_type": "float32", "shape": ["batch", 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "output", "class_dimension": 1, "labels": ["zero", "one"], "logits": True, "top_k": 1}}
+        for file_format in ("CSV", "Parquet"):
+            with self.subTest(file_format=file_format):
+                started = time.perf_counter()
+                source = self.root / f"million.{file_format.lower()}"
+                if file_format == "CSV":
+                    with source.open("w", newline="", encoding="utf-8") as stream:
+                        writer = csv.writer(stream); writer.writerow(["f0", "f1", "f2", "label"])
+                        writer.writerows((row[0], row[1], row[2], int(label)) for row, label in zip(features, labels, strict=True))
+                else:
+                    pq.write_table(table, source, row_group_size=65_536)
+                with source.open("rb") as stream:
+                    source_hash = hashlib.file_digest(stream, "sha256").hexdigest()
+                settings = {"streaming": True, "typed_contract": contract, "target_column": "label", "seed": 73,
+                    "validation_fraction": 0.5, "batch_size": 1024, "memory_budget_bytes": 1024 * 1024,
+                    "source_sha256": source_hash}
+                output = self.root / f"million-{file_format.lower()}-stream"; output.mkdir()
+                prepared = prepare_dataset(str(source), str(output), str(STREAM_MODEL),
+                    hashlib.sha256(STREAM_MODEL.read_bytes()).hexdigest(), settings)
+                calibration = json.loads((output / "calibration-manifest.json").read_text())
+                validation = json.loads((output / "validation-manifest.json").read_text())
+                first = self._run_native_stream(STREAM_MODEL, output, calibration, contract)
+                second = self._run_native_stream(STREAM_MODEL, output, validation, contract)
+                self.assertEqual(first["sample_count"] + second["sample_count"], row_count)
+                self.assertEqual(first["correct_count"] + second["correct_count"], row_count)
+                self.assertEqual(prepared["sample_count"], row_count)
+                native_ms = first["evaluation_duration_ms"] + second["evaluation_duration_ms"]
+                temporary_disk_bytes = sum(path.stat().st_size for path in output.rglob("*") if path.is_file())
+                print("SCALE_EVIDENCE " + json.dumps({"format": file_format, "rows": row_count,
+                    "source_bytes": source.stat().st_size, "batch_size": 1024, "memory_budget_bytes": 1024 * 1024,
+                    "model_sha256": hashlib.sha256(STREAM_MODEL.read_bytes()).hexdigest(),
+                    "cpu": first["benchmark"].get("cpu"), "runtime": first["benchmark"].get("runtime_version"),
+                    "evaluation_rows": first["sample_count"] + second["sample_count"], "correct": first["correct_count"] + second["correct_count"],
+                    "native_inference_ms": native_ms, "native_rows_per_second": row_count * 1000 / native_ms,
+                    "peak_worker_working_set_bytes": max(first["peak_working_set_bytes"], second["peak_working_set_bytes"]),
+                    "temporary_disk_bytes": temporary_disk_bytes,
+                    "wall_seconds_dataset_write_prepare_and_inference": time.perf_counter() - started}, sort_keys=True))
+
     def test_streaming_csv_preserves_two_named_mixed_dtype_inputs(self) -> None:
         source = self.root / "typed-stream.csv"
         with source.open("w", newline="", encoding="utf-8") as stream:
@@ -664,6 +772,41 @@ class DatasetReaderTests(unittest.TestCase):
         native = self._run_native_stream(IMAGE_MODEL, manifest_output, manifest, contract)
         self.assertEqual(native["sample_count"], len(labels))
         self.assertEqual(native["correct_count"], len(labels))
+
+    def test_large_image_directory_external_sort_is_deterministic_and_cleans_temporary_runs(self) -> None:
+        import tracemalloc
+
+        root = self.root / "wide-image-directory"
+        root.mkdir()
+        for index in range(12_000):
+            (root / f"sample-{11_999 - index:05d}.jpg").write_bytes(b"synthetic-path-entry")
+        temp_root = Path(tempfile.gettempdir())
+        before = set(temp_root.glob("quantforge-image-sort-*"))
+
+        def consume() -> tuple[int, str, str]:
+            count = 0
+            first = last = ""
+            for path in _iter_image_files(root):
+                relative = path.relative_to(root).as_posix()
+                first = first or relative
+                last = relative
+                count += 1
+            return count, first, last
+
+        tracemalloc.start()
+        result = consume()
+        _current, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        self.assertEqual(result, (12_000, "sample-00000.jpg", "sample-11999.jpg"))
+        self.assertEqual(consume(), result)
+        self.assertLess(peak, 32 * 1024 * 1024)
+        self.assertEqual(set(temp_root.glob("quantforge-image-sort-*")), before)
+
+        cancel = self.root / "cancel-image-sort.marker"
+        cancel.write_text("cancel", encoding="utf-8")
+        with self.assertRaisesRegex(DatasetFailure, "cancelled"):
+            list(_iter_image_files(root, cancel_file=str(cancel)))
+        self.assertEqual(set(temp_root.glob("quantforge-image-sort-*")), before)
 
     def test_corrupt_image_is_not_silently_skipped(self) -> None:
         from dataset_io import _read_image_rows

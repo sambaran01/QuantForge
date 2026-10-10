@@ -53,6 +53,8 @@ See `docs/development/TESTING.md`, `docs/engineering/BENCHMARKING.md`, `docs/rel
 
 ## vNext phase evidence (2026-10-10)
 
+The statuses in this dated section are historical; later implementation evidence below supersedes the Phase 3/4 statements.
+
 - [ ] Phase 2 image data: initial raw JPEG/PNG folder and CSV manifest reader, preprocessing, typed manifest generation, and real ONNX fixture tests are present. Autopilot/package/UI end-to-end acceptance has not been verified; current materialized size limits still apply.
 - [ ] Phase 3 out-of-core reader: not started; existing preparation limits remain.
 - [ ] Phase 4 ONNX Runtime operator profiling and Graph Explorer timing overlays: not started.
@@ -71,3 +73,12 @@ See `docs/development/TESTING.md`, `docs/engineering/BENCHMARKING.md`, `docs/rel
 - [x] Deterministic bounded float32 calibration reservoir feeds the existing static QDQ candidate path; real typed CSV → Autopilot → quantized candidate evaluation/benchmark → SQLite compare/restore completed. Other input dtypes are explicitly quantization-ineligible.
 - [x] Existing desktop Autopilot panel exposes streaming options and saved/restored calibration sampling limits/seeds. Automated React/backend integration is covered; packaged interactive stream UI remains unverified.
 - [ ] Phase 3 scale/release gate remains partial: actual ONNX inference measurements now cover 10k/100k for both CSV and Parquet plus one million records for each. Process-tree peak RAM, per-row progress, full current-source release package verification, and packaged desktop streaming workflow remain outstanding. See `docs/datasets/STREAMING.md` and `STATE.md` for exact values and limits.
+
+## Phase 3/4 follow-up (2026-10-11)
+
+- [x] CSV and Parquet source-reader paths each processed 1,000,000 records through real ONNX Runtime inference; measured fixture results and caveats are in `docs/datasets/STREAMING.md`.
+- [x] Deterministic image folder enumeration uses bounded external sort runs and bounded merge fan-in; cancellation and temporary-run cleanup are covered by a 12,000-path stress test.
+- [x] NPZ archive limits are disk-backed and configurable, with header-only archive inspection; actual inference is verified from selected arrays in a >512 MiB expanded archive. Large selected-array throughput is not yet measured.
+- [x] Tauri progress events expose stage, processed rows, total rows when known, throughput, elapsed time, active batch and native-worker working set; cancellation intent is displayed. Whole process-tree memory remains unmeasured.
+- [x] Native profile events include total/mean/min/max/calls/share and instrumented wall-time/session metadata. A real CNN profile test covers Conv, GlobalAveragePool, Flatten and Gemm; Graph Explorer component coverage includes unmatched fused events and a searchable 3,000-node fixture.
+- [ ] Phase 3 and Phase 4 remain partial pending simultaneous process-tree memory, packaged interactive streaming/profiler verification, real selected-large-array NPZ inference, profile mapping validation against transformed/fused model variants, and measured interactive graph responsiveness on a packaged application.

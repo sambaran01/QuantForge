@@ -180,6 +180,9 @@ button:disabled { opacity: .42; cursor: not-allowed; }
 .graph-legend i.legend-quant { background: #28231a; border-color: #74613a; }
 .legend-unknown { background: #1e1e1e; }
 .graph-warning { margin: 7px 0; color: #baa97d; font-size: 10px; }
+.graph-hotspot { padding: 4px 6px; border: 0; border-radius: 5px; color: #c5c5c5; background: transparent; text-align: left; font: 9px/1.6 var(--mono); cursor: pointer; }
+.graph-hotspot:hover:not(:disabled), .graph-hotspot:focus-visible { color: #fff; background: #202020; outline: 1px solid #555; }
+.graph-hotspot:disabled { color: #777; cursor: default; }
 .graph-layout { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 12px; margin-top: 12px; }
 .graph-canvas { height: 610px; min-width: 0; position: relative; overflow: hidden; border: 1px solid #252525; border-radius: 11px; background: #090909; }
 .graph-canvas .react-flow { background: #090909; }

@@ -586,9 +586,12 @@ Json typed_infer_model(const Json& request, bool benchmark = false, bool profili
         }
     }
     std::vector<Ort::Value> outputs;
+    double profiled_inference_wall_ms = 0.0;
     if (profiling) {
         for (std::uint64_t index = 0; index < warmup_runs; ++index) (void)run_once();
+        const auto profile_begin = std::chrono::steady_clock::now();
         for (std::uint64_t index = 0; index < profiling_iterations; ++index) outputs = run_once();
+        profiled_inference_wall_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - profile_begin).count();
     } else {
         outputs = run_once();
     }
@@ -669,17 +672,24 @@ Json typed_infer_model(const Json& request, bool benchmark = false, bool profili
             const auto node_name = args->value("node_name", event_name);
             const auto key = node_index + "\0" + node_name + "\0" + op_name + "\0" + provider;
             auto& item = aggregated[key];
-            if (item.is_null()) item = Json{{"node_identity", node_index}, {"node_name", node_name}, {"operator_type", op_name}, {"execution_provider", provider}, {"invocation_count", 0}, {"total_duration_us", 0.0}};
+            if (item.is_null()) item = Json{{"node_identity", node_index}, {"node_name", node_name}, {"operator_type", op_name}, {"execution_provider", provider}, {"invocation_count", 0}, {"total_duration_us", 0.0}, {"minimum_duration_us", duration_us}, {"maximum_duration_us", duration_us}};
             item["invocation_count"] = item["invocation_count"].get<std::uint64_t>() + 1;
             item["total_duration_us"] = item["total_duration_us"].get<double>() + duration_us;
             item["average_duration_us"] = item["total_duration_us"].get<double>() / item["invocation_count"].get<std::uint64_t>();
+            item["minimum_duration_us"] = std::min(item["minimum_duration_us"].get<double>(), duration_us);
+            item["maximum_duration_us"] = std::max(item["maximum_duration_us"].get<double>(), duration_us);
             raw_events.push_back(Json{{"node_name", node_name}, {"operator_type", op_name}, {"execution_provider", provider}, {"duration_us", duration_us}, {"node_identity", node_index}});
             total_operator_us += duration_us;
         }
         Json operators = Json::array();
-        for (auto& [key, item] : aggregated) { (void)key; operators.push_back(std::move(item)); }
+        for (auto& [key, item] : aggregated) {
+            (void)key;
+            item["percentage_of_operator_time"] = total_operator_us > 0.0 ? 100.0 * item["total_duration_us"].get<double>() / total_operator_us : 0.0;
+            operators.push_back(std::move(item));
+        }
         response["profiling"] = Json{{"schema_version", 1}, {"runtime_version", Ort::GetVersionString()},
             {"profile_path", profile_path.string()}, {"warmup_runs", warmup_runs}, {"profiling_iterations", profiling_iterations},
+            {"profiled_inference_wall_ms", profiled_inference_wall_ms}, {"session_initialization_ms", load_duration_ms},
             {"event_count", raw_events.size()}, {"total_operator_duration_us", total_operator_us},
             {"unit", "microseconds"}, {"instrumented", true}, {"operators", std::move(operators)},
             {"events", std::move(raw_events)}, {"unmatched_events", std::move(unmatched)}};
@@ -806,6 +816,27 @@ Json typed_stream_evaluate(const Json& request) {
     std::uint64_t top_k_correct = 0;
     std::uint64_t offset = 0;
     const auto evaluation_start = std::chrono::steady_clock::now();
+    char* progress_file_buffer = nullptr; std::size_t progress_file_size = 0;
+    (void)_dupenv_s(&progress_file_buffer, &progress_file_size, "QUANTFORGE_PROGRESS_FILE");
+    const std::unique_ptr<char, decltype(&std::free)> progress_file_owner(progress_file_buffer, &std::free);
+    const char* progress_file = progress_file_owner.get();
+    const auto publish_stream_progress = [&](std::uint64_t processed) {
+        if (progress_file == nullptr || *progress_file == '\0') return;
+        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - evaluation_start).count();
+        PROCESS_MEMORY_COUNTERS_EX counters{}; counters.cb = sizeof(counters);
+        const auto memory_bytes = GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&counters), sizeof(counters)) ? static_cast<std::uint64_t>(counters.WorkingSetSize) : 0ULL;
+        const auto temporary = std::filesystem::path(progress_file).concat(L".native.tmp");
+        std::ofstream progress(temporary, std::ios::binary | std::ios::trunc);
+        if (!progress) return;
+        progress << Json{{"status", "running"}, {"stage", "onnx_inference"}, {"records_processed", processed},
+            {"total_records", sample_count}, {"throughput_records_per_second", elapsed > 0.0 ? processed / elapsed : 0.0},
+            {"elapsed_ms", elapsed * 1000.0}, {"active_batch_size", batch_size}, {"memory_bytes", memory_bytes}}.dump();
+        progress.close();
+        std::error_code rename_error;
+        std::filesystem::rename(temporary, progress_file, rename_error);
+        if (rename_error) { std::filesystem::remove(progress_file, rename_error); rename_error.clear(); std::filesystem::rename(temporary, progress_file, rename_error); }
+    };
+    publish_stream_progress(0);
     while (offset < sample_count) {
         const auto count = static_cast<std::size_t>(std::min<std::uint64_t>(batch_size, sample_count - offset));
         const bool fixed_model_batch = std::any_of(tensors.begin(), tensors.end(), [&](const auto& tensor) {
@@ -885,6 +916,8 @@ Json typed_stream_evaluate(const Json& request) {
             }
         }
         offset += count;
+        const auto update_interval = std::max<std::uint64_t>(batch_size, sample_count / 100);
+        if (offset == sample_count || offset % update_interval < batch_size) publish_stream_progress(offset);
     }
     const double evaluation_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - evaluation_start).count();
     // Benchmark the first batch in the same session; data ingestion is excluded.
