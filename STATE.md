@@ -368,3 +368,9 @@ Only mark items complete after checking the acceptance criteria in `ROADMAP.md`.
 - **Phase 1 status: INCOMPLETE pending packaged desktop typed workflow verification.** No Phase 2 work started. The verified supported scope remains numeric CSV/Parquet/NPY/NPZ named tensor inputs and the existing output adapters; typed contracts are inference/benchmark capable, while current calibration/INT8 is explicitly unsupported.
 
 **Next:** rerun the packaged UI steps on a host with working Windows app/window enumeration and native picker control. Do not mark Phase 1 complete until that workflow is exercised or the product acceptance gate is explicitly revised.
+
+### Clean-commit package record
+
+- Rebuilt the portable release after commit `1b0e9b9` from a clean working tree. `cargo xtask package` passed and the generated release manifest records `working_tree_dirty=false` and source commit `1b0e9b909061cabf422fd84eff8b93af22e2a81b`.
+- Re-ran `cargo xtask verify`: all 782 package file hashes/sizes and 129 x64 PE checks passed; packaged startup remained healthy for the six-second Vite-free smoke check.
+- Clean-commit executable SHA-256: `E4336D4565DE047D2A7B14C0949A23F1C3D8867F3D7856C5E6474CB7D219ED90`.
