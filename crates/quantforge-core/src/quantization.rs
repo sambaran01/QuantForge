@@ -336,6 +336,7 @@ fn validate_calibration_split(
                 label: 0,
                 input_path: format!("calibration/{id}.bin"),
                 input_sha256: digest.to_owned(),
+                inputs: None,
             })
         })
         .collect::<Result<Vec<_>, QuantizationError>>()?;
@@ -650,6 +651,7 @@ mod tests {
                 label: 1,
                 input_path: "inputs/held-out.f32".into(),
                 input_sha256: "a".repeat(64),
+                inputs: None,
             }],
         };
         std::fs::write(&validation_path, serde_json::to_vec(&validation).unwrap()).unwrap();

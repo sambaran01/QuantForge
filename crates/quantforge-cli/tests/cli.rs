@@ -480,6 +480,154 @@ fn typed_infer_command_uses_protocol_v2_with_real_onnx_runtime() {
 
 #[cfg(windows)]
 #[test]
+fn typed_dataset_manifest_evaluates_multiple_inputs_through_real_onnx_runtime() {
+    use quantforge_core::dataset::{DatasetInput, DatasetManifest, DatasetSample};
+    use quantforge_core::input_contract::{
+        ModelTensorElementType as DType, ModelTensorSpec, OutputAdapterV2, TensorContractV2,
+        TensorDimension as Dim, TensorLayout as Layout,
+    };
+    use std::collections::BTreeMap;
+    use std::time::Duration;
+
+    let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let model = repository.join("native/benchmark-worker/tests/fixtures/typed-two-input.onnx");
+    let worker =
+        repository.join("build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe");
+    let root =
+        std::env::temp_dir().join(format!("quantforge-typed-dataset-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("samples")).unwrap();
+    let float_bytes = 3.0f32.to_le_bytes();
+    let int_bytes = 2i64.to_le_bytes();
+    std::fs::write(root.join("samples/left.bin"), float_bytes).unwrap();
+    std::fs::write(root.join("samples/right.bin"), int_bytes).unwrap();
+    let hash = |name: &str| {
+        quantforge_core::artifacts::fingerprint_file(&root.join("samples").join(name))
+            .unwrap()
+            .0
+    };
+    let manifest = DatasetManifest {
+        schema_version: 2,
+        dataset_id: "typed-real-onnx".into(),
+        split: "validation".into(),
+        preprocessing_id: "raw-v2".into(),
+        samples: vec![DatasetSample {
+            id: "row-0".into(),
+            label: 0,
+            input_path: "samples/left.bin".into(),
+            input_sha256: hash("left.bin"),
+            inputs: Some(BTreeMap::from([
+                (
+                    "left".into(),
+                    DatasetInput {
+                        path: "samples/left.bin".into(),
+                        sha256: hash("left.bin"),
+                        element_type: DType::Float32,
+                        shape: vec![1],
+                    },
+                ),
+                (
+                    "right".into(),
+                    DatasetInput {
+                        path: "samples/right.bin".into(),
+                        sha256: hash("right.bin"),
+                        element_type: DType::Int64,
+                        shape: vec![1],
+                    },
+                ),
+            ])),
+        }],
+    };
+    let contract = TensorContractV2 {
+        schema_version: 2,
+        inputs: vec![
+            ModelTensorSpec {
+                name: "left".into(),
+                element_type: DType::Float32,
+                shape: vec![Dim::Fixed(1), Dim::Fixed(1)],
+                layout: Layout::Nc,
+                source: Some("feature_a".into()),
+            },
+            ModelTensorSpec {
+                name: "right".into(),
+                element_type: DType::Int64,
+                shape: vec![Dim::Fixed(1), Dim::Fixed(1)],
+                layout: Layout::Nc,
+                source: Some("feature_b".into()),
+            },
+        ],
+        outputs: vec![
+            ModelTensorSpec {
+                name: "sum".into(),
+                element_type: DType::Float32,
+                shape: vec![Dim::Fixed(1), Dim::Fixed(1)],
+                layout: Layout::Nc,
+                source: None,
+            },
+            ModelTensorSpec {
+                name: "scores".into(),
+                element_type: DType::Float32,
+                shape: vec![Dim::Fixed(1), Dim::Fixed(2)],
+                layout: Layout::Nc,
+                source: None,
+            },
+        ],
+        output_adapter: OutputAdapterV2::Scores {
+            tensor: "scores".into(),
+            class_dimension: 1,
+            labels: vec!["positive".into(), "negative".into()],
+            logits: true,
+            top_k: 2,
+        },
+    };
+    let result = quantforge_core::typed_inference::evaluate_manifest(
+        quantforge_core::typed_inference::TypedDatasetEvaluationContext {
+            model: &model,
+            contract: &contract,
+            manifest: &manifest,
+            input_root: &root,
+            worker: &worker,
+            working_directory: &repository,
+            timeout: Duration::from_secs(30),
+            requested_batch_size: 0,
+        },
+    )
+    .expect("dataset tensors run through ORT");
+    assert_eq!(result.sample_count, 1);
+    assert_eq!(result.correct_count, 1);
+    assert_eq!(result.top1_accuracy, 1.0);
+    assert_eq!(result.top_k_accuracy, Some(1.0));
+    assert_eq!(result.predictions, [0]);
+    let manifest_path = root.join("validation-manifest.json");
+    let contract_path = root.join("tensor-contract.json");
+    std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+    std::fs::write(&contract_path, serde_json::to_vec(&contract).unwrap()).unwrap();
+    let cli = Command::new(env!("CARGO_BIN_EXE_quantforge"))
+        .args(["evaluate", "typed", "--model"])
+        .arg(&model)
+        .args(["--manifest"])
+        .arg(&manifest_path)
+        .args(["--contract"])
+        .arg(&contract_path)
+        .args(["--input-root"])
+        .arg(&root)
+        .args(["--worker"])
+        .arg(&worker)
+        .arg("--json")
+        .output()
+        .expect("typed dataset CLI launches");
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli_result: serde_json::Value = serde_json::from_slice(&cli.stdout).unwrap();
+    assert_eq!(cli_result["top1_accuracy"], 1.0);
+    assert_eq!(cli_result["sample_count"], 1);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(windows)]
+#[test]
 fn typed_infer_evaluates_real_classification_scores_with_topk() {
     use quantforge_core::input_contract::{
         ModelTensorElementType as DType, ModelTensorSpec, OutputAdapterV2, TensorContractV2,
@@ -597,12 +745,14 @@ fn evaluate_tensors_runs_manifest_contract_through_native_inference_and_benchmar
                 label: 1,
                 input_path: "a.bin".into(),
                 input_sha256: digest.clone(),
+                inputs: None,
             },
             DatasetSample {
                 id: "sample-b".into(),
                 label: 1,
                 input_path: "b.bin".into(),
                 input_sha256: digest,
+                inputs: None,
             },
         ],
     };
@@ -724,6 +874,7 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
             label: 1,
             input_path: "sample.bin".into(),
             input_sha256: digest,
+            inputs: None,
         }],
     };
     let contract = InputContractV1 {

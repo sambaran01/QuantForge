@@ -5,9 +5,337 @@ use crate::protocol::{JsonObject, WorkerRequest, WorkerResponse, TYPED_WORKER_PR
 use crate::worker::{run_protocol_worker, CancellationToken, WorkerSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::Digest;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct TypedDatasetEvaluation {
+    pub sample_count: usize,
+    pub correct_count: usize,
+    pub top1_accuracy: f64,
+    pub top_k: Option<usize>,
+    pub top_k_accuracy: Option<f64>,
+    pub predictions: Vec<u32>,
+    pub manifest_sha256: String,
+    pub contract_sha256: String,
+}
+
+pub struct TypedDatasetEvaluationContext<'a> {
+    pub model: &'a Path,
+    pub contract: &'a TensorContractV2,
+    pub manifest: &'a crate::dataset::DatasetManifest,
+    pub input_root: &'a Path,
+    pub worker: &'a Path,
+    pub working_directory: &'a Path,
+    pub timeout: Duration,
+    pub requested_batch_size: usize,
+}
+
+/// Evaluates hash-verified named tensor files from a dataset manifest in bounded batches.
+/// Every batch invokes the actual protocol-v2 ONNX Runtime worker.
+pub fn evaluate_manifest(
+    context: TypedDatasetEvaluationContext<'_>,
+) -> Result<TypedDatasetEvaluation, TypedInferenceError> {
+    let TypedDatasetEvaluationContext {
+        model,
+        contract,
+        manifest,
+        input_root,
+        worker,
+        working_directory,
+        timeout,
+        requested_batch_size,
+    } = context;
+    contract
+        .validate()
+        .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?;
+    let resolved = manifest
+        .verify_typed_inputs(input_root)
+        .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?;
+    let manifest_digest = manifest
+        .sha256()
+        .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?;
+    let contract_bytes = serde_json::to_vec(contract)
+        .map_err(|error| TypedInferenceError::Invalid(error.to_string()))?;
+    let contract_digest = format!("{:x}", sha2::Sha256::digest(contract_bytes));
+    let fixed_batch = match contract
+        .inputs
+        .first()
+        .and_then(|tensor| tensor.shape.first())
+    {
+        Some(TensorDimension::Fixed(size)) => Some(*size as usize),
+        Some(TensorDimension::Dynamic(_)) => None,
+        None => {
+            return Err(TypedInferenceError::Invalid(
+                "tensor contract has no batch dimension".into(),
+            ))
+        }
+    };
+    let batch_size = fixed_batch.unwrap_or(requested_batch_size).clamp(1, 1024);
+    if fixed_batch.is_some_and(|size| requested_batch_size != 0 && requested_batch_size != size) {
+        return Err(TypedInferenceError::Invalid(
+            "requested batch size conflicts with the model's fixed batch dimension".into(),
+        ));
+    }
+    if manifest.samples.len() % batch_size != 0 {
+        return Err(TypedInferenceError::Invalid(format!("dataset has {} samples, which cannot be partitioned into fixed batches of {batch_size}", manifest.samples.len())));
+    }
+    let mut predictions = Vec::with_capacity(manifest.samples.len());
+    let mut correct_count = 0usize;
+    let mut top_k_correct = 0usize;
+    let mut top_k = None;
+    for start in (0..manifest.samples.len()).step_by(batch_size) {
+        let rows = &manifest.samples[start..start + batch_size];
+        let mut tensors = Vec::with_capacity(contract.inputs.len());
+        for spec in &contract.inputs {
+            let mut shape = Vec::with_capacity(spec.shape.len());
+            shape.push(batch_size as u64);
+            let first = rows
+                .first()
+                .ok_or_else(|| TypedInferenceError::Invalid("empty batch".into()))?;
+            let first_input = first
+                .inputs
+                .as_ref()
+                .and_then(|inputs| inputs.get(&spec.name))
+                .ok_or_else(|| {
+                    TypedInferenceError::Invalid(format!(
+                        "sample '{}' has no payload for input '{}'",
+                        first.id, spec.name
+                    ))
+                })?;
+            if first_input.element_type != spec.element_type
+                || first_input.shape.len() + 1 != spec.shape.len()
+            {
+                return Err(TypedInferenceError::Invalid(format!(
+                    "sample '{}' shape or dtype differs from input '{}' contract",
+                    first.id, spec.name
+                )));
+            }
+            shape.extend(first_input.shape.iter().copied());
+            if shape[1..].iter().zip(&spec.shape[1..]).any(|(actual, expected)| matches!(expected, TensorDimension::Fixed(size) if *actual != u64::from(*size))) {
+                return Err(TypedInferenceError::Invalid(format!("sample '{}' shape differs from input '{}' contract", first.id, spec.name)));
+            }
+            let mut data = Vec::new();
+            for (offset, row) in rows.iter().enumerate() {
+                let input = row
+                    .inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.get(&spec.name))
+                    .ok_or_else(|| {
+                        TypedInferenceError::Invalid(format!(
+                            "sample '{}' has no payload for input '{}'",
+                            row.id, spec.name
+                        ))
+                    })?;
+                if input.element_type != spec.element_type || input.shape != first_input.shape {
+                    return Err(TypedInferenceError::Invalid(format!(
+                        "sample '{}' is misaligned or changes shape/dtype for input '{}'",
+                        row.id, spec.name
+                    )));
+                }
+                let path = resolved[start + offset].get(&spec.name).ok_or_else(|| {
+                    TypedInferenceError::Invalid(format!(
+                        "sample '{}' input path is missing",
+                        row.id
+                    ))
+                })?;
+                let sample_elements = first_input
+                    .shape
+                    .iter()
+                    .try_fold(1usize, |count, size| {
+                        usize::try_from(*size)
+                            .ok()
+                            .and_then(|size| count.checked_mul(size))
+                    })
+                    .filter(|count| *count <= 1_048_576 / batch_size)
+                    .ok_or_else(|| {
+                        TypedInferenceError::Invalid(format!(
+                            "input '{}' exceeds the bounded batch tensor size",
+                            spec.name
+                        ))
+                    })?;
+                let expected_bytes = sample_elements
+                    .checked_mul(dtype_width(spec.element_type))
+                    .ok_or_else(|| {
+                        TypedInferenceError::Invalid("tensor byte size overflow".into())
+                    })?;
+                let metadata = std::fs::metadata(path)
+                    .map_err(|error| TypedInferenceError::Io(error.to_string()))?;
+                if metadata.len() != expected_bytes as u64 {
+                    return Err(TypedInferenceError::Invalid(format!("sample '{}' tensor '{}' has an invalid byte count for its declared shape and dtype", row.id, spec.name)));
+                }
+                let bytes = std::fs::read(path)
+                    .map_err(|error| TypedInferenceError::Io(error.to_string()))?;
+                data.extend(decode_tensor_bytes(spec.element_type, &bytes)?);
+            }
+            tensors.push(TypedTensorPayload {
+                name: spec.name.clone(),
+                element_type: spec.element_type,
+                shape,
+                layout: layout_name(spec.layout).into(),
+                data,
+            });
+        }
+        let labels = rows.iter().map(|row| row.label).collect::<Vec<_>>();
+        let result = infer(
+            model,
+            &TypedInferencePayload {
+                contract: contract.clone(),
+                tensors,
+                labels: Some(labels.clone()),
+            },
+            worker,
+            working_directory,
+            timeout,
+        )?;
+        let evaluation = &result["evaluation"];
+        let batch_accuracy = evaluation["top1_accuracy"]
+            .as_f64()
+            .or_else(|| evaluation["accuracy"].as_f64())
+            .ok_or_else(|| {
+                TypedInferenceError::Worker("typed evaluator omitted top-1 accuracy".into())
+            })?;
+        correct_count += (batch_accuracy * batch_size as f64).round() as usize;
+        if let Some(batch_topk) = evaluation["top_k_accuracy"].as_f64() {
+            top_k_correct += (batch_topk * batch_size as f64).round() as usize;
+            top_k = evaluation["top_k"].as_u64().map(|value| value as usize);
+        }
+        let batch_predictions = evaluation["predictions"].as_array().ok_or_else(|| {
+            TypedInferenceError::Worker("typed evaluator omitted predictions".into())
+        })?;
+        let label_names = match &contract.output_adapter {
+            crate::input_contract::OutputAdapterV2::Scores { labels, .. }
+            | crate::input_contract::OutputAdapterV2::ClassIndex { labels, .. } => Some(labels),
+            _ => None,
+        };
+        predictions.extend(
+            batch_predictions
+                .iter()
+                .map(|value| {
+                    if let Some(index) = value.as_u64().and_then(|index| u32::try_from(index).ok())
+                    {
+                        return Ok(index);
+                    }
+                    let name = value.as_str().ok_or_else(|| {
+                        TypedInferenceError::Worker(
+                            "typed evaluator returned an invalid prediction".into(),
+                        )
+                    })?;
+                    label_names
+                        .and_then(|labels| labels.iter().position(|label| label == name))
+                        .and_then(|index| u32::try_from(index).ok())
+                        .ok_or_else(|| {
+                            TypedInferenceError::Worker(
+                                "prediction label is not present in the configured class mapping"
+                                    .into(),
+                            )
+                        })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        );
+    }
+    let count = manifest.samples.len();
+    Ok(TypedDatasetEvaluation {
+        sample_count: count,
+        correct_count,
+        top1_accuracy: correct_count as f64 / count as f64,
+        top_k,
+        top_k_accuracy: top_k.map(|_| top_k_correct as f64 / count as f64),
+        predictions,
+        manifest_sha256: manifest_digest,
+        contract_sha256: contract_digest,
+    })
+}
+
+fn decode_tensor_bytes(
+    dtype: ModelTensorElementType,
+    bytes: &[u8],
+) -> Result<Vec<Value>, TypedInferenceError> {
+    let width = dtype_width(dtype);
+    if bytes.len() / width > 1_048_576 {
+        return Err(TypedInferenceError::Invalid(
+            "typed tensor exceeds the bounded element count".into(),
+        ));
+    }
+    if bytes.is_empty() || bytes.len() % width != 0 {
+        return Err(TypedInferenceError::Invalid(
+            "typed input file has an invalid byte length".into(),
+        ));
+    }
+    let values = bytes
+        .chunks_exact(width)
+        .map(|chunk| match dtype {
+            ModelTensorElementType::Float32 => {
+                serde_json::Number::from_f64(f32::from_le_bytes(chunk.try_into().unwrap()) as f64)
+                    .map(Value::Number)
+            }
+            ModelTensorElementType::Float64 => {
+                serde_json::Number::from_f64(f64::from_le_bytes(chunk.try_into().unwrap()))
+                    .map(Value::Number)
+            }
+            ModelTensorElementType::Float16 => serde_json::Number::from_f64(f16_to_f32(
+                u16::from_le_bytes(chunk.try_into().unwrap()),
+            ) as f64)
+            .map(Value::Number),
+            ModelTensorElementType::Int32 => {
+                Some(json!(i32::from_le_bytes(chunk.try_into().unwrap())))
+            }
+            ModelTensorElementType::Int64 => {
+                Some(json!(i64::from_le_bytes(chunk.try_into().unwrap())))
+            }
+            ModelTensorElementType::Uint8 => Some(json!(chunk[0])),
+            ModelTensorElementType::Int8 => Some(json!(chunk[0] as i8)),
+            ModelTensorElementType::Bool if chunk[0] <= 1 => Some(json!(chunk[0] != 0)),
+            ModelTensorElementType::Bool => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| {
+            TypedInferenceError::Invalid("typed bool payload must contain only zero or one".into())
+        })?;
+    if values
+        .iter()
+        .any(|value| value.as_f64().is_some_and(|number| !number.is_finite()))
+    {
+        return Err(TypedInferenceError::Invalid(
+            "typed tensor contains NaN or infinity".into(),
+        ));
+    }
+    Ok(values)
+}
+
+fn dtype_width(dtype: ModelTensorElementType) -> usize {
+    match dtype {
+        ModelTensorElementType::Float32 | ModelTensorElementType::Int32 => 4,
+        ModelTensorElementType::Float64 | ModelTensorElementType::Int64 => 8,
+        ModelTensorElementType::Float16 => 2,
+        ModelTensorElementType::Uint8
+        | ModelTensorElementType::Int8
+        | ModelTensorElementType::Bool => 1,
+    }
+}
+
+fn f16_to_f32(value: u16) -> f32 {
+    let sign = ((value & 0x8000) as u32) << 16;
+    let exponent = (value >> 10) & 0x1f;
+    let fraction = (value & 0x03ff) as u32;
+    let bits = match exponent {
+        0 if fraction == 0 => sign,
+        0 => {
+            let mut fraction = fraction;
+            let mut exponent = 113u32;
+            while fraction & 0x400 == 0 {
+                fraction <<= 1;
+                exponent -= 1;
+            }
+            sign | (exponent << 23) | ((fraction & 0x3ff) << 13)
+        }
+        31 => sign | 0x7f80_0000 | (fraction << 13),
+        _ => sign | (((exponent as u32) + 112) << 23) | (fraction << 13),
+    };
+    f32::from_bits(bits)
+}
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

@@ -17,6 +17,7 @@ from dataset_io import DatasetFailure, inspect_dataset, prepare_dataset  # noqa:
 
 ROOT = Path(__file__).resolve().parents[3]
 MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "tiny-classifier-1x3.onnx"
+TYPED_MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "typed-two-input.onnx"
 
 
 class DatasetReaderTests(unittest.TestCase):
@@ -113,6 +114,89 @@ class DatasetReaderTests(unittest.TestCase):
         archive = self.root / "bad.npz"; np.savez(archive, x=self.features, y=self.labels)
         with self.assertRaisesRegex(DatasetFailure, "feature_array"):
             inspect_dataset(str(archive), {"feature_array": "absent", "label_array": "y"})
+
+    def test_typed_csv_mapping_writes_aligned_typed_inputs_and_runs_ort(self) -> None:
+        source = self.root / "typed.csv"
+        rows = [[float(index + 1), 2, 0] for index in range(20)]
+        with source.open("w", newline="", encoding="utf-8") as stream:
+            writer = csv.writer(stream)
+            writer.writerow(["feature", "token", "label"])
+            writer.writerows(rows)
+        contract = {
+            "schema_version": 2,
+            "inputs": [
+                {"name": "left", "element_type": "float32", "shape": [1, 1], "layout": "nc", "source": "feature"},
+                {"name": "right", "element_type": "int64", "shape": [1, 1], "layout": "nc", "source": "token"},
+            ],
+            "outputs": [
+                {"name": "sum", "element_type": "float32", "shape": [1, 1], "layout": "nc"},
+                {"name": "scores", "element_type": "float32", "shape": [1, 2], "layout": "nc"},
+            ],
+            "output_adapter": {"kind": "scores", "tensor": "scores", "class_dimension": 1,
+                               "labels": ["positive", "negative"], "logits": True, "top_k": 2},
+        }
+        settings = {"source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                    "feature_columns": ["feature", "token"], "target_column": "label", "seed": 4,
+                    "validation_fraction": 0.2, "preprocessing": {"kind": "none"}, "typed_contract": contract}
+        output = self.root / "typed-prepared"; output.mkdir()
+        result = prepare_dataset(str(source), str(output), str(TYPED_MODEL), hashlib.sha256(TYPED_MODEL.read_bytes()).hexdigest(), settings)
+        self.assertFalse(result["quantization_eligible"])
+        manifest = json.loads((output / "validation-manifest.json").read_text())
+        self.assertEqual(manifest["schema_version"], 2)
+        self.assertEqual(set(manifest["samples"][0]["inputs"]), {"left", "right"})
+        session = ort.InferenceSession(str(TYPED_MODEL), providers=["CPUExecutionProvider"])
+        for sample in manifest["samples"]:
+            left = np.fromfile(output / sample["inputs"]["left"]["path"], dtype="<f4").reshape(1, 1)
+            right = np.fromfile(output / sample["inputs"]["right"]["path"], dtype="<i8").reshape(1, 1)
+            scores = session.run(["scores"], {"left": left, "right": right})[0]
+            self.assertEqual(int(np.argmax(scores[0])), sample["label"])
+
+    def test_typed_mapping_rejects_lossy_integer_conversion(self) -> None:
+        source = self.root / "fractional.csv"
+        source.write_text("feature,token,label\n1.5,2,0\n2.5,2,0\n", encoding="utf-8")
+        contract = {"schema_version": 2,
+            "inputs": [{"name": "left", "element_type": "float32", "shape": [1, 1], "layout": "nc", "source": "token"},
+                       {"name": "right", "element_type": "int64", "shape": [1, 1], "layout": "nc", "source": "feature"}],
+            "outputs": [{"name": "sum", "element_type": "float32", "shape": [1, 1], "layout": "nc"},
+                        {"name": "scores", "element_type": "float32", "shape": [1, 2], "layout": "nc"}],
+            "output_adapter": {"kind": "scores", "tensor": "scores", "class_dimension": 1, "labels": [], "logits": True, "top_k": 1}}
+        settings = {"source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "feature_columns": ["feature", "token"],
+                    "target_column": "label", "typed_contract": contract, "preprocessing": {"kind": "none"}}
+        output = self.root / "typed-invalid"; output.mkdir()
+        with self.assertRaisesRegex(DatasetFailure, "would lose fractional"):
+            prepare_dataset(str(source), str(output), str(TYPED_MODEL), hashlib.sha256(TYPED_MODEL.read_bytes()).hexdigest(), settings)
+
+    def test_typed_parquet_named_columns_preserve_input_alignment(self) -> None:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+        source = self.root / "typed.parquet"
+        pq.write_table(pa.table({"feature": np.arange(1, 21, dtype=np.float32),
+                                 "token": np.full(20, 2, dtype=np.int64),
+                                 "label": np.zeros(20, dtype=np.int64)}), source)
+        contract = {
+            "schema_version": 2,
+            "inputs": [
+                {"name": "left", "element_type": "float32", "shape": [1, 1], "layout": "nc", "source": "feature"},
+                {"name": "right", "element_type": "int64", "shape": [1, 1], "layout": "nc", "source": "token"},
+            ],
+            "outputs": [
+                {"name": "sum", "element_type": "float32", "shape": [1, 1], "layout": "nc"},
+                {"name": "scores", "element_type": "float32", "shape": [1, 2], "layout": "nc"},
+            ],
+            "output_adapter": {"kind": "scores", "tensor": "scores", "class_dimension": 1,
+                               "labels": [], "logits": True, "top_k": 1},
+        }
+        settings = {"source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+                    "feature_columns": ["feature", "token"], "target_column": "label", "seed": 9,
+                    "validation_fraction": 0.2, "preprocessing": {"kind": "none"}, "typed_contract": contract}
+        output = self.root / "typed-parquet"; output.mkdir()
+        prepare_dataset(str(source), str(output), str(TYPED_MODEL), hashlib.sha256(TYPED_MODEL.read_bytes()).hexdigest(), settings)
+        manifest = json.loads((output / "validation-manifest.json").read_text())
+        session = ort.InferenceSession(str(TYPED_MODEL), providers=["CPUExecutionProvider"])
+        for sample in manifest["samples"]:
+            left = np.fromfile(output / sample["inputs"]["left"]["path"], dtype="<f4").reshape(1, 1)
+            right = np.fromfile(output / sample["inputs"]["right"]["path"], dtype="<i8").reshape(1, 1)
+            self.assertEqual(int(np.argmax(session.run(["scores"], {"left": left, "right": right})[0][0])), sample["label"])
 
 
 if __name__ == "__main__":

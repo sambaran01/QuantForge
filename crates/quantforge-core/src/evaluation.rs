@@ -1086,6 +1086,7 @@ mod tests {
                 label: 9,
                 input_path: "rows/0.csv".into(),
                 input_sha256: super::sha256(row.trim_end().as_bytes()),
+                inputs: None,
             }],
         };
         assert!(super::validate_uci_optdigits_manifest(&path, &manifest).is_ok());

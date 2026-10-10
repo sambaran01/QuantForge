@@ -369,6 +369,8 @@ def prepare_dataset(source_path: str, output_directory: str, model_path: str,
                     model_sha256: str, settings: dict[str, Any]) -> dict[str, Any]:
     """Prepare disjoint train/calibration and held-out manifests for the existing evaluator."""
     import numpy as np
+    if settings.get("typed_contract") is not None:
+        return _prepare_typed_dataset(source_path, output_directory, model_path, model_sha256, settings)
     source = _safe_file(source_path, "dataset")
     output = Path(output_directory).resolve(strict=True)
     if not output.is_dir() or any(output.iterdir()):
@@ -525,6 +527,163 @@ def prepare_dataset(source_path: str, output_directory: str, model_path: str,
             "source_sha256": source_sha256, "labels_sha256": labels_sha256,
             "preprocessing_id": preprocessing_id, "output_files": ["calibration-manifest.json", "validation-manifest.json", "calibration-contract.json", "input-contract.json", "dataset-config.json"],
             "input_name": model_input.name, "input_shape": tensor_shape, "class_count": model_output.shape[1]}
+
+
+def _prepare_typed_dataset(source_path: str, output_directory: str, model_path: str,
+                           model_sha256: str, settings: dict[str, Any]) -> dict[str, Any]:
+    """Prepare schema-v2, hash-bound named tensor rows from existing numeric readers."""
+    import numpy as np
+    source = _safe_file(source_path, "dataset")
+    output = Path(output_directory).resolve(strict=True)
+    if not output.is_dir() or any(output.iterdir()):
+        raise DatasetFailure("INVALID_INPUT", "dataset output directory must exist and be empty")
+    source_sha256, source_bytes = _hash_file(source)
+    if settings.get("source_sha256") != source_sha256:
+        raise DatasetFailure("INVALID_INPUT", "dataset source SHA-256 does not match request")
+    labels_path = _safe_file(settings.get("labels_path", ""), "labels") if settings.get("labels_path") else None
+    labels_sha256 = _hash_file(labels_path)[0] if labels_path else None
+    if labels_path and settings.get("labels_sha256") != labels_sha256:
+        raise DatasetFailure("INVALID_INPUT", "labels source SHA-256 does not match request")
+    try:
+        import onnxruntime as ort
+        model = Path(model_path).resolve(strict=True)
+        if _hash_file(model)[0] != model_sha256:
+            raise DatasetFailure("INVALID_INPUT", "model SHA-256 does not match request")
+        session = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
+    except DatasetFailure:
+        raise
+    except (ImportError, OSError, ValueError, RuntimeError) as error:
+        raise DatasetFailure("UNSUPPORTED_MODEL", f"could not load model with CPU ONNX Runtime: {error}") from error
+    contract = settings.get("typed_contract")
+    if not isinstance(contract, dict) or contract.get("schema_version") != 2:
+        raise DatasetFailure("INVALID_INPUT", "typed_contract must be a version-2 tensor contract")
+    model_inputs = {item.name: item for item in session.get_inputs()}
+    model_outputs = {item.name: item for item in session.get_outputs()}
+    tensors = contract.get("inputs")
+    outputs = contract.get("outputs")
+    if not isinstance(tensors, list) or not 1 <= len(tensors) <= 64 or not isinstance(outputs, list):
+        raise DatasetFailure("INVALID_INPUT", "typed contract must declare model inputs and outputs")
+    if {item.get("name") for item in tensors if isinstance(item, dict)} != set(model_inputs):
+        raise DatasetFailure("UNSUPPORTED_MODEL", "typed contract input names must exactly match the ONNX Runtime model inputs")
+    if {item.get("name") for item in outputs if isinstance(item, dict)} != set(model_outputs):
+        raise DatasetFailure("UNSUPPORTED_MODEL", "typed contract output names must exactly match the ONNX Runtime model outputs")
+    ort_types = {"tensor(float)": "float32", "tensor(float16)": "float16", "tensor(double)": "float64",
+                 "tensor(int32)": "int32", "tensor(int64)": "int64", "tensor(uint8)": "uint8",
+                 "tensor(int8)": "int8", "tensor(bool)": "bool"}
+    numpy_types = {"float32": "<f4", "float16": "<f2", "float64": "<f8", "int32": "<i4",
+                   "int64": "<i8", "uint8": "u1", "int8": "i1", "bool": "?"}
+    _, features, labels, feature_names, row_indices = _read_records(source, settings)
+    name_index = {name: index for index, name in enumerate(feature_names)}
+    converted: dict[str, Any] = {}
+    mapping_meta = []
+    for spec in tensors:
+        if not isinstance(spec, dict) or not isinstance(spec.get("name"), str):
+            raise DatasetFailure("INVALID_INPUT", "each typed input requires a name and source mapping")
+        name = spec["name"]
+        runtime_input = model_inputs[name]
+        dtype = spec.get("element_type")
+        if ort_types.get(runtime_input.type) != dtype or dtype not in numpy_types:
+            raise DatasetFailure("UNSUPPORTED_MODEL", f"input {name} dtype does not match the requested supported tensor dtype")
+        dimensions = spec.get("shape")
+        if not isinstance(dimensions, list) or not dimensions or len(dimensions) != len(runtime_input.shape) or dimensions[0] not in (1, "batch"):
+            raise DatasetFailure("UNSUPPORTED_MODEL", f"input {name} must have a fixed per-sample shape and a batch dimension of 1 or symbolic batch")
+        sample_shape = []
+        for index, (actual, declared) in enumerate(zip(runtime_input.shape, dimensions, strict=True)):
+            if index == 0:
+                if isinstance(actual, int) and actual != 1:
+                    raise DatasetFailure("UNSUPPORTED_MODEL", f"fixed batch size {actual} is unsupported for input {name}")
+                continue
+            if not isinstance(declared, int) or declared < 1 or (isinstance(actual, int) and declared != actual):
+                raise DatasetFailure("INVALID_INPUT", f"input {name} dimension {index} must match its static model dimension")
+            sample_shape.append(declared)
+        source_fields = spec.get("source")
+        if not isinstance(source_fields, str) or not source_fields:
+            raise DatasetFailure("INVALID_INPUT", f"input {name} requires source with comma-separated dataset fields")
+        fields = [part.strip() for part in source_fields.split(",")]
+        if any(field not in name_index for field in fields):
+            raise DatasetFailure("INVALID_INPUT", f"input {name} source references an unavailable dataset field")
+        expected = math.prod(sample_shape)
+        if len(fields) != expected:
+            raise DatasetFailure("INVALID_INPUT", f"input {name} maps {len(fields)} fields but its sample shape requires {expected} elements")
+        values = np.asarray(features[:, [name_index[field] for field in fields]], dtype=np.float64)
+        if not np.isfinite(values).all():
+            raise DatasetFailure("INVALID_INPUT", f"input {name} contains non-finite values")
+        if dtype.startswith("int") or dtype == "uint8" or dtype == "bool":
+            if not np.equal(values, np.trunc(values)).all():
+                raise DatasetFailure("INVALID_INPUT", f"input {name} explicit conversion to {dtype} would lose fractional values")
+            limits = np.iinfo(np.dtype(numpy_types[dtype])) if dtype != "bool" else None
+            if dtype == "bool" and not np.isin(values, [0, 1]).all():
+                raise DatasetFailure("INVALID_INPUT", f"input {name} bool conversion accepts only 0 or 1")
+            if limits and (values.min() < limits.min or values.max() > limits.max):
+                raise DatasetFailure("INVALID_INPUT", f"input {name} values are outside the {dtype} range")
+        cast = values.astype(np.dtype(numpy_types[dtype]), copy=False)
+        converted[name] = cast.reshape((len(labels), *sample_shape))
+        mapping_meta.append({"name": name, "source": fields, "element_type": dtype, "shape": [1, *sample_shape], "layout": spec.get("layout", "explicit")})
+
+    fraction = settings.get("validation_fraction", 0.2)
+    seed = settings.get("seed", 0)
+    if type(seed) is not int or not 0 <= seed <= 2**32 - 1 or type(fraction) not in (int, float) or not 0.05 <= fraction <= 0.5:
+        raise DatasetFailure("INVALID_INPUT", "seed must be uint32 and validation_fraction must be in [0.05, 0.5]")
+    groups: dict[str, list[int]] = {}
+    for row in row_indices:
+        raw = b"".join(np.asarray(converted[name][row]).tobytes(order="C") for name in sorted(converted))
+        groups.setdefault(hashlib.sha256(raw).hexdigest(), []).append(row)
+    ordered = sorted(groups.items(), key=lambda item: hashlib.sha256(f"quantforge-split-v2\0{seed}\0{item[0]}".encode()).hexdigest())
+    if len(ordered) < 2:
+        raise DatasetFailure("INVALID_INPUT", "dataset needs two distinct tensor rows for disjoint calibration and evaluation splits")
+    validation_count = max(1, min(len(row_indices) - 1, round(len(row_indices) * fraction)))
+    validation: set[int] = set()
+    for _, members in ordered[:-1]:
+        if len(validation) >= validation_count:
+            break
+        validation.update(members)
+    calibration_rows = [row for row in row_indices if row not in validation]
+    validation_rows = [row for row in row_indices if row in validation]
+    if not calibration_rows or not validation_rows:
+        raise DatasetFailure("INVALID_INPUT", "typed split must leave calibration and validation samples")
+    dataset_id = f"dataset-{hashlib.sha256((source_sha256 + (labels_sha256 or '')).encode()).hexdigest()[:24]}"
+    preprocess_id = hashlib.sha256(json.dumps({"source_sha256": source_sha256, "mappings": mapping_meta, "seed": seed, "validation_fraction": float(fraction)}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    samples_dir = output / "samples"
+    samples_dir.mkdir()
+    manifests = {}
+    calibration_contract_samples = []
+    for split, row_ids in (("calibration", calibration_rows), ("test", validation_rows)):
+        samples = []
+        for row in row_ids:
+            sample_id = f"row-{row:08d}"
+            named = {}
+            for name in sorted(converted):
+                relative = f"samples/{sample_id}-{name}.bin"
+                payload = converted[name][row].tobytes(order="C")
+                (output / relative).write_bytes(payload)
+                named[name] = {"path": relative, "sha256": hashlib.sha256(payload).hexdigest(),
+                               "element_type": next(item["element_type"] for item in mapping_meta if item["name"] == name),
+                               "shape": list(converted[name].shape[1:])}
+            primary = named[sorted(named)[0]]
+            sample = {"id": sample_id, "label": int(labels[row]), "input_path": primary["path"], "input_sha256": primary["sha256"], "inputs": named}
+            samples.append(sample)
+            if split == "calibration":
+                calibration_contract_samples.append({"id": sample_id, "label": int(labels[row]), "inputs": named})
+        manifests[split] = {"schema_version": 2, "dataset_id": dataset_id, "split": split,
+                            "preprocessing_id": preprocess_id, "samples": samples}
+    _write_json(output / "calibration-manifest.json", manifests["calibration"])
+    _write_json(output / "validation-manifest.json", manifests["test"])
+    _write_json(output / "input-contract.json", contract)
+    _write_json(output / "calibration-contract.json", {"schema_version": 2, "model_sha256": model_sha256,
+        "dataset_id": dataset_id, "split": "calibration", "preprocessing_id": preprocess_id,
+        "inputs": mapping_meta, "samples": calibration_contract_samples, "quantization_eligible": False,
+        "quantization_reason": "Current calibration and quantization strategies require the legacy single float32 input contract."})
+    config = {"schema_version": 2, "source_path": str(source), "format": _format(source), "source_sha256": source_sha256,
+        "source_bytes": source_bytes, "labels_source_sha256": labels_sha256, "model_sha256": model_sha256,
+        "dataset_id": dataset_id, "preprocessing_id": preprocess_id, "sample_count": len(labels),
+        "calibration_count": len(calibration_rows), "evaluation_count": len(validation_rows), "seed": seed,
+        "tensor_contract": contract, "input_mappings": mapping_meta, "quantization_eligible": False}
+    _write_json(output / "dataset-config.json", config)
+    return {"dataset_id": dataset_id, "format": _format(source), "sample_count": len(labels),
+        "calibration_count": len(calibration_rows), "evaluation_count": len(validation_rows),
+        "source_sha256": source_sha256, "labels_sha256": labels_sha256, "preprocessing_id": preprocess_id,
+        "input_mappings": mapping_meta, "quantization_eligible": False,
+        "output_files": ["calibration-manifest.json", "validation-manifest.json", "calibration-contract.json", "input-contract.json", "dataset-config.json"]}
 
 
 def _write_partition(directory: Path, indices: list[int], features: Any, labels: Any, input_name: str) -> list[dict[str, Any]]:

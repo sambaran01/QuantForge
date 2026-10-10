@@ -9,7 +9,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 /// A validated input used to create a persisted experiment.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -68,6 +68,16 @@ pub struct ExperimentRecord {
     pub source_model_sha256: String,
     pub validation_manifest_sha256: String,
     pub calibration_manifest_sha256: Option<String>,
+    /// Dedicated, versioned contract snapshot for typed inference experiments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tensor_contract: Option<Value>,
+    /// Worker protocol used by evaluation, defaulting to v1 for historical rows.
+    #[serde(default = "legacy_protocol_version")]
+    pub protocol_version: u32,
+}
+
+fn legacy_protocol_version() -> u32 {
+    1
 }
 
 /// Persisted run lifecycle state.
@@ -174,13 +184,29 @@ impl ExperimentStore {
         let timestamp = now_unix_ms()?;
         let configuration =
             serde_json::to_string(&spec.configuration).map_err(StoreError::Serialization)?;
+        let tensor_contract = spec
+            .configuration
+            .get("tensor_contract")
+            .filter(|value| !value.is_null());
+        if let Some(contract) = tensor_contract {
+            let typed: crate::input_contract::TensorContractV2 =
+                serde_json::from_value(contract.clone()).map_err(StoreError::Serialization)?;
+            typed
+                .validate()
+                .map_err(|_| StoreError::InvalidTensorContract)?;
+        }
+        let tensor_contract_json = tensor_contract
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(StoreError::Serialization)?;
+        let protocol_version = if tensor_contract_json.is_some() { 2 } else { 1 };
         let connection = self.lock()?;
         let transaction = connection
             .unchecked_transaction()
             .map_err(StoreError::Sqlite)?;
         transaction
             .execute(
-                "INSERT INTO experiments (id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256) VALUES (?1, 'queued', ?2, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO experiments (id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256, tensor_contract_json, protocol_version) VALUES (?1, 'queued', ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 params![
                     spec.id,
                     timestamp,
@@ -188,6 +214,8 @@ impl ExperimentStore {
                     spec.source_model_sha256,
                     spec.validation_manifest_sha256,
                     spec.calibration_manifest_sha256,
+                    tensor_contract_json,
+                    protocol_version,
                 ],
             )
             .map_err(StoreError::Sqlite)?;
@@ -208,6 +236,8 @@ impl ExperimentStore {
             source_model_sha256: spec.source_model_sha256.clone(),
             validation_manifest_sha256: spec.validation_manifest_sha256.clone(),
             calibration_manifest_sha256: spec.calibration_manifest_sha256.clone(),
+            tensor_contract: tensor_contract.cloned(),
+            protocol_version,
         })
     }
 
@@ -281,7 +311,7 @@ impl ExperimentStore {
     pub fn list_incomplete(&self) -> Result<Vec<ExperimentRecord>, StoreError> {
         let connection = self.lock()?;
         let mut statement = connection
-            .prepare("SELECT id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256 FROM experiments WHERE status IN ('queued','running') ORDER BY created_at_unix_ms, id")
+            .prepare("SELECT id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256, tensor_contract_json, protocol_version FROM experiments WHERE status IN ('queued','running') ORDER BY created_at_unix_ms, id")
             .map_err(StoreError::Sqlite)?;
         let rows = statement
             .query_map([], map_record)
@@ -294,7 +324,7 @@ impl ExperimentStore {
     pub fn list_all(&self) -> Result<Vec<ExperimentRecord>, StoreError> {
         let connection = self.lock()?;
         let mut statement = connection
-            .prepare("SELECT id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256 FROM experiments ORDER BY created_at_unix_ms DESC, id")
+            .prepare("SELECT id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256, tensor_contract_json, protocol_version FROM experiments ORDER BY created_at_unix_ms DESC, id")
             .map_err(StoreError::Sqlite)?;
         let rows = statement
             .query_map([], map_record)
@@ -696,6 +726,16 @@ fn migrate(connection: Connection) -> Result<ExperimentStore, StoreError> {
             PRAGMA user_version = 3;
             COMMIT;"
         ).map_err(StoreError::Sqlite)?;
+        version = 3;
+    }
+    if version < 4 {
+        connection.execute_batch(
+            "BEGIN IMMEDIATE;
+            ALTER TABLE experiments ADD COLUMN tensor_contract_json TEXT CHECK (tensor_contract_json IS NULL OR (json_valid(tensor_contract_json) AND json_type(tensor_contract_json) = 'object'));
+            ALTER TABLE experiments ADD COLUMN protocol_version INTEGER NOT NULL DEFAULT 1 CHECK (protocol_version IN (1,2));
+            PRAGMA user_version = 4;
+            COMMIT;"
+        ).map_err(StoreError::Sqlite)?;
     }
     Ok(ExperimentStore {
         connection: Mutex::new(connection),
@@ -705,7 +745,7 @@ fn migrate(connection: Connection) -> Result<ExperimentStore, StoreError> {
 fn get_record(connection: &Connection, id: &str) -> Result<Option<ExperimentRecord>, StoreError> {
     connection
         .query_row(
-            "SELECT id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256 FROM experiments WHERE id = ?1",
+            "SELECT id, status, created_at_unix_ms, updated_at_unix_ms, configuration_json, source_model_sha256, validation_manifest_sha256, calibration_manifest_sha256, tensor_contract_json, protocol_version FROM experiments WHERE id = ?1",
             [id],
             map_record,
         )
@@ -726,6 +766,25 @@ fn map_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExperimentRecord> {
     let configuration = serde_json::from_str(&configuration_text).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(error))
     })?;
+    let contract_text: Option<String> = row.get(8)?;
+    let tensor_contract = contract_text
+        .map(|text| serde_json::from_str(&text))
+        .transpose()
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                8,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+    let protocol_version = row.get::<_, i64>(9)?;
+    let protocol_version = u32::try_from(protocol_version).map_err(|_| {
+        rusqlite::Error::FromSqlConversionFailure(
+            9,
+            rusqlite::types::Type::Integer,
+            Box::new(std::io::Error::other("invalid worker protocol version")),
+        )
+    })?;
     Ok(ExperimentRecord {
         id: row.get(0)?,
         status,
@@ -735,6 +794,8 @@ fn map_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExperimentRecord> {
         source_model_sha256: row.get(5)?,
         validation_manifest_sha256: row.get(6)?,
         calibration_manifest_sha256: row.get(7)?,
+        tensor_contract,
+        protocol_version,
     })
 }
 
@@ -798,6 +859,7 @@ pub enum StoreError {
     ArtifactVerification(ArtifactError),
     InvalidExperimentId,
     ConfigurationMustBeObject,
+    InvalidTensorContract,
     InvalidSha256,
     InvalidArtifactRole,
     InvalidArtifactRecord,
@@ -827,6 +889,7 @@ impl std::fmt::Display for StoreError {
             Self::ArtifactVerification(error) => write!(f, "could not verify experiment artifact: {error}"),
             Self::InvalidExperimentId => f.write_str("experiment ID must contain 1..=128 ASCII letters, digits, '.', '_' or '-'"),
             Self::ConfigurationMustBeObject => f.write_str("experiment configuration must be a JSON object"),
+            Self::InvalidTensorContract => f.write_str("experiment tensor_contract is malformed or unsupported"),
             Self::InvalidSha256 => f.write_str("experiment model and dataset fingerprints must be lowercase SHA-256 hex"),
             Self::InvalidArtifactRole => f.write_str("artifact role must contain 1..=64 lowercase ASCII letters, digits, '.', '_' or '-'"),
             Self::InvalidArtifactRecord => f.write_str("artifact metadata has an invalid digest, path, or byte size"),
@@ -1169,6 +1232,51 @@ mod tests {
         drop(artifacts);
         drop(store);
         std::fs::remove_dir_all(root).expect("remove test root");
+    }
+
+    #[test]
+    fn schema_v4_roundtrips_typed_contract_and_marks_legacy_rows_v1() {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "quantforge-schema4-{}-{nonce}.sqlite",
+            std::process::id()
+        ));
+        let store = ExperimentStore::open(&path).unwrap();
+        let mut typed = spec("typed-run");
+        typed.configuration["tensor_contract"] = serde_json::json!({
+            "schema_version": 2,
+            "inputs": [{"name":"x","element_type":"float32","shape":["batch",3],"layout":"nc","source":"f0,f1,f2"}],
+            "outputs": [{"name":"scores","element_type":"float32","shape":["batch",2],"layout":"nc"}],
+            "output_adapter": {"kind":"scores","tensor":"scores","class_dimension":1,"labels":["a","b"],"logits":true,"top_k":1}
+        });
+        let record = store.create(&typed).expect("persist typed experiment");
+        assert_eq!(record.protocol_version, 2);
+        assert_eq!(
+            record.tensor_contract.as_ref().unwrap()["inputs"][0]["name"],
+            "x"
+        );
+        let legacy = store
+            .create(&spec("legacy-run"))
+            .expect("persist legacy experiment");
+        assert_eq!(legacy.protocol_version, 1);
+        drop(store);
+        let reopened = ExperimentStore::open(&path).unwrap();
+        let restored = reopened.get("typed-run").unwrap().unwrap();
+        assert_eq!(restored.protocol_version, 2);
+        assert_eq!(restored.tensor_contract, record.tensor_contract);
+        assert_eq!(
+            reopened
+                .get("legacy-run")
+                .unwrap()
+                .unwrap()
+                .protocol_version,
+            1
+        );
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -11,6 +11,17 @@
 
 **Next:** extend dataset manifests/preparation with versioned per-input file mappings and typed batches, wire typed evaluation into the existing Rust evaluation and Autopilot/SQLite path, then exercise the Models workflow using real multi-input data before marking Phase 1 complete.
 
+## Phase 1 typed dataset integration follow-up (2026-10-10)
+
+- Extended dataset manifests compatibly: v1 `input_path`/hash samples still deserialize, while v2 samples can include aligned named inputs with their path, SHA-256, dtype, and per-sample shape. Rust resolves each path under the approved root and verifies hashes before typed reads.
+- Extended the existing Python dataset preparer with an explicit `typed_contract`. It maps ordered CSV/Parquet fields, or existing flattened NPY/NPZ `feature_N` values, to every named model input; verifies model names/types/shapes with ONNX Runtime; performs explicit, range-checked dtype conversion; and writes deterministic, hash-bound per-input files and disjoint v2 calibration/validation manifests. Output reports `quantization_eligible=false` because current calibration/quantization only supports the v1 single float32 input. Python tests verified CSV and Parquet typed mappings against real ORT execution and tested rejection of lossy float-to-integer conversion. Existing CSV/Parquet/NPY/NPZ v1 preparation tests passed.
+- Added Rust typed manifest evaluation that verifies the complete sample payload, decodes the eight supported tensor types with shape-derived byte checks, assembles aligned bounded batches, and invokes protocol-v2 inference for each batch. Added `quantforge evaluate typed` and a Windows CLI integration that evaluates a real float32+int64 two-input ONNX fixture through the native worker and obtains 1/1 top-1 and top-k accuracy. This is CLI dataset-to-inference evidence, not Autopilot candidate evidence.
+- Migrated SQLite additively to schema v4 with nullable `tensor_contract_json` and `protocol_version` columns. Existing rows default to protocol v1; new experiment configurations containing a valid `tensor_contract` store and reload it as protocol v2. A core migration/reopen test passed.
+- Verification completed so far: Rust core tests 62/62; workspace warning-denied Clippy passed; focused typed dataset CLI/real ORT test passed; Python worker tests passed 22/22 using `build/quantization-build-env/Scripts/python.exe`. The default system Python lacks `onnx`/`onnxruntime`, so its attempted worker run failed due to missing dependencies; the repository's pinned test environment passed.
+- **Phase 1 remains incomplete.** The typed manifest path is not called by the shared Autopilot baseline/candidate evaluator; current optimization still requires v1 calibration and float32 benchmarking. Typed dataset mapping is not integrated into the desktop workflow, and Autopilot does not yet attach these typed contracts/metrics to persisted experiment snapshots. The SQLite v4 capability exists, but the typed dataset workflow does not populate it. No Phase 2 work started.
+
+**Next:** connect schema-v2 typed evaluation into the existing Autopilot lifecycle with honest benchmark evidence and explicit quantization eligibility, persist that exact configuration in experiment records, then add the desktop mapping/restore workflow and run end-to-end legacy/typed acceptance tests before completing Phase 1.
+
 ## vNext upgrade audit and implementation sequence (2026-10-10)
 
 ### Verified Phase 0 audit

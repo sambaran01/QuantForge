@@ -113,6 +113,7 @@ Usage:
   quantforge baseline --model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
   quantforge evaluate candidate --model PATH --baseline-model PATH --dataset PATH --preprocess PATH --output DIR [--worker PATH] [--json]
   quantforge evaluate tensors --model PATH --manifest PATH --contract PATH --input-root DIR --output DIR [--worker PATH] [--json]
+  quantforge evaluate typed --model PATH --manifest PATH --contract PATH --input-root DIR [--worker PATH] [--batch-size COUNT] [--json]
   quantforge compare --output DIR --experiment ID [--json]
   quantforge recover --output DIR [--json]
   quantforge gc --output DIR [--minimum-age-hours HOURS] [--json]
@@ -171,11 +172,12 @@ Optimize options:
         }
         Some("evaluate") => {
             let options: Vec<String> = arguments.collect();
-            match if options.first().map(String::as_str) == Some("tensors") {
-                evaluate_tensor_manifest_command(&options)
-            } else {
-                evaluate_command(&options)
-            } {
+            let result = match options.first().map(String::as_str) {
+                Some("tensors") => evaluate_tensor_manifest_command(&options),
+                Some("typed") => evaluate_typed_manifest_command(&options),
+                _ => evaluate_command(&options),
+            };
+            match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err((code, message)) => {
                     eprintln!("{message}");
@@ -428,6 +430,7 @@ fn validate_tensor_calibration_contract(
                 label: 0,
                 input_path: format!("calibration/{id}.bin"),
                 input_sha256: hash.into(),
+                inputs: None,
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
@@ -1915,6 +1918,81 @@ fn recover_command(options: &[String]) -> Result<(), (u8, String)> {
         for experiment in recovered {
             println!("{}: failed", experiment.id);
         }
+    }
+    Ok(())
+}
+
+fn evaluate_typed_manifest_command(options: &[String]) -> Result<(), (u8, String)> {
+    let mut values = std::collections::BTreeMap::<&str, PathBuf>::new();
+    let mut batch_size = 0usize;
+    let mut json_output = false;
+    let mut index = 1;
+    while index < options.len() {
+        match options[index].as_str() {
+            "--json" if !json_output => {
+                json_output = true;
+                index += 1;
+            }
+            "--model" | "--manifest" | "--contract" | "--input-root" | "--worker"
+            | "--batch-size" => {
+                let flag = options[index].as_str();
+                let value = options
+                    .get(index + 1)
+                    .filter(|value| !value.is_empty() && !value.starts_with("--"))
+                    .ok_or_else(|| (2, format!("{flag} requires a value")))?;
+                if flag == "--batch-size" {
+                    batch_size = value
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|size| *size > 0 && *size <= 1024)
+                        .ok_or_else(|| (2, "--batch-size must be between 1 and 1024".into()))?;
+                } else if values.insert(flag, PathBuf::from(value)).is_some() {
+                    return Err((2, format!("{flag} was provided more than once")));
+                }
+                index += 2;
+            }
+            option => return Err((2, format!("unknown typed evaluation option: {option}"))),
+        }
+    }
+    let required = |name: &'static str| {
+        values
+            .get(name)
+            .cloned()
+            .ok_or_else(|| (2, format!("evaluate typed requires {name} PATH")))
+    };
+    let model = required("--model")?;
+    let manifest_path = required("--manifest")?;
+    let contract_path = required("--contract")?;
+    let input_root = required("--input-root")?;
+    let worker = locate_worker(values.get("--worker").cloned())?;
+    let manifest = quantforge_core::dataset::DatasetManifest::read(&manifest_path)
+        .map_err(|error| (2, format!("invalid typed dataset manifest: {error}")))?;
+    let contract: quantforge_core::input_contract::TensorContractV2 = serde_json::from_slice(
+        &std::fs::read(&contract_path).map_err(|error| (3, error.to_string()))?,
+    )
+    .map_err(|error| (2, format!("invalid typed tensor contract: {error}")))?;
+    let working_directory = std::env::current_dir().map_err(|error| (3, error.to_string()))?;
+    let result = quantforge_core::typed_inference::evaluate_manifest(
+        quantforge_core::typed_inference::TypedDatasetEvaluationContext {
+            model: &model,
+            contract: &contract,
+            manifest: &manifest,
+            input_root: &input_root,
+            worker: &worker,
+            working_directory: &working_directory,
+            timeout: Duration::from_secs(300),
+            requested_batch_size: batch_size,
+        },
+    )
+    .map_err(|error| (1, format!("typed dataset evaluation failed: {error}")))?;
+    let output = serde_json::to_string_pretty(&result).map_err(|error| (1, error.to_string()))?;
+    if json_output {
+        println!("{output}");
+    } else {
+        println!(
+            "Typed evaluation: {}/{} top-1 ({:.4})",
+            result.correct_count, result.sample_count, result.top1_accuracy
+        );
     }
     Ok(())
 }

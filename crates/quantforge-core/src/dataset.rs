@@ -32,6 +32,19 @@ pub struct DatasetSample {
     pub label: u32,
     pub input_path: String,
     pub input_sha256: String,
+    /// Optional named typed inputs. Absent in legacy v1 manifests.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<BTreeMap<String, DatasetInput>>,
+}
+
+/// Hash-bound tensor file for one named model input in a typed dataset sample.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatasetInput {
+    pub path: String,
+    pub sha256: String,
+    pub element_type: crate::input_contract::ModelTensorElementType,
+    pub shape: Vec<u64>,
 }
 
 impl DatasetManifest {
@@ -58,7 +71,7 @@ impl DatasetManifest {
 
     /// Validates identifiers, sample bounds, uniqueness, hashes and path syntax.
     pub fn validate(&self) -> Result<(), DatasetManifestError> {
-        if self.schema_version != 1 {
+        if !matches!(self.schema_version, 1 | 2) {
             return Err(DatasetManifestError::UnsupportedVersion(
                 self.schema_version,
             ));
@@ -101,6 +114,25 @@ impl DatasetManifest {
             if !is_sha256(&sample.input_sha256) {
                 return Err(DatasetManifestError::InvalidInputHash(sample.id.clone()));
             }
+            if let Some(inputs) = &sample.inputs {
+                if self.schema_version != 2 || inputs.is_empty() || inputs.len() > 64 {
+                    return Err(DatasetManifestError::UnsupportedVersion(
+                        self.schema_version,
+                    ));
+                }
+                for (name, input) in inputs {
+                    if name.is_empty()
+                        || name.len() > 128
+                        || input.shape.is_empty()
+                        || input.shape.len() > 16
+                        || input.shape.contains(&0)
+                        || !is_sha256(&input.sha256)
+                        || !safe_relative_path(&input.path)
+                    {
+                        return Err(DatasetManifestError::UnsafeInputPath(sample.id.clone()));
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -133,12 +165,70 @@ impl DatasetManifest {
             .collect()
     }
 
+    /// Resolves and verifies named tensor payloads, falling back to the v1 primary input.
+    pub fn verify_typed_inputs(
+        &self,
+        authorized_root: &Path,
+    ) -> Result<Vec<BTreeMap<String, PathBuf>>, DatasetManifestError> {
+        self.validate()?;
+        self.samples
+            .iter()
+            .map(|sample| {
+                let mut resolved = BTreeMap::new();
+                if let Some(inputs) = &sample.inputs {
+                    for (name, input) in inputs {
+                        let path = resolve_existing_under(authorized_root, Path::new(&input.path))
+                            .map_err(|source| DatasetManifestError::InputResolution {
+                                sample_id: sample.id.clone(),
+                                source,
+                            })?;
+                        if fs::metadata(&path).map_err(DatasetManifestError::Io)?.len()
+                            > MAX_INPUT_FILE_BYTES
+                        {
+                            return Err(DatasetManifestError::InputTooLarge(sample.id.clone()));
+                        }
+                        if hash_file(&path).map_err(DatasetManifestError::Io)? != input.sha256 {
+                            return Err(DatasetManifestError::InputHashMismatch(sample.id.clone()));
+                        }
+                        resolved.insert(name.clone(), path);
+                    }
+                } else {
+                    let path =
+                        resolve_existing_under(authorized_root, Path::new(&sample.input_path))
+                            .map_err(|source| DatasetManifestError::InputResolution {
+                                sample_id: sample.id.clone(),
+                                source,
+                            })?;
+                    if hash_file(&path).map_err(DatasetManifestError::Io)? != sample.input_sha256 {
+                        return Err(DatasetManifestError::InputHashMismatch(sample.id.clone()));
+                    }
+                    resolved.insert(String::new(), path);
+                }
+                Ok(resolved)
+            })
+            .collect()
+    }
+
     /// Returns a canonical serialization digest for experiment provenance.
     pub fn sha256(&self) -> Result<String, DatasetManifestError> {
         self.validate()?;
         let bytes = serde_json::to_vec(self).map_err(DatasetManifestError::InvalidJson)?;
         Ok(format!("{:x}", Sha256::digest(bytes)))
     }
+}
+
+fn safe_relative_path(value: &str) -> bool {
+    let path = Path::new(value);
+    !value.is_empty()
+        && !value.contains('\\')
+        && !value.contains(':')
+        && !value.chars().any(char::is_control)
+        && !value
+            .split('/')
+            .any(|part| part.is_empty() || part == "." || part == "..")
+        && path
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
 }
 
 /// Ensures calibration and validation do not share IDs or identical input bytes.
@@ -300,9 +390,10 @@ impl std::error::Error for DatasetManifestError {
 #[cfg(test)]
 mod tests {
     use super::{
-        deterministic_calibration_sample, ensure_disjoint_splits, DatasetManifest,
+        deterministic_calibration_sample, ensure_disjoint_splits, DatasetInput, DatasetManifest,
         DatasetManifestError, DatasetSample,
     };
+    use std::collections::BTreeMap;
     fn manifest(split: &str, samples: Vec<DatasetSample>) -> DatasetManifest {
         DatasetManifest {
             schema_version: 1,
@@ -320,6 +411,7 @@ mod tests {
             label: 1,
             input_path: format!("inputs/{id}.bin"),
             input_sha256,
+            inputs: None,
         }
     }
 
@@ -413,6 +505,7 @@ mod tests {
                 label: 4,
                 input_path: "inputs/sample.bin".to_owned(),
                 input_sha256,
+                inputs: None,
             }],
         );
         let paths = data.verify_inputs(&root).expect("verified input");
@@ -422,6 +515,69 @@ mod tests {
             data.verify_inputs(&root),
             Err(DatasetManifestError::InputHashMismatch(_))
         ));
+        fs::remove_dir_all(root).expect("remove fixture");
+    }
+
+    #[test]
+    fn verifies_aligned_named_inputs_and_keeps_legacy_manifest_shape() {
+        let root =
+            std::env::temp_dir().join(format!("quantforge-multi-input-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("inputs")).expect("create input directory");
+        let floats = [1.5f32.to_le_bytes(), 2.5f32.to_le_bytes()].concat();
+        let integers = [7i64.to_le_bytes(), 9i64.to_le_bytes()].concat();
+        fs::write(root.join("inputs/features.bin"), &floats).expect("write float input");
+        fs::write(root.join("inputs/indices.bin"), &integers).expect("write integer input");
+        let digest = |bytes: &[u8]| format!("{:x}", sha2::Sha256::digest(bytes));
+        let manifest = DatasetManifest {
+            schema_version: 2,
+            dataset_id: "multi-demo".into(),
+            split: "validation".into(),
+            preprocessing_id: "raw-v2".into(),
+            samples: vec![DatasetSample {
+                id: "row-0".into(),
+                label: 1,
+                input_path: "inputs/features.bin".into(),
+                input_sha256: digest(&floats),
+                inputs: Some(BTreeMap::from([
+                    (
+                        "features".into(),
+                        DatasetInput {
+                            path: "inputs/features.bin".into(),
+                            sha256: digest(&floats),
+                            element_type: crate::input_contract::ModelTensorElementType::Float32,
+                            shape: vec![2],
+                        },
+                    ),
+                    (
+                        "indices".into(),
+                        DatasetInput {
+                            path: "inputs/indices.bin".into(),
+                            sha256: digest(&integers),
+                            element_type: crate::input_contract::ModelTensorElementType::Int64,
+                            shape: vec![2],
+                        },
+                    ),
+                ])),
+            }],
+        };
+        let mapped = manifest
+            .verify_typed_inputs(&root)
+            .expect("verified named inputs");
+        assert_eq!(
+            mapped[0].keys().map(String::as_str).collect::<Vec<_>>(),
+            ["features", "indices"]
+        );
+        assert_eq!(
+            mapped[0]["indices"],
+            root.join("inputs/indices.bin").canonicalize().unwrap()
+        );
+
+        // Legacy manifests remain strict; optional typed fields do not alter their decoding.
+        let bytes = serde_json::to_vec(&serde_json::json!({"schema_version":1,"dataset_id":"old","split":"test","preprocessing_id":"p","samples":[{"id":"a","label":0,"input_path":"a.bin","input_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]})).unwrap();
+        let decoded: DatasetManifest = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(decoded.schema_version, 1);
+        assert!(decoded.samples[0].inputs.is_none());
         fs::remove_dir_all(root).expect("remove fixture");
     }
 

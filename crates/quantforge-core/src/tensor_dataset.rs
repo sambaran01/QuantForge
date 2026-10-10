@@ -212,6 +212,7 @@ mod tests {
                 label: 1,
                 input_path: "a.bin".into(),
                 input_sha256: digest,
+                inputs: None,
             }],
         };
         let contract = InputContractV1 {
@@ -287,6 +288,7 @@ mod tests {
         let changed = DatasetManifest {
             samples: vec![DatasetSample {
                 input_sha256: format!("{:x}", Sha256::digest([0u8; 4])),
+                inputs: None,
                 ..manifest.samples[0].clone()
             }],
             ..manifest
