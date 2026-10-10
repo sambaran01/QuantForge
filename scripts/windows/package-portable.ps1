@@ -4,7 +4,8 @@ param(
     [string]$OutputDirectory = '',
     [string]$CliExecutable = '',
     [string]$NativeWorkerDirectory = '',
-    [string]$QuantizationWorkerDirectory = ''
+    [string]$QuantizationWorkerDirectory = '',
+    [datetime]$BuildTimestampUtc = [datetime]::UtcNow
 )
 
 $ErrorActionPreference = 'Stop'
@@ -81,7 +82,7 @@ if ([string]::IsNullOrWhiteSpace($desktopVersion)) {
     throw 'QuantForge desktop executable has no ProductVersion metadata'
 }
 if (-not $OutputDirectory) {
-    $OutputDirectory = Join-Path $repoRoot "dist\QuantForge-$desktopVersion-windows-x64-portable"
+    $OutputDirectory = Join-Path $repoRoot 'releases\windows-x64'
 }
 $outputParent = Split-Path -Parent $OutputDirectory
 if (-not $outputParent) {
@@ -154,13 +155,24 @@ $gitCommit = (& git -C $repoRoot rev-parse HEAD).Trim()
 $manifest = [ordered]@{
     schema_version = 1
     product = [ordered]@{ name = 'QuantForge'; version = $desktopVersion }
-    source = [ordered]@{ git_commit = $gitCommit }
+    source = [ordered]@{
+        git_commit = $gitCommit
+        working_tree_dirty = (@(& git -C $repoRoot status --porcelain --untracked-files=all)).Count -gt 0
+    }
+    build_timestamp_utc = $BuildTimestampUtc.ToUniversalTime().ToString('o')
     target = 'x86_64-pc-windows-msvc'
     build_profile = 'release'
     toolchain = [ordered]@{ rustc = $rustcVersion; tauri = $tauriVersion }
     runtime = [ordered]@{ onnx_runtime = $ortVersion; execution_provider = 'CPUExecutionProvider' }
     workers = [ordered]@{ benchmark_protocol = 1; quantization_protocol = 1; quantization_worker = 'bundled PyInstaller executable' }
     binary_architecture = 'x64'
+    verification = [ordered]@{
+        file_hashes = 'passed'
+        pe_architecture = 'passed'
+        pe_files_checked = $peFiles.Count
+        packaged_startup = 'not_run'
+        vite_port_unbound = 'not_run'
+    }
     files = @($hashes)
 }
 $manifestJson = ConvertTo-Json -InputObject $manifest -Depth 8

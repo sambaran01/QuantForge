@@ -2,14 +2,18 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$BundleDirectory,
     [ValidateRange(3, 60)]
-    [int]$StartupSeconds = 6
+    [int]$StartupSeconds = 6,
+    [switch]$AllowRepositoryRelease
 )
 
 $ErrorActionPreference = 'Stop'
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path.TrimEnd('\') + '\'
 $bundle = (Resolve-Path -LiteralPath $BundleDirectory).Path.TrimEnd('\') + '\'
 if ($bundle.StartsWith($repoRoot, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Portable startup verification must run from outside the source repository: $bundle"
+    $expectedRelease = [IO.Path]::GetFullPath((Join-Path $repoRoot 'releases\windows-x64')).TrimEnd('\') + '\'
+    if (-not $AllowRepositoryRelease -or -not $bundle.Equals($expectedRelease, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Portable startup verification must run outside the source repository, or use -AllowRepositoryRelease for exactly $expectedRelease."
+    }
 }
 
 $configPath = Join-Path $repoRoot 'apps\desktop\src-tauri\tauri.conf.json'

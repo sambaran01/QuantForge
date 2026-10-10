@@ -4,6 +4,8 @@ build/
 cmake-build-*/
 node_modules/
 dist/
+/releases/windows-x64/
+/releases/.windows-x64-staging-*/
 apps/desktop/src-tauri/gen/
 .next/
 *.obj
