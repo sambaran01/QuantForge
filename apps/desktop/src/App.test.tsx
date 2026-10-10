@@ -101,6 +101,31 @@ describe("QuantForge desktop navigation", () => {
     expect(screen.getByText(/experiment run-progress-test/)).toBeTruthy();
   });
 
+  it("preserves optimizer failure details while refreshing experiment history", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "hardware_profile") return Promise.resolve({ logical_processors: 8 });
+      if (command === "list_experiments") return Promise.resolve([]);
+      if (command === "run_optimization") return Promise.reject("invalid Autopilot configuration: candidate budget is too small");
+      return Promise.resolve({});
+    });
+    openMock.mockResolvedValueOnce("C:\\models\\model.onnx")
+      .mockResolvedValueOnce("C:\\data")
+      .mockResolvedValueOnce("C:\\data\\calibration.json")
+      .mockResolvedValueOnce("C:\\data\\validation.json")
+      .mockResolvedValueOnce("C:\\data\\input-contract.json")
+      .mockResolvedValueOnce("C:\\experiments");
+    render(<App />);
+    const navigation = within(screen.getByRole("navigation", { name: "Main navigation" }));
+    await user.click(navigation.getByRole("button", { name: /Autopilot/ }));
+    for (const label of ["ONNX model", "Dataset root or CSV", "Calibration contract", "Held-out manifest", "Input / preprocessing contract", "Experiment output folder"]) {
+      await user.click(screen.getByRole("button", { name: `Browse ${label}` }));
+    }
+    await user.click(screen.getByRole("button", { name: "Start Autopilot" }));
+    expect((await screen.findByRole("alert")).textContent).toContain("candidate budget is too small");
+    expect(screen.getByText("Optimizer failed · elapsed 00:00")).toBeTruthy();
+  });
+
   it("prepares a custom CSV classification dataset and passes its generated contracts to Autopilot", async () => {
     const user = userEvent.setup();
     invokeMock.mockImplementation((command: string) => {

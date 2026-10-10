@@ -101,8 +101,8 @@ export default function App() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  const refresh = useCallback(async () => {
-    setError("");
+  const refresh = useCallback(async (clearError = true) => {
+    if (clearError) setError("");
     try {
       const detected = await invoke<Hardware>("hardware_profile");
       setHardware(detected);
@@ -279,7 +279,7 @@ export default function App() {
         }));
       }
       setError(message);
-    } finally { setRunning(false); void refresh(); }
+    } finally { setRunning(false); void refresh(false); }
   };
   const cancel = async () => {
     try { await invoke("cancel_optimization"); }
