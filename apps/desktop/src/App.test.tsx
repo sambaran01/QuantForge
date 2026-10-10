@@ -144,6 +144,36 @@ describe("QuantForge desktop navigation", () => {
     });
   });
 
+  it("inspects selected NPZ arrays and passes their names to the dataset reader", async () => {
+    const user = userEvent.setup();
+    invokeMock.mockImplementation((command: string, args?: { settings?: Record<string, string> }) => {
+      if (command === "hardware_profile") return Promise.resolve({ logical_processors: 8 });
+      if (command === "list_experiments") return Promise.resolve([]);
+      if (command === "inspect_dataset") {
+        const selected = args?.settings;
+        if (selected?.feature_array === "features" && selected.label_array === "labels") {
+          return Promise.resolve({ format: "npz", row_count: 30, columns: [{ name: "features", dtype: "float32" }, { name: "labels", dtype: "int64" }] });
+        }
+        return Promise.resolve({ format: "npz", row_count: null, columns: [{ name: "features", dtype: "float32" }, { name: "labels", dtype: "int64" }] });
+      }
+      return Promise.resolve({});
+    });
+    openMock.mockResolvedValueOnce("C:\\datasets\\classes.npz");
+    render(<App />);
+    await user.click(within(screen.getByRole("navigation", { name: "Main navigation" })).getByRole("button", { name: /Autopilot/ }));
+    await user.click(screen.getByRole("button", { name: "Browse Dataset file" }));
+    expect(await screen.findByText("NPZ · null rows")).toBeTruthy();
+    await user.type(screen.getByRole("textbox", { name: "Feature array key" }), "features");
+    await user.type(screen.getByRole("textbox", { name: "Label array key" }), "labels");
+    await user.click(screen.getByRole("button", { name: "Inspect dataset" }));
+    expect(await screen.findByText("NPZ · 30 rows")).toBeTruthy();
+    const inspection = invokeMock.mock.calls.filter(([command]) => command === "inspect_dataset").at(-1);
+    expect(inspection?.[1]).toMatchObject({
+      sourcePath: "C:\\datasets\\classes.npz",
+      settings: { feature_array: "features", label_array: "labels" },
+    });
+  });
+
   it("saves and reloads an explicit dataset mapping on this device", async () => {
     const user = userEvent.setup();
     invokeMock.mockImplementation((command: string) => {
