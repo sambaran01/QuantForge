@@ -4,6 +4,7 @@ members = [
     "crates/quantforge-core",
     "crates/quantforge-autopilot",
     "crates/quantforge-cli",
+    "xtask",
 ]
 
 [workspace.package]

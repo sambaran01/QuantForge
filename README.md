@@ -36,6 +36,23 @@ Given an ONNX model, a compatible labeled evaluation dataset, preprocessing conf
 - [Architecture](docs/architecture/SYSTEM.md) · [Autopilot design](docs/architecture/AUTOPILOT.md)
 - [Getting started](docs/development/GETTING_STARTED.md) · [Contributing](CONTRIBUTING.md)
 
+## Windows developer build commands
+
+The Cargo `xtask` alias is the unified Windows x64 build entry point. Run these from the repository root:
+
+```powershell
+cargo xtask build cli
+cargo xtask build desktop
+cargo xtask build all
+cargo xtask test
+cargo xtask package
+cargo xtask doctor
+cargo xtask verify
+cargo xtask clean --dry-run
+```
+
+`cargo xtask package` builds from the current source and stages the portable application in `releases\windows-x64\`. It requires a clean Git tree; `--allow-dirty` is for local verification and the manifest records dirty-source provenance. The package command reuses the repository's Windows PowerShell release script. Developer builds require Rust/MSVC, CMake, Node.js/npm, and the project quantization-worker environment. End users launch `releases\windows-x64\QuantForge.exe` directly and do not need those build tools. `cargo xtask clean` only targets known generated build directories and never removes the portable release, experiments, datasets, or unknown directories.
+
 ## Non-goals for v1
 
 No arbitrary PyTorch import, GPU inference, LLM-specific quantization, training, kernel invention, cloud accounts, or promise of universal speedups. QuantForge starts with CPU-compatible ONNX classification models and explicitly supported operators.

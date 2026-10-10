@@ -1,5 +1,11 @@
 # Native packaging and distribution
 
+## Unified developer entry point
+
+The repository provides a native Windows x64 Cargo xtask alias. From the repository root, `cargo xtask build cli`, `cargo xtask build desktop`, and `cargo xtask build all` invoke the existing Rust, native-worker, quantization-worker and Tauri production build paths. `cargo xtask test` runs Rust, desktop Rust, frontend, CTest and Python worker suites. `cargo xtask package` delegates portable bundle creation to `scripts/windows/build-portable-release.ps1` and writes `releases\windows-x64\`; it does not copy an old executable. A clean source tree is required unless the explicit local-only `--allow-dirty` flag is used. The package script remains authoritative for promotion/rollback of the release directory.
+
+`cargo xtask verify` checks manifest paths, sizes and SHA-256 hashes, required runtime files, x64 PE architecture, then launches the release executable directly and verifies a six-second startup with the Vite port unbound. `cargo xtask clean --dry-run` previews deletion of a small allowlist of generated build directories; the release directory, datasets and experiments are never cleanup targets. `cargo xtask doctor` reports visible prerequisites but does not install tools or change machine policy.
+
 ## Current target
 
 Windows x64 is the current target. An initial Tauri NSIS x64 installer was generated locally (33.98 MiB), but Windows returned “Illegal System DLL Relocation” before a silent-install process started; installed launch and worker discovery are unverified. The exact failing DLL and root cause remain unknown; do not claim NSIS is repaired.
