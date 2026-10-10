@@ -1,11 +1,11 @@
 # STATE.md — QuantForge current project state
 
 **Last reviewed:** 2026-10-10
-**Phase:** Desktop application and Windows release stabilization (partial; installer and clean-machine release remain unverified)
+**Phase:** Cargo xtask committed; dataset generalization and Graph Explorer pending (Windows packaging script execution is blocked by host policy)
 **Overall status:** Windows CLI optimization and deterministic Autopilot are implemented for the pinned Optdigits workflow and a narrow manifest-backed single-input float32 adapter. A packaged production Tauri application has now been interactively exercised outside the source repository: it imported and inspected an ONNX model, ran a real 25-candidate Autopilot experiment, rendered the persisted comparison and measured feasible winner, exported a hash-matched ONNX model and report, restored the SQLite experiment after restart, and cancelled a separate UI experiment. The release UI used Tauri's bundled `tauri.localhost` origin with no Vite listener. A model-export metadata defect found during that run was fixed in the current working tree and retested against the rebuilt portable package. Cancellation state persisted as `cancelled`, and no CLI/benchmark/quantization worker process remained. NSIS installation, clean-machine validation, and network-isolated offline workflows remain unverified; the NSIS loader error and exact DLL/root cause remain unknown.
 **Latest verified implementation commit:** `86166d7` — `feat(build): add Windows cargo xtask orchestration`.
 
-## Cargo xtask build system — implementation in progress (2026-10-10)
+## Cargo xtask build system — implemented; package command externally blocked (2026-10-10)
 
 - Added a Windows x64 `cargo xtask` alias and a workspace task runner for CLI/desktop/all builds, test orchestration, portable packaging, dependency diagnostics, release verification, and carefully scoped generated-artifact cleanup.
 - Release verification validates the release manifest inventory hashes/sizes, checks required runtime files and x64 PE architecture, then launches the repository-local executable directly and verifies it remains running for six seconds without a listener on the Vite port.
