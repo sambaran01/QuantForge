@@ -145,7 +145,11 @@ mod platform {
     }
     #[link(name = "psapi")]
     unsafe extern "system" {
-        fn GetProcessMemoryInfo(process: Handle, counters: *mut ProcessMemoryCounters, size: u32) -> i32;
+        fn GetProcessMemoryInfo(
+            process: Handle,
+            counters: *mut ProcessMemoryCounters,
+            size: u32,
+        ) -> i32;
     }
 
     pub(super) fn sample(root: u32) -> io::Result<Sample> {
@@ -186,7 +190,8 @@ mod platform {
             let mut count = 0;
             let mut incomplete = false;
             for pid in descendants {
-                let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
+                let handle =
+                    OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, 0, pid);
                 if handle.is_null() {
                     incomplete = true;
                     continue;
@@ -205,7 +210,11 @@ mod platform {
             if count == 0 {
                 return Err(io::Error::other("could not read process working set"));
             }
-            Ok(Sample { working_set_bytes: total, process_count: count, incomplete })
+            Ok(Sample {
+                working_set_bytes: total,
+                process_count: count,
+                incomplete,
+            })
         }
     }
 }
