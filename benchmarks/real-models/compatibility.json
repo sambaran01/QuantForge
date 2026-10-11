@@ -1,0 +1,3584 @@
+{
+  "schema_version": 1,
+  "fixture_root": "external data&onnx directory",
+  "onnx_version": "1.20.1",
+  "onnxruntime_version": "1.30.0",
+  "models": [
+    {
+      "model": "digits_random_forest.onnx",
+      "model_bytes": 4223636,
+      "model_sha256": "8ebbee72c7c2be987ec644128fc05bfefca03223e32e98b8ed490bd0a82433b3",
+      "dataset": "digits.csv",
+      "dataset_bytes": 267157,
+      "dataset_sha256": "e519ade8e150515c6544752b39eb10729224c0b92b31617ddccb3a5843bc68f0",
+      "onnx_checker": "unreadable: DecodeError: Error parsing message with type 'onnx.ModelProto': Wire format was corrupt",
+      "ir_version": null,
+      "opsets": [],
+      "inputs": [],
+      "outputs": [],
+      "operators": {},
+      "node_tail": [],
+      "initializers": null,
+      "row_count": 1797,
+      "csv_widths": {
+        "65": 1797
+      },
+      "columns": [
+        {
+          "name": "pixel_0_0",
+          "missing": 0,
+          "sample_values": [
+            "0"
+          ],
+          "unique_count": 1,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_0_1",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "2",
+            "5",
+            "1",
+            "6",
+            "3",
+            "4"
+          ],
+          "unique_count": 9,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_0_2",
+          "missing": 0,
+          "sample_values": [
+            "5",
+            "0",
+            "7",
+            "12",
+            "9",
+            "11",
+            "1",
+            "10"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_0_3",
+          "missing": 0,
+          "sample_values": [
+            "13",
+            "12",
+            "4",
+            "15",
+            "1",
+            "10",
+            "8",
+            "14"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_0_4",
+          "missing": 0,
+          "sample_values": [
+            "9",
+            "13",
+            "15",
+            "11",
+            "0",
+            "8",
+            "14",
+            "1"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_0_5",
+          "missing": 0,
+          "sample_values": [
+            "1",
+            "5",
+            "12",
+            "0",
+            "16",
+            "11",
+            "13",
+            "9"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_0_6",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "15",
+            "1",
+            "3",
+            "2",
+            "4",
+            "11",
+            "5"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_0_7",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "1"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_1_0",
+          "missing": 0,
+          "sample_values": [
+            "0"
+          ],
+          "unique_count": 3,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_1_1",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "8",
+            "2",
+            "4",
+            "11",
+            "3",
+            "1",
+            "5"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_1_2",
+          "missing": 0,
+          "sample_values": [
+            "13",
+            "0",
+            "3",
+            "14",
+            "5",
+            "7",
+            "12",
+            "16"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_1_3",
+          "missing": 0,
+          "sample_values": [
+            "15",
+            "11",
+            "16",
+            "6",
+            "7",
+            "14",
+            "5",
+            "8"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_1_4",
+          "missing": 0,
+          "sample_values": [
+            "10",
+            "16",
+            "15",
+            "8",
+            "4",
+            "14",
+            "7",
+            "9"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_1_5",
+          "missing": 0,
+          "sample_values": [
+            "15",
+            "9",
+            "14",
+            "4",
+            "0",
+            "11",
+            "12",
+            "13"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_1_6",
+          "missing": 0,
+          "sample_values": [
+            "5",
+            "0",
+            "12",
+            "6",
+            "2",
+            "8",
+            "1",
+            "11"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_1_7",
+          "missing": 0,
+          "sample_values": [
+            "0"
+          ],
+          "unique_count": 13,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_2_0",
+          "missing": 0,
+          "sample_values": [
+            "0"
+          ],
+          "unique_count": 3,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_2_1",
+          "missing": 0,
+          "sample_values": [
+            "3",
+            "0",
+            "2",
+            "8",
+            "5",
+            "4",
+            "1",
+            "6"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_2_2",
+          "missing": 0,
+          "sample_values": [
+            "15",
+            "3",
+            "8",
+            "1",
+            "13",
+            "0",
+            "9",
+            "16"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_2_3",
+          "missing": 0,
+          "sample_values": [
+            "2",
+            "15",
+            "13",
+            "16",
+            "0",
+            "10",
+            "12",
+            "14"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_2_4",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "16",
+            "8",
+            "13",
+            "6",
+            "15",
+            "3",
+            "10"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_2_5",
+          "missing": 0,
+          "sample_values": [
+            "11",
+            "6",
+            "16",
+            "0",
+            "2",
+            "10",
+            "13",
+            "15"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_2_6",
+          "missing": 0,
+          "sample_values": [
+            "8",
+            "0",
+            "2",
+            "1",
+            "4",
+            "9",
+            "3",
+            "11"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_2_7",
+          "missing": 0,
+          "sample_values": [
+            "0"
+          ],
+          "unique_count": 8,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_3_0",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "1"
+          ],
+          "unique_count": 2,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_3_1",
+          "missing": 0,
+          "sample_values": [
+            "4",
+            "7",
+            "0",
+            "1",
+            "2",
+            "8",
+            "5",
+            "3"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_3_2",
+          "missing": 0,
+          "sample_values": [
+            "12",
+            "15",
+            "1",
+            "2",
+            "7",
+            "11",
+            "14",
+            "8"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_3_3",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "16",
+            "6",
+            "15",
+            "13",
+            "8",
+            "1",
+            "4"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_3_4",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "16",
+            "15",
+            "11",
+            "12",
+            "14",
+            "1",
+            "2"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_3_5",
+          "missing": 0,
+          "sample_values": [
+            "8",
+            "2",
+            "11",
+            "1",
+            "9",
+            "7",
+            "0",
+            "15"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_3_6",
+          "missing": 0,
+          "sample_values": [
+            "8",
+            "0",
+            "6",
+            "2",
+            "1",
+            "5",
+            "10",
+            "11"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_3_7",
+          "missing": 0,
+          "sample_values": [
+            "0"
+          ],
+          "unique_count": 2,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_4_0",
+          "missing": 0,
+          "sample_values": [
+            "0"
+          ],
+          "unique_count": 1,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_4_1",
+          "missing": 0,
+          "sample_values": [
+            "5",
+            "0",
+            "1",
+            "2",
+            "4",
+            "3",
+            "9",
+            "6"
+          ],
+          "unique_count": 15,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_4_2",
+          "missing": 0,
+          "sample_values": [
+            "8",
+            "1",
+            "0",
+            "16",
+            "15",
+            "11",
+            "4",
+            "13"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_4_3",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "16",
+            "13",
+            "1",
+            "10",
+            "4",
+            "12",
+            "15"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_4_4",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "16",
+            "15",
+            "12",
+            "7",
+            "9",
+            "14",
+            "4"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_4_5",
+          "missing": 0,
+          "sample_values": [
+            "9",
+            "3",
+            "1",
+            "12",
+            "16",
+            "2",
+            "4",
+            "15"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_4_6",
+          "missing": 0,
+          "sample_values": [
+            "8",
+            "0",
+            "1",
+            "6",
+            "7",
+            "2",
+            "5",
+            "12"
+          ],
+          "unique_count": 15,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_4_7",
+          "missing": 0,
+          "sample_values": [
+            "0"
+          ],
+          "unique_count": 1,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_5_0",
+          "missing": 0,
+          "sample_values": [
+            "0"
+          ],
+          "unique_count": 5,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_5_1",
+          "missing": 0,
+          "sample_values": [
+            "4",
+            "0",
+            "9",
+            "3",
+            "1",
+            "8",
+            "2",
+            "6"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_5_2",
+          "missing": 0,
+          "sample_values": [
+            "11",
+            "1",
+            "16",
+            "0",
+            "15",
+            "13",
+            "10",
+            "8"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_5_3",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "16",
+            "8",
+            "3",
+            "5",
+            "6",
+            "15",
+            "12"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_5_4",
+          "missing": 0,
+          "sample_values": [
+            "1",
+            "16",
+            "5",
+            "13",
+            "4",
+            "10",
+            "0",
+            "15"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_5_5",
+          "missing": 0,
+          "sample_values": [
+            "12",
+            "6",
+            "0",
+            "10",
+            "16",
+            "13",
+            "9",
+            "11"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_5_6",
+          "missing": 0,
+          "sample_values": [
+            "7",
+            "0",
+            "8",
+            "1",
+            "9",
+            "3",
+            "2",
+            "11"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_5_7",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "1"
+          ],
+          "unique_count": 7,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_6_0",
+          "missing": 0,
+          "sample_values": [
+            "0"
+          ],
+          "unique_count": 4,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_6_1",
+          "missing": 0,
+          "sample_values": [
+            "2",
+            "0",
+            "3",
+            "1",
+            "4",
+            "5",
+            "6"
+          ],
+          "unique_count": 15,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_6_2",
+          "missing": 0,
+          "sample_values": [
+            "14",
+            "1",
+            "13",
+            "8",
+            "0",
+            "5",
+            "7",
+            "9"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_6_3",
+          "missing": 0,
+          "sample_values": [
+            "5",
+            "16",
+            "4",
+            "3",
+            "15",
+            "1",
+            "0",
+            "12"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_6_4",
+          "missing": 0,
+          "sample_values": [
+            "10",
+            "16",
+            "5",
+            "15",
+            "12",
+            "11",
+            "1",
+            "3"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_6_5",
+          "missing": 0,
+          "sample_values": [
+            "12",
+            "6",
+            "11",
+            "14",
+            "10",
+            "16",
+            "15",
+            "0"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_6_6",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "5",
+            "9",
+            "4",
+            "8",
+            "6",
+            "16",
+            "1"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_6_7",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "2",
+            "4"
+          ],
+          "unique_count": 12,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_7_0",
+          "missing": 0,
+          "sample_values": [
+            "0"
+          ],
+          "unique_count": 2,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_7_1",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "2",
+            "4",
+            "1",
+            "3",
+            "5"
+          ],
+          "unique_count": 10,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_7_2",
+          "missing": 0,
+          "sample_values": [
+            "6",
+            "0",
+            "7",
+            "9",
+            "1",
+            "13",
+            "11",
+            "3"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_7_3",
+          "missing": 0,
+          "sample_values": [
+            "13",
+            "11",
+            "3",
+            "2",
+            "16",
+            "9",
+            "5",
+            "12"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_7_4",
+          "missing": 0,
+          "sample_values": [
+            "10",
+            "16",
+            "11",
+            "13",
+            "15",
+            "0",
+            "8",
+            "2"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_7_5",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "10",
+            "16",
+            "9",
+            "4",
+            "11",
+            "3",
+            "13"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_7_6",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "9",
+            "3",
+            "1",
+            "12",
+            "11",
+            "4",
+            "13"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pixel_7_7",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "4",
+            "1",
+            "2"
+          ],
+          "unique_count": 17,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "target",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "1",
+            "2",
+            "3",
+            "4",
+            "5",
+            "6",
+            "7"
+          ],
+          "unique_count": 10,
+          "inferred_dtype": "int64",
+          "value_counts": {
+            "0": 178,
+            "1": 182,
+            "2": 177,
+            "3": 183,
+            "4": 181,
+            "5": 182,
+            "6": 181,
+            "7": 179,
+            "8": 174,
+            "9": 180
+          }
+        }
+      ],
+      "first_row": [
+        "0",
+        "0",
+        "5",
+        "13",
+        "9",
+        "1",
+        "0",
+        "0",
+        "0",
+        "0",
+        "13",
+        "15",
+        "10",
+        "15",
+        "5",
+        "0",
+        "0",
+        "3",
+        "15",
+        "2",
+        "0",
+        "11",
+        "8",
+        "0",
+        "0",
+        "4",
+        "12",
+        "0",
+        "0",
+        "8",
+        "8",
+        "0",
+        "0",
+        "5",
+        "8",
+        "0",
+        "0",
+        "9",
+        "8",
+        "0",
+        "0",
+        "4",
+        "11",
+        "0",
+        "1",
+        "12",
+        "7",
+        "0",
+        "0",
+        "2",
+        "14",
+        "5",
+        "10",
+        "12",
+        "0",
+        "0",
+        "0",
+        "0",
+        "6",
+        "13",
+        "10",
+        "0",
+        "0",
+        "0",
+        "0"
+      ],
+      "utf8_replacement_sequences": 264805,
+      "reference_ort_load": {
+        "status": "failed",
+        "error": "[ONNXRuntimeError] : 7 : INVALID_PROTOBUF : Load model from ${FIXTURE_ROOT}\\digits\\digits_random_forest.onnx failed:Protobuf parsing failed."
+      },
+      "packaged_cli_inspect": {
+        "status": "failed",
+        "exit_code": 3,
+        "response": "{\"status\":\"error\",\"protocol_version\":1,\"request_id\":\"inspect-15712\",\"error\":{\"code\":\"UNSUPPORTED_MODEL\",\"message\":\"Load model from \\\\\\\\?\\\\${FIXTURE_ROOT}\\\\digits\\\\digits_random_forest.onnx failed:Protobuf parsing failed.\"}}",
+        "diagnostic": "model inspection rejected: Load model from \\\\?\\${FIXTURE_ROOT}\\digits\\digits_random_forest.onnx failed:Protobuf parsing failed."
+      },
+      "packaged_cli_dataset_inspect": {
+        "status": "passed",
+        "exit_code": 0,
+        "diagnostic": "",
+        "row_count": 1797,
+        "columns": [
+          {
+            "dtype": "int64",
+            "name": "pixel_0_0"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_0_1"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_0_2"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_0_3"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_0_4"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_0_5"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_0_6"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_0_7"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_1_0"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_1_1"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_1_2"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_1_3"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_1_4"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_1_5"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_1_6"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_1_7"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_2_0"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_2_1"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_2_2"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_2_3"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_2_4"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_2_5"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_2_6"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_2_7"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_3_0"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_3_1"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_3_2"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_3_3"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_3_4"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_3_5"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_3_6"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_3_7"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_4_0"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_4_1"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_4_2"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_4_3"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_4_4"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_4_5"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_4_6"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_4_7"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_5_0"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_5_1"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_5_2"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_5_3"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_5_4"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_5_5"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_5_6"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_5_7"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_6_0"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_6_1"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_6_2"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_6_3"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_6_4"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_6_5"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_6_6"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_6_7"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_7_0"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_7_1"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_7_2"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_7_3"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_7_4"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_7_5"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_7_6"
+          },
+          {
+            "dtype": "int64",
+            "name": "pixel_7_7"
+          },
+          {
+            "dtype": "int64",
+            "name": "target"
+          }
+        ]
+      },
+      "contract": {
+        "feature_to_input_mapping": null,
+        "target_column": null,
+        "output_adapter": null,
+        "preprocessing": null,
+        "reason": "ONNX protobuf cannot be parsed; model contract cannot be established"
+      }
+    },
+    {
+      "model": "iris_random_forest.onnx",
+      "model_bytes": 87041,
+      "model_sha256": "489a6ea3a131c51eb7203c857193dac51029906175d9c4d962b165f91efbcfec",
+      "dataset": "iris.csv",
+      "dataset_bytes": 4328,
+      "dataset_sha256": "1c5a2222fa46c41ea820873824448491379abf9b4d99abfc13201ab2bfee48ef",
+      "onnx_checker": "unreadable: DecodeError: Error parsing message with type 'onnx.ModelProto': Wire format was corrupt",
+      "ir_version": null,
+      "opsets": [],
+      "inputs": [],
+      "outputs": [],
+      "operators": {},
+      "node_tail": [],
+      "initializers": null,
+      "row_count": 150,
+      "csv_widths": {
+        "6": 150
+      },
+      "columns": [
+        {
+          "name": "sepal_length_cm",
+          "missing": 0,
+          "sample_values": [
+            "5.1",
+            "4.9",
+            "4.7",
+            "4.6",
+            "5.0",
+            "5.4",
+            "4.4",
+            "4.8"
+          ],
+          "unique_count": 35,
+          "inferred_dtype": "float64"
+        },
+        {
+          "name": "sepal_width_cm",
+          "missing": 0,
+          "sample_values": [
+            "3.5",
+            "3.0",
+            "3.2",
+            "3.1",
+            "3.6",
+            "3.9",
+            "3.4",
+            "2.9"
+          ],
+          "unique_count": 23,
+          "inferred_dtype": "float64"
+        },
+        {
+          "name": "petal_length_cm",
+          "missing": 0,
+          "sample_values": [
+            "1.4",
+            "1.3",
+            "1.5",
+            "1.7",
+            "1.6",
+            "1.1",
+            "1.2",
+            "1.0"
+          ],
+          "unique_count": 43,
+          "inferred_dtype": "float64"
+        },
+        {
+          "name": "petal_width_cm",
+          "missing": 0,
+          "sample_values": [
+            "0.2",
+            "0.4",
+            "0.3",
+            "0.1",
+            "0.5",
+            "0.6",
+            "1.4",
+            "1.5"
+          ],
+          "unique_count": 22,
+          "inferred_dtype": "float64"
+        },
+        {
+          "name": "target",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "1"
+          ],
+          "unique_count": 3,
+          "inferred_dtype": "int64",
+          "value_counts": {
+            "0": 50,
+            "1": 50,
+            "2": 50
+          }
+        },
+        {
+          "name": "species",
+          "missing": 0,
+          "sample_values": [
+            "setosa",
+            "versicolor"
+          ],
+          "unique_count": 3,
+          "inferred_dtype": "string",
+          "value_counts": {
+            "setosa": 50,
+            "versicolor": 50,
+            "virginica": 50
+          }
+        }
+      ],
+      "first_row": [
+        "5.1",
+        "3.5",
+        "1.4",
+        "0.2",
+        "0",
+        "setosa"
+      ],
+      "utf8_replacement_sequences": 3540,
+      "reference_ort_load": {
+        "status": "failed",
+        "error": "[ONNXRuntimeError] : 7 : INVALID_PROTOBUF : Load model from ${FIXTURE_ROOT}\\iris\\iris_random_forest.onnx failed:Protobuf parsing failed."
+      },
+      "packaged_cli_inspect": {
+        "status": "failed",
+        "exit_code": 3,
+        "response": "{\"status\":\"error\",\"protocol_version\":1,\"request_id\":\"inspect-12828\",\"error\":{\"code\":\"UNSUPPORTED_MODEL\",\"message\":\"Load model from \\\\\\\\?\\\\${FIXTURE_ROOT}\\\\iris\\\\iris_random_forest.onnx failed:Protobuf parsing failed.\"}}",
+        "diagnostic": "model inspection rejected: Load model from \\\\?\\${FIXTURE_ROOT}\\iris\\iris_random_forest.onnx failed:Protobuf parsing failed."
+      },
+      "packaged_cli_dataset_inspect": {
+        "status": "passed",
+        "exit_code": 0,
+        "diagnostic": "",
+        "row_count": 150,
+        "columns": [
+          {
+            "dtype": "float64",
+            "name": "sepal_length_cm"
+          },
+          {
+            "dtype": "float64",
+            "name": "sepal_width_cm"
+          },
+          {
+            "dtype": "float64",
+            "name": "petal_length_cm"
+          },
+          {
+            "dtype": "float64",
+            "name": "petal_width_cm"
+          },
+          {
+            "dtype": "int64",
+            "name": "target"
+          },
+          {
+            "dtype": "string",
+            "name": "species"
+          }
+        ]
+      },
+      "contract": {
+        "feature_to_input_mapping": null,
+        "target_column": null,
+        "output_adapter": null,
+        "preprocessing": null,
+        "reason": "ONNX protobuf cannot be parsed; model contract cannot be established"
+      }
+    },
+    {
+      "model": "letter_mlp.onnx",
+      "model_bytes": 160615,
+      "model_sha256": "b15134e83d67948c2d8f0e0f5bb7437e4ebc4be57f14926d61546d6470124f3c",
+      "dataset": "letter_recognition.csv",
+      "dataset_bytes": 785027,
+      "dataset_sha256": "01f0564b9e26addface6eff125cb63201232c36b191d8649a576747d4a2247d5",
+      "onnx_checker": "unreadable: DecodeError: Error parsing message with type 'onnx.ModelProto': Wire format was corrupt",
+      "ir_version": null,
+      "opsets": [],
+      "inputs": [],
+      "outputs": [],
+      "operators": {},
+      "node_tail": [],
+      "initializers": null,
+      "row_count": 20000,
+      "csv_widths": {
+        "18": 20000
+      },
+      "columns": [
+        {
+          "name": "x_box",
+          "missing": 0,
+          "sample_values": [
+            "2",
+            "5",
+            "4",
+            "7",
+            "1",
+            "11",
+            "3",
+            "6"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y_box",
+          "missing": 0,
+          "sample_values": [
+            "8",
+            "12",
+            "11",
+            "1",
+            "2",
+            "15",
+            "9",
+            "13"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "width",
+          "missing": 0,
+          "sample_values": [
+            "3",
+            "6",
+            "5",
+            "4",
+            "13",
+            "8",
+            "2",
+            "7"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "high",
+          "missing": 0,
+          "sample_values": [
+            "5",
+            "7",
+            "8",
+            "6",
+            "1",
+            "4",
+            "2",
+            "9"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "onpix",
+          "missing": 0,
+          "sample_values": [
+            "1",
+            "2",
+            "6",
+            "3",
+            "4",
+            "7",
+            "9",
+            "5"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "x_bar",
+          "missing": 0,
+          "sample_values": [
+            "8",
+            "10",
+            "5",
+            "13",
+            "6",
+            "7",
+            "3",
+            "9"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y_bar",
+          "missing": 0,
+          "sample_values": [
+            "13",
+            "5",
+            "6",
+            "9",
+            "8",
+            "7",
+            "2",
+            "11"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "x2bar",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "5",
+            "2",
+            "4",
+            "6",
+            "3",
+            "7",
+            "9"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y2bar",
+          "missing": 0,
+          "sample_values": [
+            "6",
+            "4",
+            "9",
+            "2",
+            "8",
+            "3",
+            "5",
+            "11"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "xybar",
+          "missing": 0,
+          "sample_values": [
+            "6",
+            "13",
+            "10",
+            "4",
+            "5",
+            "7",
+            "8",
+            "12"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "x2ybr",
+          "missing": 0,
+          "sample_values": [
+            "10",
+            "3",
+            "4",
+            "5",
+            "6",
+            "2",
+            "1",
+            "7"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "xy2br",
+          "missing": 0,
+          "sample_values": [
+            "8",
+            "9",
+            "7",
+            "10",
+            "6",
+            "11",
+            "4",
+            "12"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "x_ege",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "2",
+            "3",
+            "6",
+            "1",
+            "8",
+            "5",
+            "4"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "xegvy",
+          "missing": 0,
+          "sample_values": [
+            "8",
+            "7",
+            "10",
+            "6",
+            "1",
+            "9",
+            "12",
+            "11"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y_ege",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "4",
+            "3",
+            "2",
+            "5",
+            "9",
+            "7",
+            "1"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "yegvx",
+          "missing": 0,
+          "sample_values": [
+            "8",
+            "10",
+            "9",
+            "7",
+            "6",
+            "11",
+            "4",
+            "5"
+          ],
+          "unique_count": 16,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "target",
+          "missing": 0,
+          "sample_values": [
+            "19",
+            "8",
+            "3",
+            "13",
+            "6",
+            "18",
+            "1",
+            "0"
+          ],
+          "unique_count": 26,
+          "inferred_dtype": "int64",
+          "value_counts": {
+            "0": 789,
+            "1": 766,
+            "10": 739,
+            "11": 761,
+            "12": 792,
+            "13": 783,
+            "14": 753,
+            "15": 803,
+            "16": 783,
+            "17": 758,
+            "18": 748,
+            "19": 796,
+            "2": 736,
+            "20": 813,
+            "21": 764,
+            "22": 752,
+            "23": 787,
+            "24": 786,
+            "25": 734,
+            "3": 805,
+            "4": 768,
+            "5": 775,
+            "6": 773,
+            "7": 734,
+            "8": 755,
+            "9": 747
+          }
+        },
+        {
+          "name": "letter",
+          "missing": 0,
+          "sample_values": [
+            "T",
+            "I",
+            "D",
+            "N",
+            "G",
+            "S",
+            "B",
+            "A"
+          ],
+          "unique_count": 26,
+          "inferred_dtype": "string",
+          "value_counts": {
+            "A": 789,
+            "B": 766,
+            "C": 736,
+            "D": 805,
+            "E": 768,
+            "F": 775,
+            "G": 773,
+            "H": 734,
+            "I": 755,
+            "J": 747,
+            "K": 739,
+            "L": 761,
+            "M": 792,
+            "N": 783,
+            "O": 753,
+            "P": 803,
+            "Q": 783,
+            "R": 758,
+            "S": 748,
+            "T": 796,
+            "U": 813,
+            "V": 764,
+            "W": 752,
+            "X": 787,
+            "Y": 786,
+            "Z": 734
+          }
+        }
+      ],
+      "first_row": [
+        "2",
+        "8",
+        "3",
+        "5",
+        "1",
+        "8",
+        "13",
+        "0",
+        "6",
+        "6",
+        "10",
+        "8",
+        "0",
+        "8",
+        "0",
+        "8",
+        "19",
+        "T"
+      ],
+      "utf8_replacement_sequences": 36043,
+      "reference_ort_load": {
+        "status": "failed",
+        "error": "[ONNXRuntimeError] : 7 : INVALID_PROTOBUF : Load model from ${FIXTURE_ROOT}\\letter\\letter_mlp.onnx failed:Protobuf parsing failed."
+      },
+      "packaged_cli_inspect": {
+        "status": "failed",
+        "exit_code": 3,
+        "response": "{\"status\":\"error\",\"protocol_version\":1,\"request_id\":\"inspect-14620\",\"error\":{\"code\":\"UNSUPPORTED_MODEL\",\"message\":\"Load model from \\\\\\\\?\\\\${FIXTURE_ROOT}\\\\letter\\\\letter_mlp.onnx failed:Protobuf parsing failed.\"}}",
+        "diagnostic": "model inspection rejected: Load model from \\\\?\\${FIXTURE_ROOT}\\letter\\letter_mlp.onnx failed:Protobuf parsing failed."
+      },
+      "packaged_cli_dataset_inspect": {
+        "status": "passed",
+        "exit_code": 0,
+        "diagnostic": "",
+        "row_count": 20000,
+        "columns": [
+          {
+            "dtype": "int64",
+            "name": "x_box"
+          },
+          {
+            "dtype": "int64",
+            "name": "y_box"
+          },
+          {
+            "dtype": "int64",
+            "name": "width"
+          },
+          {
+            "dtype": "int64",
+            "name": "high"
+          },
+          {
+            "dtype": "int64",
+            "name": "onpix"
+          },
+          {
+            "dtype": "int64",
+            "name": "x_bar"
+          },
+          {
+            "dtype": "int64",
+            "name": "y_bar"
+          },
+          {
+            "dtype": "int64",
+            "name": "x2bar"
+          },
+          {
+            "dtype": "int64",
+            "name": "y2bar"
+          },
+          {
+            "dtype": "int64",
+            "name": "xybar"
+          },
+          {
+            "dtype": "int64",
+            "name": "x2ybr"
+          },
+          {
+            "dtype": "int64",
+            "name": "xy2br"
+          },
+          {
+            "dtype": "int64",
+            "name": "x_ege"
+          },
+          {
+            "dtype": "int64",
+            "name": "xegvy"
+          },
+          {
+            "dtype": "int64",
+            "name": "y_ege"
+          },
+          {
+            "dtype": "int64",
+            "name": "yegvx"
+          },
+          {
+            "dtype": "int64",
+            "name": "target"
+          },
+          {
+            "dtype": "string",
+            "name": "letter"
+          }
+        ]
+      },
+      "contract": {
+        "feature_to_input_mapping": null,
+        "target_column": null,
+        "output_adapter": null,
+        "preprocessing": null,
+        "reason": "ONNX protobuf cannot be parsed; model contract cannot be established"
+      }
+    },
+    {
+      "model": "pendigits_mlp.onnx",
+      "model_bytes": 145296,
+      "model_sha256": "13f556485a0883216d1c992a28be9cd76a2188b4942b96748485118f39d8e01e",
+      "dataset": "pendigits.csv",
+      "dataset_bytes": 613147,
+      "dataset_sha256": "2b4adedea31488a3d4e4e1b71054d56206ade7269686fdf04acd13693e25f46b",
+      "onnx_checker": "unreadable: DecodeError: Error parsing message with type 'onnx.ModelProto': Wire format was corrupt",
+      "ir_version": null,
+      "opsets": [],
+      "inputs": [],
+      "outputs": [],
+      "operators": {},
+      "node_tail": [],
+      "initializers": null,
+      "row_count": 10992,
+      "csv_widths": {
+        "18": 10992
+      },
+      "columns": [
+        {
+          "name": "x_1",
+          "missing": 0,
+          "sample_values": [
+            "47",
+            "0",
+            "100",
+            "13",
+            "57",
+            "74",
+            "48",
+            "91"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y_1",
+          "missing": 0,
+          "sample_values": [
+            "100",
+            "89",
+            "57",
+            "67",
+            "39",
+            "87",
+            "96",
+            "74"
+          ],
+          "unique_count": 96,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "x_2",
+          "missing": 0,
+          "sample_values": [
+            "27",
+            "31",
+            "7",
+            "49",
+            "88",
+            "3",
+            "2",
+            "12"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y_2",
+          "missing": 0,
+          "sample_values": [
+            "81",
+            "100",
+            "68",
+            "92",
+            "83",
+            "99",
+            "72",
+            "62"
+          ],
+          "unique_count": 98,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "x_3",
+          "missing": 0,
+          "sample_values": [
+            "57",
+            "42",
+            "72",
+            "5",
+            "100",
+            "49",
+            "26",
+            "11"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y_3",
+          "missing": 0,
+          "sample_values": [
+            "37",
+            "75",
+            "90",
+            "68",
+            "100",
+            "74",
+            "35",
+            "5"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "x_4",
+          "missing": 0,
+          "sample_values": [
+            "26",
+            "29",
+            "100",
+            "19",
+            "81",
+            "17",
+            "85",
+            "63"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y_4",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "45",
+            "100",
+            "80",
+            "47",
+            "35",
+            "64",
+            "54"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "x_5",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "15",
+            "76",
+            "86",
+            "60",
+            "100",
+            "4",
+            "75"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y_5",
+          "missing": 0,
+          "sample_values": [
+            "23",
+            "15",
+            "75",
+            "34",
+            "60",
+            "16",
+            "71",
+            "43"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "x_6",
+          "missing": 0,
+          "sample_values": [
+            "56",
+            "37",
+            "50",
+            "100",
+            "40",
+            "73",
+            "89",
+            "0"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y_6",
+          "missing": 0,
+          "sample_values": [
+            "53",
+            "0",
+            "51",
+            "45",
+            "40",
+            "97",
+            "99",
+            "61"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "x_7",
+          "missing": 0,
+          "sample_values": [
+            "100",
+            "69",
+            "28",
+            "74",
+            "33",
+            "73",
+            "65",
+            "36"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y_7",
+          "missing": 0,
+          "sample_values": [
+            "90",
+            "2",
+            "25",
+            "23",
+            "20",
+            "16",
+            "49",
+            "100"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "x_8",
+          "missing": 0,
+          "sample_values": [
+            "40",
+            "100",
+            "16",
+            "67",
+            "47",
+            "20",
+            "66",
+            "0"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "y_8",
+          "missing": 0,
+          "sample_values": [
+            "98",
+            "6",
+            "0",
+            "20",
+            "57",
+            "100",
+            "85",
+            "1"
+          ],
+          "unique_count": 101,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "target",
+          "missing": 0,
+          "sample_values": [
+            "8",
+            "2",
+            "1",
+            "4",
+            "6",
+            "0",
+            "5",
+            "9"
+          ],
+          "unique_count": 10,
+          "inferred_dtype": "int64",
+          "value_counts": {
+            "0": 1143,
+            "1": 1143,
+            "2": 1144,
+            "3": 1055,
+            "4": 1144,
+            "5": 1055,
+            "6": 1056,
+            "7": 1142,
+            "8": 1055,
+            "9": 1055
+          }
+        },
+        {
+          "name": "split",
+          "missing": 0,
+          "sample_values": [
+            "train"
+          ],
+          "unique_count": 2,
+          "inferred_dtype": "string",
+          "value_counts": {
+            "test": 3498,
+            "train": 7494
+          }
+        }
+      ],
+      "first_row": [
+        "47",
+        "100",
+        "27",
+        "81",
+        "57",
+        "37",
+        "26",
+        "0",
+        "0",
+        "23",
+        "56",
+        "53",
+        "100",
+        "90",
+        "40",
+        "98",
+        "8",
+        "train"
+      ],
+      "utf8_replacement_sequences": 32419,
+      "reference_ort_load": {
+        "status": "failed",
+        "error": "[ONNXRuntimeError] : 7 : INVALID_PROTOBUF : Load model from ${FIXTURE_ROOT}\\pendigits\\pendigits_mlp.onnx failed:Protobuf parsing failed."
+      },
+      "packaged_cli_inspect": {
+        "status": "failed",
+        "exit_code": 3,
+        "response": "{\"status\":\"error\",\"protocol_version\":1,\"request_id\":\"inspect-15156\",\"error\":{\"code\":\"UNSUPPORTED_MODEL\",\"message\":\"Load model from \\\\\\\\?\\\\${FIXTURE_ROOT}\\\\pendigits\\\\pendigits_mlp.onnx failed:Protobuf parsing failed.\"}}",
+        "diagnostic": "model inspection rejected: Load model from \\\\?\\${FIXTURE_ROOT}\\pendigits\\pendigits_mlp.onnx failed:Protobuf parsing failed."
+      },
+      "packaged_cli_dataset_inspect": {
+        "status": "passed",
+        "exit_code": 0,
+        "diagnostic": "",
+        "row_count": 10992,
+        "columns": [
+          {
+            "dtype": "int64",
+            "name": "x_1"
+          },
+          {
+            "dtype": "int64",
+            "name": "y_1"
+          },
+          {
+            "dtype": "int64",
+            "name": "x_2"
+          },
+          {
+            "dtype": "int64",
+            "name": "y_2"
+          },
+          {
+            "dtype": "int64",
+            "name": "x_3"
+          },
+          {
+            "dtype": "int64",
+            "name": "y_3"
+          },
+          {
+            "dtype": "int64",
+            "name": "x_4"
+          },
+          {
+            "dtype": "int64",
+            "name": "y_4"
+          },
+          {
+            "dtype": "int64",
+            "name": "x_5"
+          },
+          {
+            "dtype": "int64",
+            "name": "y_5"
+          },
+          {
+            "dtype": "int64",
+            "name": "x_6"
+          },
+          {
+            "dtype": "int64",
+            "name": "y_6"
+          },
+          {
+            "dtype": "int64",
+            "name": "x_7"
+          },
+          {
+            "dtype": "int64",
+            "name": "y_7"
+          },
+          {
+            "dtype": "int64",
+            "name": "x_8"
+          },
+          {
+            "dtype": "int64",
+            "name": "y_8"
+          },
+          {
+            "dtype": "int64",
+            "name": "target"
+          },
+          {
+            "dtype": "string",
+            "name": "split"
+          }
+        ]
+      },
+      "contract": {
+        "feature_to_input_mapping": null,
+        "target_column": null,
+        "output_adapter": null,
+        "preprocessing": null,
+        "reason": "ONNX protobuf cannot be parsed; model contract cannot be established"
+      }
+    },
+    {
+      "model": "tinyshakespeare_bilstm.onnx",
+      "model_bytes": 4718921,
+      "model_sha256": "fe0185a71c7651edec286e4d891f7c7a58b5b010f017856abc0e6b51b99685c2",
+      "dataset": "tinyshakespeare_windows.csv",
+      "dataset_bytes": 7458845,
+      "dataset_sha256": "ac1e3850bd405331a522647acdecfde038e5fed9408061fe47a68802c7c36027",
+      "onnx_checker": "unreadable: DecodeError: Error parsing message with type 'onnx.ModelProto': Wire format was corrupt",
+      "ir_version": null,
+      "opsets": [],
+      "inputs": [],
+      "outputs": [],
+      "operators": {},
+      "node_tail": [],
+      "initializers": null,
+      "row_count": 52514,
+      "csv_widths": {
+        "50": 52514
+      },
+      "columns": [
+        {
+          "name": "split",
+          "missing": 0,
+          "sample_values": [
+            "train"
+          ],
+          "unique_count": 2,
+          "inferred_dtype": "string",
+          "value_counts": {
+            "train": 50191,
+            "val": 2323
+          }
+        },
+        {
+          "name": "pos_0",
+          "missing": 0,
+          "sample_values": [
+            "18",
+            "43",
+            "58",
+            "0",
+            "1",
+            "44",
+            "47",
+            "52"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_1",
+          "missing": 0,
+          "sample_values": [
+            "47",
+            "1",
+            "46",
+            "0",
+            "39",
+            "42",
+            "15",
+            "49"
+          ],
+          "unique_count": 64,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_2",
+          "missing": 0,
+          "sample_values": [
+            "56",
+            "61",
+            "43",
+            "13",
+            "18",
+            "51",
+            "8",
+            "47"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_3",
+          "missing": 0,
+          "sample_values": [
+            "57",
+            "43",
+            "56",
+            "50",
+            "47",
+            "1",
+            "58",
+            "53"
+          ],
+          "unique_count": 64,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_4",
+          "missing": 0,
+          "sample_values": [
+            "58",
+            "1",
+            "6",
+            "50",
+            "56",
+            "57",
+            "47",
+            "61"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_5",
+          "missing": 0,
+          "sample_values": [
+            "1",
+            "54",
+            "10",
+            "57",
+            "39",
+            "58",
+            "46",
+            "43"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_6",
+          "missing": 0,
+          "sample_values": [
+            "15",
+            "56",
+            "46",
+            "0",
+            "58",
+            "50",
+            "53",
+            "12"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_7",
+          "missing": 0,
+          "sample_values": [
+            "47",
+            "53",
+            "43",
+            "31",
+            "1",
+            "50",
+            "0",
+            "52"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_8",
+          "missing": 0,
+          "sample_values": [
+            "58",
+            "41",
+            "39",
+            "54",
+            "15",
+            "1",
+            "42",
+            "0"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_9",
+          "missing": 0,
+          "sample_values": [
+            "47",
+            "43",
+            "56",
+            "13",
+            "60",
+            "0",
+            "59",
+            "1"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_10",
+          "missing": 0,
+          "sample_values": [
+            "64",
+            "43",
+            "1",
+            "39",
+            "58",
+            "50",
+            "18",
+            "57"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_11",
+          "missing": 0,
+          "sample_values": [
+            "43",
+            "42",
+            "51",
+            "49",
+            "47",
+            "57",
+            "1",
+            "50"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_12",
+          "missing": 0,
+          "sample_values": [
+            "52",
+            "1",
+            "43",
+            "6",
+            "64",
+            "53",
+            "58",
+            "10"
+          ],
+          "unique_count": 62,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_13",
+          "missing": 0,
+          "sample_values": [
+            "10",
+            "39",
+            "1",
+            "43",
+            "50",
+            "46",
+            "0",
+            "57"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_14",
+          "missing": 0,
+          "sample_values": [
+            "0",
+            "52",
+            "57",
+            "60",
+            "39",
+            "30",
+            "58",
+            "56"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_15",
+          "missing": 0,
+          "sample_values": [
+            "14",
+            "63",
+            "54",
+            "10",
+            "43",
+            "52",
+            "18",
+            "6"
+          ],
+          "unique_count": 64,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_16",
+          "missing": 0,
+          "sample_values": [
+            "43",
+            "1",
+            "0",
+            "42",
+            "57",
+            "47",
+            "53",
+            "35"
+          ],
+          "unique_count": 62,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_17",
+          "missing": 0,
+          "sample_values": [
+            "44",
+            "39",
+            "37",
+            "1",
+            "58",
+            "53",
+            "56",
+            "63"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_18",
+          "missing": 0,
+          "sample_values": [
+            "53",
+            "59",
+            "49",
+            "56",
+            "50",
+            "57",
+            "58",
+            "1"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_19",
+          "missing": 0,
+          "sample_values": [
+            "56",
+            "8",
+            "59",
+            "39",
+            "1",
+            "60",
+            "58",
+            "46"
+          ],
+          "unique_count": 62,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_20",
+          "missing": 0,
+          "sample_values": [
+            "43",
+            "58",
+            "0",
+            "1",
+            "44",
+            "47",
+            "52",
+            "39"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_21",
+          "missing": 0,
+          "sample_values": [
+            "1",
+            "46",
+            "0",
+            "39",
+            "42",
+            "15",
+            "49",
+            "57"
+          ],
+          "unique_count": 64,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_22",
+          "missing": 0,
+          "sample_values": [
+            "61",
+            "43",
+            "13",
+            "18",
+            "56",
+            "51",
+            "8",
+            "47"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_23",
+          "missing": 0,
+          "sample_values": [
+            "43",
+            "56",
+            "50",
+            "47",
+            "1",
+            "58",
+            "53",
+            "41"
+          ],
+          "unique_count": 64,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_24",
+          "missing": 0,
+          "sample_values": [
+            "1",
+            "6",
+            "50",
+            "56",
+            "57",
+            "47",
+            "61",
+            "46"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_25",
+          "missing": 0,
+          "sample_values": [
+            "54",
+            "1",
+            "10",
+            "57",
+            "39",
+            "58",
+            "46",
+            "43"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_26",
+          "missing": 0,
+          "sample_values": [
+            "56",
+            "46",
+            "0",
+            "58",
+            "50",
+            "53",
+            "12",
+            "57"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_27",
+          "missing": 0,
+          "sample_values": [
+            "53",
+            "43",
+            "31",
+            "1",
+            "50",
+            "0",
+            "52",
+            "39"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_28",
+          "missing": 0,
+          "sample_values": [
+            "41",
+            "39",
+            "54",
+            "15",
+            "1",
+            "42",
+            "0",
+            "50"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_29",
+          "missing": 0,
+          "sample_values": [
+            "43",
+            "56",
+            "47",
+            "13",
+            "60",
+            "0",
+            "59",
+            "1"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_30",
+          "missing": 0,
+          "sample_values": [
+            "43",
+            "1",
+            "39",
+            "58",
+            "50",
+            "18",
+            "57",
+            "52"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_31",
+          "missing": 0,
+          "sample_values": [
+            "42",
+            "51",
+            "49",
+            "47",
+            "57",
+            "1",
+            "50",
+            "43"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_32",
+          "missing": 0,
+          "sample_values": [
+            "1",
+            "43",
+            "6",
+            "64",
+            "53",
+            "58",
+            "10",
+            "8"
+          ],
+          "unique_count": 62,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_33",
+          "missing": 0,
+          "sample_values": [
+            "39",
+            "1",
+            "43",
+            "50",
+            "46",
+            "0",
+            "57",
+            "63"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_34",
+          "missing": 0,
+          "sample_values": [
+            "52",
+            "57",
+            "60",
+            "39",
+            "30",
+            "0",
+            "58",
+            "56"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_35",
+          "missing": 0,
+          "sample_values": [
+            "63",
+            "54",
+            "10",
+            "43",
+            "52",
+            "18",
+            "6",
+            "41"
+          ],
+          "unique_count": 64,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_36",
+          "missing": 0,
+          "sample_values": [
+            "1",
+            "43",
+            "0",
+            "42",
+            "57",
+            "47",
+            "53",
+            "35"
+          ],
+          "unique_count": 62,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_37",
+          "missing": 0,
+          "sample_values": [
+            "44",
+            "39",
+            "37",
+            "1",
+            "58",
+            "53",
+            "56",
+            "63"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_38",
+          "missing": 0,
+          "sample_values": [
+            "59",
+            "49",
+            "53",
+            "56",
+            "50",
+            "57",
+            "58",
+            "1"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_39",
+          "missing": 0,
+          "sample_values": [
+            "56",
+            "8",
+            "59",
+            "39",
+            "1",
+            "60",
+            "58",
+            "46"
+          ],
+          "unique_count": 62,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_40",
+          "missing": 0,
+          "sample_values": [
+            "58",
+            "0",
+            "1",
+            "44",
+            "43",
+            "47",
+            "52",
+            "39"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_41",
+          "missing": 0,
+          "sample_values": [
+            "46",
+            "0",
+            "39",
+            "42",
+            "15",
+            "49",
+            "57",
+            "1"
+          ],
+          "unique_count": 64,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_42",
+          "missing": 0,
+          "sample_values": [
+            "43",
+            "13",
+            "18",
+            "56",
+            "51",
+            "8",
+            "47",
+            "52"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_43",
+          "missing": 0,
+          "sample_values": [
+            "56",
+            "50",
+            "47",
+            "43",
+            "1",
+            "58",
+            "53",
+            "41"
+          ],
+          "unique_count": 64,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_44",
+          "missing": 0,
+          "sample_values": [
+            "6",
+            "50",
+            "56",
+            "1",
+            "57",
+            "47",
+            "61",
+            "46"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_45",
+          "missing": 0,
+          "sample_values": [
+            "1",
+            "10",
+            "57",
+            "39",
+            "58",
+            "46",
+            "43",
+            "64"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_46",
+          "missing": 0,
+          "sample_values": [
+            "46",
+            "0",
+            "58",
+            "50",
+            "53",
+            "12",
+            "57",
+            "43"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "pos_47",
+          "missing": 0,
+          "sample_values": [
+            "43",
+            "31",
+            "1",
+            "50",
+            "0",
+            "53",
+            "52",
+            "39"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64"
+        },
+        {
+          "name": "target",
+          "missing": 0,
+          "sample_values": [
+            "39",
+            "54",
+            "15",
+            "1",
+            "42",
+            "0",
+            "50",
+            "10"
+          ],
+          "unique_count": 63,
+          "inferred_dtype": "int64",
+          "value_counts": {
+            "0": 1876,
+            "1": 8067,
+            "10": 474,
+            "11": 159,
+            "12": 126,
+            "13": 380,
+            "14": 131,
+            "15": 160,
+            "16": 97,
+            "17": 284,
+            "18": 71,
+            "19": 120,
+            "2": 92,
+            "20": 141,
+            "21": 589,
+            "22": 14,
+            "23": 68,
+            "24": 191,
+            "25": 155,
+            "26": 244,
+            "27": 237,
+            "28": 65,
+            "29": 13,
+            "30": 244,
+            "31": 207,
+            "32": 299,
+            "33": 151,
+            "34": 39,
+            "35": 180,
+            "36": 3,
+            "37": 87,
+            "38": 10,
+            "39": 2536,
+            "40": 545,
+            "41": 747,
+            "42": 1526,
+            "43": 4469,
+            "44": 742,
+            "45": 650,
+            "46": 2397,
+            "47": 2132,
+            "48": 36,
+            "49": 378,
+            "5": 313,
+            "50": 1559,
+            "51": 999,
+            "52": 2312,
+            "53": 3092,
+            "54": 487,
+            "55": 29,
+            "56": 2372,
+            "57": 2420,
+            "58": 3022,
+            "59": 1232,
+            "6": 891,
+            "60": 341,
+            "61": 832,
+            "62": 24,
+            "63": 969,
+            "64": 14,
+            "7": 98,
+            "8": 374,
+            "9": 2
+          }
+        }
+      ],
+      "first_row": [
+        "train",
+        "18",
+        "47",
+        "56",
+        "57",
+        "58",
+        "1",
+        "15",
+        "47",
+        "58",
+        "47",
+        "64",
+        "43",
+        "52",
+        "10",
+        "0",
+        "14",
+        "43",
+        "44",
+        "53",
+        "56",
+        "43",
+        "1",
+        "61",
+        "43",
+        "1",
+        "54",
+        "56",
+        "53",
+        "41",
+        "43",
+        "43",
+        "42",
+        "1",
+        "39",
+        "52",
+        "63",
+        "1",
+        "44",
+        "59",
+        "56",
+        "58",
+        "46",
+        "43",
+        "56",
+        "6",
+        "1",
+        "46",
+        "43",
+        "39"
+      ],
+      "utf8_replacement_sequences": 1075185,
+      "reference_ort_load": {
+        "status": "failed",
+        "error": "[ONNXRuntimeError] : 7 : INVALID_PROTOBUF : Load model from ${FIXTURE_ROOT}\\tinyshakespeare\\tinyshakespeare_bilstm.onnx failed:Protobuf parsing failed."
+      },
+      "packaged_cli_inspect": {
+        "status": "failed",
+        "exit_code": 3,
+        "response": "{\"status\":\"error\",\"protocol_version\":1,\"request_id\":\"inspect-13792\",\"error\":{\"code\":\"UNSUPPORTED_MODEL\",\"message\":\"Load model from \\\\\\\\?\\\\${FIXTURE_ROOT}\\\\tinyshakespeare\\\\tinyshakespeare_bilstm.onnx failed:Protobuf parsing failed.\"}}",
+        "diagnostic": "model inspection rejected: Load model from \\\\?\\${FIXTURE_ROOT}\\tinyshakespeare\\tinyshakespeare_bilstm.onnx failed:Protobuf parsing failed."
+      },
+      "packaged_cli_dataset_inspect": {
+        "status": "passed",
+        "exit_code": 0,
+        "diagnostic": "",
+        "row_count": 52514,
+        "columns": [
+          {
+            "dtype": "string",
+            "name": "split"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_0"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_1"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_2"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_3"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_4"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_5"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_6"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_7"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_8"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_9"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_10"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_11"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_12"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_13"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_14"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_15"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_16"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_17"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_18"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_19"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_20"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_21"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_22"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_23"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_24"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_25"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_26"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_27"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_28"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_29"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_30"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_31"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_32"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_33"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_34"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_35"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_36"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_37"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_38"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_39"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_40"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_41"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_42"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_43"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_44"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_45"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_46"
+          },
+          {
+            "dtype": "int64",
+            "name": "pos_47"
+          },
+          {
+            "dtype": "int64",
+            "name": "target"
+          }
+        ]
+      },
+      "contract": {
+        "feature_to_input_mapping": null,
+        "target_column": null,
+        "output_adapter": null,
+        "preprocessing": null,
+        "reason": "ONNX protobuf cannot be parsed; model contract cannot be established"
+      }
+    }
+  ]
+}
