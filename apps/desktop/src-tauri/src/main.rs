@@ -46,6 +46,10 @@ struct OptimizationRequest {
     max_size: String,
     time_budget: String,
     candidate_timeout: String,
+    #[serde(default)]
+    thread_counts: String,
+    #[serde(default)]
+    graph_optimization_levels: String,
     autopilot: bool,
 }
 
@@ -1025,6 +1029,15 @@ async fn run_optimization(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if !request.thread_counts.trim().is_empty() {
+        child_command.args(["--thread-counts", request.thread_counts.trim()]);
+    }
+    if !request.graph_optimization_levels.trim().is_empty() {
+        child_command.args([
+            "--graph-optimization-levels",
+            request.graph_optimization_levels.trim(),
+        ]);
+    }
     #[cfg(windows)]
     child_command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW keeps the desktop session window-only.
     let mut active = reserve_inactive(&state.active).await?;

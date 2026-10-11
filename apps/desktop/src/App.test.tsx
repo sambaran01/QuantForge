@@ -102,11 +102,15 @@ describe("QuantForge desktop navigation", () => {
     await browse("Held-out manifest");
     await browse("Input / preprocessing contract");
     await browse("Experiment output folder");
+    await user.type(screen.getByRole("textbox", { name: "CPU thread counts (optional)" }), "1");
+    await user.type(screen.getByRole("textbox", { name: "Graph optimization levels (optional)" }), "disable");
     await user.click(screen.getByRole("button", { name: "Start Autopilot" }));
     const optimizeCall = invokeMock.mock.calls.find(([command]) => command === "run_optimization");
     expect(optimizeCall?.[1].request.time_budget).toBe("30m");
     expect(optimizeCall?.[1].request.candidate_timeout).toBe("10m");
     expect(optimizeCall?.[1].request.max_candidates).toBe(35);
+    expect(optimizeCall?.[1].request.thread_counts).toBe("1");
+    expect(optimizeCall?.[1].request.graph_optimization_levels).toBe("disable");
 
     const onProgress = listenMock.mock.calls[0]?.[1] as ((event: { payload: { status: string; elapsed_ms: number; experiment_id?: string; candidate_id?: string; candidate_stage?: string; stage?: string; records_processed?: number; total_records?: number; percentage?: number; throughput_records_per_second?: number; active_batch_size?: number; memory_bytes?: number } }) => void) | undefined;
     expect(onProgress).toBeTruthy();
