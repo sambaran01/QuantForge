@@ -2261,12 +2261,13 @@ fn evaluate_typed_manifest_command(options: &[String]) -> Result<(), (u8, String
 
 fn typed_evaluation_timeout(manifest: &quantforge_core::dataset::DatasetManifest) -> Duration {
     // A streamed image evaluation performs one CPU inference per batch before
-    // the 50-warmup/500-sample benchmark. A fixed five-minute deadline times
-    // out valid, full validation sets even when the worker is making progress.
+    // the 50-warmup/500-sample benchmark. Quantized operator formats can take
+    // substantially longer per image than the source model, so reserve one
+    // second per batch in addition to the fixed benchmark allowance.
     let seconds = manifest.stream.as_ref().map_or(300, |stream| {
         300_u64
-            .saturating_add(stream.sample_count / u64::from(stream.batch_size) / 4)
-            .clamp(300, 3600)
+            .saturating_add(stream.sample_count / u64::from(stream.batch_size))
+            .clamp(300, 7200)
     });
     Duration::from_secs(seconds)
 }
@@ -3919,11 +3920,19 @@ mod optimize_deadline_tests {
                 inputs: Vec::new(),
             }),
         };
-        assert!(typed_evaluation_timeout(&manifest) > Duration::from_secs(300));
+        assert_eq!(
+            typed_evaluation_timeout(&manifest),
+            Duration::from_secs(4225)
+        );
+        manifest.stream.as_mut().unwrap().sample_count = 1000;
+        assert_eq!(
+            typed_evaluation_timeout(&manifest),
+            Duration::from_secs(1300)
+        );
         manifest.stream.as_mut().unwrap().sample_count = u64::MAX;
         assert_eq!(
             typed_evaluation_timeout(&manifest),
-            Duration::from_secs(3600)
+            Duration::from_secs(7200)
         );
         manifest.stream = None;
         assert_eq!(
