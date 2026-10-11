@@ -18,21 +18,21 @@ Separately, five **newly trained replacement ONNX classifiers** were exported fr
 
 ## Real-World Benchmark: ResNet18 on Imagenette
 
-The unmodified ONNX Model Zoo `resnet18-v1-7.onnx` (46,820,737 bytes) passed ONNX checker and ONNX Runtime 1.30.0 CPU loading. QuantForge evaluated all 3,925 supplied Imagenette `val` images with RGB, shortest-side 256 resize, center crop 224, ImageNet normalization, and the verified sparse ImageNet-1K synset mapping. It matched independent ONNX Runtime at **2,953 correct / 3,925 = 75.2357% Imagenette subset top-1 accuracy**. These are provided-dataset results; the model's original training overlap is unknown.
+The unmodified [ONNX Model Zoo ResNet18](https://huggingface.co/onnxmodelzoo/resnet18-v1-7) file `resnet18-v1-7.onnx` (46,820,737 bytes) passed ONNX checker and ONNX Runtime 1.30.0 CPU loading. QuantForge evaluated all 3,925 supplied [Imagenette2-320](https://github.com/fastai/imagenette) `val` images with RGB, shortest-side 256 resize, center crop 224, ImageNet normalization, and the verified sparse ImageNet-1K synset mapping. It matched independent ONNX Runtime at **2,953 correct / 3,925 = 75.2357% Imagenette subset top-1 accuracy**. These are provided-dataset results; the model's original training overlap is unknown.
 
 | Metric | FP32 Baseline | INT8 QDQ | INT8 QOperator | Autopilot Selected |
 |---|---:|---:|---:|---:|
 | Top-1 accuracy | 75.2357% | 74.0892% | 74.4% on 1,000-image subset | 75.2357% |
 | Accuracy delta | 0 pp | -1.1465 pp | -1.2 pp vs FP32 on same subset | 0 pp |
-| p50 latency | 71.212 ms | 82.605 ms | Not measured | 73.149 ms in GUI run |
-| p95 latency | 87.395 ms | 105.166 ms | Not measured | 84.287 ms in GUI run |
-| p99 latency | 102.093 ms | 122.617 ms | Not measured | 94.340 ms in GUI run |
-| Inference throughput | 13.659 images/s | 11.856 images/s | Not measured | 13.459 images/s in GUI run |
+| p50 latency | 71.212 ms | 82.605 ms | 685.299 ms | 73.149 ms in GUI run |
+| p95 latency | 87.395 ms | 105.166 ms | 707.149 ms | 84.287 ms in GUI run |
+| p99 latency | 102.093 ms | 122.617 ms | 814.506 ms | 94.340 ms in GUI run |
+| Inference throughput | 13.659 images/s | 11.856 images/s | 1.448 images/s | 13.459 images/s in GUI run |
 | Model size | 46,820,737 B | 11,816,432 B | 11,805,421 B | 46,820,737 B |
 | Peak process-tree RAM | Not measured | Not measured | Not measured | 716,169,216 B, experiment peak |
-| Selection status | Eligible baseline | Rejected: accuracy loss and slower p50 | Rejected on subset accuracy; CLI timing pending | FP32 baseline selected |
+| Selection status | Eligible baseline | Rejected: accuracy loss and slower p50 | Rejected on subset accuracy and slower p50 | FP32 baseline selected |
 
-Measurements used an Intel Core i5-1235U on Windows 11, CPUExecutionProvider, batch 1, one intra-op thread, graph optimizations disabled, 50 warmups, and five 100-inference trials per measured candidate. The QDQ artifact is 74.76% smaller but its p50 latency is 16.00% higher and its 1.1465-point accuracy loss exceeds the configured 1-point limit. Inference throughput excludes image decoding and model loading. Calibration used 500 deterministic `train` images; evaluation used the disjoint 3,925-image `val` split. QOperator accuracy uses a separate deterministic 1,000-image validation subset; its throughput is not compared with the full-set workload. The packaged desktop selected FP32 after full-set Autopilot evaluation and successfully exported, reimported, and ran the selected model. Full methodology, trial measurements, model/dataset manifests, class mapping, reproduction commands, [GUI screenshots](benchmarks/resnet18-imagenette/screenshots/), and candidate outcomes are in [benchmarks/resnet18-imagenette/README.md](benchmarks/resnet18-imagenette/README.md) and [results.json](benchmarks/resnet18-imagenette/results.json).
+Measurements used an Intel Core i5-1235U on Windows 11, CPUExecutionProvider, batch 1, one intra-op thread, graph optimizations disabled, 50 warmups, and five 100-inference trials per measured candidate. The QDQ artifact is 74.76% smaller but its p50 latency is 16.00% higher and its 1.1465-point accuracy loss exceeds the configured 1-point limit. Inference throughput excludes image decoding and model loading. Calibration used 500 deterministic `train` images; evaluation used the disjoint 3,925-image `val` split. QOperator accuracy and dataset processing use a separate deterministic 1,000-image validation subset, while steady-state inference timing uses the same representative input as FP32 and QDQ. The packaged desktop selected FP32 after full-set Autopilot evaluation and successfully exported, reimported, and ran the selected model. Full methodology, trial measurements, model/dataset manifests, class mapping, reproduction commands, [GUI screenshots](benchmarks/resnet18-imagenette/screenshots/), and candidate outcomes are in [benchmarks/resnet18-imagenette/README.md](benchmarks/resnet18-imagenette/README.md) and [results.json](benchmarks/resnet18-imagenette/results.json).
 
 ## Current verified vNext scope (2026-10-11)
 
