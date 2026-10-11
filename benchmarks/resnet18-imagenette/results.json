@@ -152,5 +152,49 @@
     }
   },
   "dataset_provenance": "provided-dataset evaluation; original train/evaluation history unknown",
+  "desktop_autopilot": {
+    "candidates": [
+      {
+        "accuracy": 0.7523566878980892,
+        "artifact_bytes": 46820737,
+        "candidate_id": "baseline",
+        "median_latency_us": 73149.05,
+        "p95_latency_us": 84286.515,
+        "rejection_reasons": [],
+        "state": "feasible"
+      },
+      {
+        "accuracy": 0.7408917197452229,
+        "artifact_bytes": 11816432,
+        "candidate_id": "static-int8-qdq-minmax",
+        "median_latency_us": 82836.25,
+        "p95_latency_us": 96855.77,
+        "rejection_reasons": [
+          "accuracy 0.74089172 is below required minimum 0.74235669"
+        ],
+        "state": "rejected"
+      }
+    ],
+    "comparison": {
+      "finalists_requiring_rebenchmark": [],
+      "ranked_candidate_ids": [
+        "baseline"
+      ],
+      "selected_candidate_id": "baseline"
+    },
+    "experiment_id": "optimize-17812-1791716180825409500",
+    "process_tree_memory": {
+      "measurement": {
+        "incomplete_sample_count": 0,
+        "max_process_count": 3,
+        "metric": "sampled_simultaneous_process_tree_working_set",
+        "peak_simultaneous_working_set_bytes": 716169216,
+        "sample_count": 24116,
+        "sample_interval_ms": 25
+      },
+      "status": "measured"
+    },
+    "status": "succeeded"
+  },
   "metric": "Imagenette subset top-1 accuracy"
 }

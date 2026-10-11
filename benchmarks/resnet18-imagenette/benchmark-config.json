@@ -1,0 +1,35 @@
+{
+  "model_filename": "resnet18-v1-7.onnx",
+  "model_sha256": "4e8f8653e7a2222b3904cc3fe8e304cd8b339ce1d05fd24688162f86fb6df52c",
+  "dataset": "imagenette2-320",
+  "calibration_split": "train",
+  "calibration_images": 500,
+  "validation_split": "val",
+  "validation_images": 3925,
+  "qoperator_validation_subset": {"images": 1000, "per_imagenette_class": 100, "seed": 42, "first_full_validation_tensor_retained": true},
+  "selection_seed": 42,
+  "metric": "Imagenette subset top-1 accuracy",
+  "execution_provider": "CPUExecutionProvider",
+  "batch_size": 1,
+  "intra_op_threads": 1,
+  "graph_optimization_level": "disable",
+  "warmup_iterations": 50,
+  "timed_trials": 5,
+  "timed_iterations_per_trial": 100,
+  "maximum_accuracy_loss_percentage_points": 1,
+  "maximum_artifact_bytes": 268435456,
+  "desktop_autopilot": {"candidate_families": ["baseline", "static-int8"], "maximum_candidates": 2,
+    "thread_counts": [1], "graph_optimization_levels": ["disable"], "time_budget_seconds": 1800,
+    "candidate_timeout_seconds": 600},
+  "quantization": {
+    "method": "MinMax",
+    "operator_types": ["Conv", "Gemm"],
+    "formats": ["QDQ", "QOperator"]
+  },
+  "host": {
+    "cpu": "12th Gen Intel(R) Core(TM) i5-1235U",
+    "os": "Microsoft Windows 11 Home 10.0.26300 x64",
+    "onnxruntime_version": "1.30.0",
+    "onnx_version": "1.20.1"
+  }
+}

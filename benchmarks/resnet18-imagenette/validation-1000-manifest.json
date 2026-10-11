@@ -1,0 +1,26 @@
+{
+  "dataset_id": "imagenette2-320-train500-valall-seed42",
+  "preprocessing_id": "71e7fb15bc028d9eab2c6c841a352779575cd3993c5a83944c0ed42cd52e9205",
+  "samples": [],
+  "schema_version": 3,
+  "split": "test",
+  "stream": {
+    "batch_size": 1,
+    "inputs": [
+      {
+        "element_type": "float32",
+        "name": "data",
+        "path": "validation-input-0.bin",
+        "sample_shape": [
+          3,
+          224,
+          224
+        ],
+        "sha256": "fb8801b43e8c9acba4cec5ee0ee279e6d7c7e3a9d783f80d450315eea8500b0a"
+      }
+    ],
+    "labels_path": "validation-labels-u32.bin",
+    "labels_sha256": "74dae06ebf0c8349558513ca74e957e9eaebf8b2d930cbe6d6bcfe2bb2128527",
+    "sample_count": 1000
+  }
+}

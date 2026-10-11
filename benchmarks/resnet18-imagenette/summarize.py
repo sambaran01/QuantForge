@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import csv
 import json
 import statistics
 from pathlib import Path
@@ -67,6 +68,32 @@ def main() -> None:
     for candidate in output["candidates"].values():
         candidate["accuracy_delta_percentage_points"] = (candidate["imagenette_subset_top1_accuracy"] - baseline_accuracy) * 100
         candidate["meets_default_accuracy_constraint"] = candidate["imagenette_subset_top1_accuracy"] >= baseline_accuracy - .01
+    subset_evaluation = staging / "qoperator-conv-gemm-evaluation-1000.json"
+    if subset_evaluation.is_file() and subset_evaluation.stat().st_size:
+        subset_paths = {row["image_path"] for row in csv.DictReader(
+            (staging / "validation-1000" / "validation-images.csv").open(newline="", encoding="utf-8"))}
+        baseline_rows = list(csv.DictReader(
+            (staging / "reference-predictions.csv").open(newline="", encoding="utf-8")))
+        baseline_subset_correct = sum(int(row["correct"]) for row in baseline_rows if row["image_path"] in subset_paths)
+        if len(subset_paths) != 1000:
+            raise ValueError("the deterministic validation subset differs from the recorded reference")
+        candidate = summarize("INT8 QOperator Conv+Gemm", staging / "qoperator-conv-gemm" / "quantized.onnx", subset_evaluation)
+        reference = read(staging / "qoperator-reference-1000.json")
+        if candidate["correct"] != reference["correct"] or candidate["validation_images"] != 1000:
+            raise ValueError("packaged QOperator output differs from independent ONNX Runtime")
+        candidate["accuracy_delta_percentage_points"] = (candidate["correct"] - baseline_subset_correct) / 10
+        candidate["meets_default_accuracy_constraint"] = candidate["correct"] >= baseline_subset_correct - 10
+        candidate["comparison_baseline"] = {"candidate": "FP32", "validation_images": 1000,
+            "correct": baseline_subset_correct, "imagenette_subset_top1_accuracy": baseline_subset_correct / 1000}
+        output["candidates"]["INT8 QOperator Conv+Gemm (validation subset)"] = candidate
+    autopilot = staging / "autopilot-gui" / "optimization.json"
+    if autopilot.is_file():
+        report = read(autopilot)
+        output["desktop_autopilot"] = {"experiment_id": report["experiment_id"],
+            "status": report["experiment_status"], "comparison": report["comparison"],
+            "candidates": [{key: item.get(key) for key in ("candidate_id", "state", "accuracy",
+                "artifact_bytes", "median_latency_us", "p95_latency_us", "rejection_reasons")}
+                for item in report["candidates"]], "process_tree_memory": report["process_tree_memory"]}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(output, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     print(args.output)

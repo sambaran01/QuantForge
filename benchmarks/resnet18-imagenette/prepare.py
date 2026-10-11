@@ -151,6 +151,15 @@ def main() -> None:
         "tensors": [{"name": "data", "shape": [1, 3, 224, 224], "dtype": "float32"}],
         "samples": calibration_samples, "quantization_eligible": True,
         "quantization_kind": "bounded_stream_reservoir_v1"})
+    write_json(output / "calibration-manifest.json", {"schema_version": 2, "dataset_id": dataset_id,
+        "split": "calibration", "preprocessing_id": preprocessing_id,
+        "samples": [{"id": sample["id"], "label": CLASSES[path.parent.name],
+                     "input_path": sample["inputs"]["data"]["path"],
+                     "input_sha256": sample["input_sha256"],
+                     "inputs": {"data": {"path": sample["inputs"]["data"]["path"],
+                                         "sha256": sample["input_sha256"],
+                                         "element_type": "float32", "shape": [3, 224, 224]}}}
+                    for sample, path in zip(calibration_samples, selected, strict=True)]})
     tensor_path = output / "validation-input-0.bin"
     labels_path = output / "validation-labels-u32.bin"
     tensor_hash = hashlib.sha256()
