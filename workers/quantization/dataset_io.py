@@ -1223,10 +1223,14 @@ def _prepare_streaming_impl(source: Path, output_directory: str, model_path: str
             layout = image_config.get("layout")
             image_dtype = image_config.get("dtype", "float32")
             resize = image_config.get("resize")
-            if color not in {"rgb", "grayscale"} or layout not in {"nchw", "nhwc"} or image_dtype != spec["element_type"] or not isinstance(resize, list) or len(resize) != 2:
+            shortest = image_config.get("resize_shortest_side")
+            if color not in {"rgb", "grayscale"} or layout not in {"nchw", "nhwc"} or image_dtype != spec["element_type"] or (not isinstance(resize, list) and type(shortest) is not int):
                 raise DatasetFailure("INVALID_INPUT", f"image preprocessing does not match input {spec.get('name')} color, layout, dtype or resize")
             channels = 1 if color == "grayscale" else 3
-            height, width = image_config.get("center_crop") or resize
+            output_size = image_config.get("center_crop") or resize
+            if not isinstance(output_size, list) or len(output_size) != 2:
+                raise DatasetFailure("INVALID_INPUT", "resize_shortest_side requires center_crop to define the model input dimensions")
+            height, width = output_size
             expected = [channels, height, width] if layout == "nchw" else [height, width, channels]
             if shape[1:] != expected:
                 raise DatasetFailure("INVALID_INPUT", f"image preprocessing produces {expected}, but model input {spec.get('name')} requires {shape[1:]}")
@@ -1402,7 +1406,14 @@ def _prepare_streaming_impl(source: Path, output_directory: str, model_path: str
         raise DatasetFailure("INVALID_INPUT", "stream CSV requires at least two rows and two classes")
     adapter = contract.get("output_adapter", {})
     configured_labels = adapter.get("labels") if isinstance(adapter, dict) else None
-    if isinstance(configured_labels, list) and all(isinstance(label, str) for label in configured_labels):
+    explicit_label_map = settings.get("label_mapping")
+    if explicit_label_map is not None:
+        if (not isinstance(explicit_label_map, dict) or set(explicit_label_map) != labels_seen
+                or any(type(value) is not int or value < 0 or value > 65535 for value in explicit_label_map.values())
+                or len(set(explicit_label_map.values())) != len(explicit_label_map)):
+            raise DatasetFailure("INVALID_INPUT", "label_mapping must map every observed class to a unique index in 0..=65535")
+        label_map = explicit_label_map
+    elif isinstance(configured_labels, list) and all(isinstance(label, str) for label in configured_labels):
         classes = configured_labels if set(configured_labels) == labels_seen and len(configured_labels) == len(labels_seen) else sorted(labels_seen, key=lambda label: (label.casefold(), label))
     else:
         classes = sorted(labels_seen, key=lambda label: (label.casefold(), label))
@@ -1412,11 +1423,12 @@ def _prepare_streaming_impl(source: Path, output_directory: str, model_path: str
             classes = [str(index) for index in range(len(labels_seen))]
     except ValueError:
         pass
-    label_map = {label: index for index, label in enumerate(classes)}
+    if explicit_label_map is None:
+        label_map = {label: index for index, label in enumerate(classes)}
     if validation_count == 0 or validation_count == row_count:
         raise DatasetFailure("INVALID_INPUT", "deterministic streaming split did not produce both calibration and evaluation partitions")
     dataset_id = f"dataset-{hashlib.sha256((source_hash + str(seed)).encode()).hexdigest()[:24]}"
-    preprocessing_id = hashlib.sha256(json.dumps({"source": source_hash, "inputs": inputs, "target": target, "seed": seed, "fraction": float(fraction), "image_preprocessing": image_config}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    preprocessing_id = hashlib.sha256(json.dumps({"source": source_hash, "inputs": inputs, "target": target, "seed": seed, "fraction": float(fraction), "image_preprocessing": image_config, "label_mapping": label_map}, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     paths = {"calibration": [output / f"calibration-input-{index}.bin" for index in range(len(mappings))],
              "test": [output / f"validation-input-{index}.bin" for index in range(len(mappings))]}
     label_paths = {"calibration": output / "calibration-labels-u32.bin", "test": output / "validation-labels-u32.bin"}
@@ -1621,11 +1633,12 @@ def _preprocess_stream_image(path: Path, config: dict[str, Any]) -> Any:
     merged = {**defaults.get(preset, {}), **config}
     color, layout, dtype = merged.get("color"), merged.get("layout"), merged.get("dtype", "float32")
     size, crop = merged.get("resize"), merged.get("center_crop")
+    shortest = merged.get("resize_shortest_side")
     if color not in {"rgb", "grayscale"} or layout not in {"nchw", "nhwc"} or dtype not in {"float32", "uint8"}:
         raise DatasetFailure("INVALID_INPUT", "image color/layout/dtype must be rgb or grayscale, nchw or nhwc, and float32 or uint8")
-    if not isinstance(size, list) or len(size) != 2 or any(type(value) is not int or value < 1 or value > 4096 for value in size):
-        raise DatasetFailure("INVALID_INPUT", "image resize must be [height,width] with values in 1..=4096")
-    if crop is not None and (not isinstance(crop, list) or len(crop) != 2 or any(type(value) is not int or value < 1 or value > min(size) for value in crop)):
+    if (size is None) == (shortest is None) or (size is not None and (not isinstance(size, list) or len(size) != 2 or any(type(value) is not int or value < 1 or value > 4096 for value in size))) or (shortest is not None and (type(shortest) is not int or shortest < 1 or shortest > 4096)):
+        raise DatasetFailure("INVALID_INPUT", "image resize requires exactly one of resize [height,width] or resize_shortest_side in 1..=4096")
+    if crop is not None and (not isinstance(crop, list) or len(crop) != 2 or any(type(value) is not int or value < 1 or value > (min(size) if size is not None else shortest) for value in crop)):
         raise DatasetFailure("INVALID_INPUT", "image center_crop must fit within the resized image")
     resampling = {"nearest": Image.Resampling.NEAREST, "bilinear": Image.Resampling.BILINEAR,
                   "bicubic": Image.Resampling.BICUBIC, "lanczos": Image.Resampling.LANCZOS}.get(merged.get("interpolation", "bilinear"))
@@ -1647,9 +1660,14 @@ def _preprocess_stream_image(path: Path, config: dict[str, Any]) -> Any:
         with Image.open(path) as opened:
             if opened.width < 1 or opened.height < 1 or opened.width * opened.height > 40_000_000:
                 raise DatasetFailure("RESOURCE_LIMIT", f"image '{path.name}' exceeds the 40-megapixel decode limit")
-            image = ImageOps.exif_transpose(opened).convert("RGB" if color == "rgb" else "L").resize((size[1], size[0]), resampling)
+            image = ImageOps.exif_transpose(opened).convert("RGB" if color == "rgb" else "L")
+            if shortest is not None:
+                scale = shortest / min(image.width, image.height)
+                image = image.resize((int(image.width * scale), int(image.height * scale)), resampling)
+            else:
+                image = image.resize((size[1], size[0]), resampling)
             if crop:
-                left, top = (size[1] - crop[1]) // 2, (size[0] - crop[0]) // 2
+                left, top = (image.width - crop[1]) // 2, (image.height - crop[0]) // 2
                 image = image.crop((left, top, left + crop[1], top + crop[0]))
             array = np.asarray(image)
     except DatasetFailure:
@@ -1710,12 +1728,13 @@ def _read_image_rows(source: Path, settings: dict[str, Any]) -> dict[str, Any]:
     layout = merged.get("layout")
     dtype = merged.get("dtype", "float32")
     size = merged.get("resize")
+    shortest = merged.get("resize_shortest_side")
     if color not in {"rgb", "grayscale"} or layout not in {"nchw", "nhwc"} or dtype not in {"float32", "uint8"}:
         raise DatasetFailure("INVALID_INPUT", "image color must be rgb/grayscale, layout nchw/nhwc, and dtype float32/uint8")
-    if not isinstance(size, list) or len(size) != 2 or any(type(value) is not int or value < 1 or value > 4096 for value in size):
-        raise DatasetFailure("INVALID_INPUT", "image_preprocessing.resize must be [height,width] in 1..=4096")
+    if (size is None) == (shortest is None) or (size is not None and (not isinstance(size, list) or len(size) != 2 or any(type(value) is not int or value < 1 or value > 4096 for value in size))) or (shortest is not None and (type(shortest) is not int or shortest < 1 or shortest > 4096)):
+        raise DatasetFailure("INVALID_INPUT", "image preprocessing requires exactly one of resize [height,width] or resize_shortest_side in 1..=4096")
     crop = merged.get("center_crop")
-    if crop is not None and (not isinstance(crop, list) or len(crop) != 2 or any(type(v) is not int or v < 1 or v > min(size) for v in crop)):
+    if crop is not None and (not isinstance(crop, list) or len(crop) != 2 or any(type(v) is not int or v < 1 or v > (min(size) if size is not None else shortest) for v in crop)):
         raise DatasetFailure("INVALID_INPUT", "center_crop must be a valid [height,width] within resized image")
     interpolation = merged.get("interpolation", "bilinear")
     resampling = {"nearest": Image.Resampling.NEAREST, "bilinear": Image.Resampling.BILINEAR,
@@ -1739,8 +1758,18 @@ def _read_image_rows(source: Path, settings: dict[str, Any]) -> dict[str, Any]:
         raise DatasetFailure("INVALID_INPUT", "float32 image scale must be none or zero_one")
     if len(records) < 2 or len(records) > MAX_ROWS:
         raise DatasetFailure("RESOURCE_LIMIT", f"image dataset sample count must be in 2..={MAX_ROWS} for this materialized preparation path")
-    mapping = {label: index for index, label in enumerate(classes)}
+    explicit_mapping = settings.get("label_mapping")
+    if explicit_mapping is not None:
+        if (not isinstance(explicit_mapping, dict) or set(explicit_mapping) != set(classes)
+                or any(type(value) is not int or value < 0 or value > 65535 for value in explicit_mapping.values())
+                or len(set(explicit_mapping.values())) != len(explicit_mapping)):
+            raise DatasetFailure("INVALID_INPUT", "label_mapping must map every observed class to a unique index in 0..=65535")
+        mapping = explicit_mapping
+    else:
+        mapping = {label: index for index, label in enumerate(classes)}
     output_shape = crop or size
+    if output_shape is None:
+        raise DatasetFailure("INVALID_INPUT", "resize_shortest_side requires center_crop to define the model input dimensions")
     element_bytes = 1 if dtype == "uint8" else 4
     expected_bytes = len(records) * channels * output_shape[0] * output_shape[1] * element_bytes
     if expected_bytes > MAX_TENSOR_BYTES:
@@ -1761,9 +1790,13 @@ def _read_image_rows(source: Path, settings: dict[str, Any]) -> dict[str, Any]:
                 if opened.width < 1 or opened.height < 1 or opened.width * opened.height > 40_000_000:
                     raise DatasetFailure("RESOURCE_LIMIT", f"image '{path.name}' exceeds the 40-megapixel decode limit")
                 image = ImageOps.exif_transpose(opened).convert("RGB" if color == "rgb" else "L")
-                image = image.resize((size[1], size[0]), resampling)
+                if shortest is not None:
+                    scale = shortest / min(image.width, image.height)
+                    image = image.resize((int(image.width * scale), int(image.height * scale)), resampling)
+                else:
+                    image = image.resize((size[1], size[0]), resampling)
                 if crop:
-                    left, top = (size[1] - crop[1]) // 2, (size[0] - crop[0]) // 2
+                    left, top = (image.width - crop[1]) // 2, (image.height - crop[0]) // 2
                     image = image.crop((left, top, left + crop[1], top + crop[0]))
                 array = np.asarray(image)
         except (OSError, ValueError, Image.DecompressionBombError) as error:

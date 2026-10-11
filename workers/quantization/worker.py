@@ -388,6 +388,7 @@ def _quantize_static(request: dict[str, Any]) -> dict[str, Any]:
             weight_type=QuantType.QInt8, per_channel=settings["per_channel"],
             reduce_range=settings["reduce_range"], calibrate_method=methods[settings["calibration_method"]],
             op_types_to_quantize=op_types or None)
+        _repair_legacy_quantized_ir(onnx, temporary)
         onnx.checker.check_model(str(temporary), full_check=True)
         session = ort.InferenceSession(str(temporary), providers=["CPUExecutionProvider"])
         if not session.get_providers() or session.get_providers()[0] != "CPUExecutionProvider":
@@ -407,10 +408,26 @@ def _quantize_static(request: dict[str, Any]) -> dict[str, Any]:
             "calibration_contract_sha256": hashlib.sha256(contract_path.read_bytes()).hexdigest(),
             "calibration_dataset_id": contract["dataset_id"], "calibration_split": contract["split"],
             "preprocessing_id": preprocessing["id"], "quantized_node_types": sorted(set(node_types)), "validated_onnx": True}
-    except (ValueError, RuntimeError) as error:
+    except (ValueError, RuntimeError, onnx.checker.ValidationError) as error:
         raise WorkerFailure("UNSUPPORTED_MODEL", f"static quantization failed: {error}") from error
     finally:
         temporary.unlink(missing_ok=True)
+
+
+def _repair_legacy_quantized_ir(onnx_module: Any, candidate_path: Path) -> None:
+    """Set IR 4 only when a quantizer added initializers absent from IR 3 graph inputs.
+
+    ONNX Runtime's static quantizer upgrades old opsets to 11 but can retain IR 3.
+    IR 3 requires every initializer to also be a graph input; IR 4 does not.
+    This changes the generated candidate's declared IR, never the source model.
+    """
+    candidate = onnx_module.load(str(candidate_path), load_external_data=False)
+    if candidate.ir_version >= 4:
+        return
+    graph_inputs = {item.name for item in candidate.graph.input}
+    if any(item.name not in graph_inputs for item in candidate.graph.initializer):
+        candidate.ir_version = 4
+        onnx_module.save(candidate, str(candidate_path))
 
 
 def _validate_input_contract(value: Any, legacy_tensors: list[Any], preprocessing: dict[str, Any], dataset_id: str, partition: str) -> None:

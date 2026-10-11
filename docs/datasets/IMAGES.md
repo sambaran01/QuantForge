@@ -10,11 +10,13 @@ QuantForge's image adapter prepares labeled JPEG and PNG samples for the existin
 
 ## Explicit preprocessing
 
-Preprocessing is supplied as `image_preprocessing` in the dataset configuration. It requires `resize: [height,width]`, `color: rgb|grayscale`, `layout: nchw|nhwc`, and `dtype: float32|uint8`. Optional settings include `center_crop`, `interpolation: nearest|bilinear|bicubic|lanczos`, `scale: none|zero_one`, and per-channel `mean`/`std` arrays. For float32, `zero_one` divides values by 255 before normalization. Uint8 permits only unscaled bytes and identity normalization.
+Preprocessing is supplied as `image_preprocessing` in the dataset configuration. It requires exactly one of `resize: [height,width]` or `resize_shortest_side: integer`, plus `color: rgb|grayscale`, `layout: nchw|nhwc`, and `dtype: float32|uint8`. `resize_shortest_side` preserves the decoded aspect ratio and requires `center_crop` to define a fixed model input shape. Optional settings include `center_crop`, `interpolation: nearest|bilinear|bicubic|lanczos`, `scale: none|zero_one`, and per-channel `mean`/`std` arrays. For float32, `zero_one` divides values by 255 before normalization. Uint8 permits only unscaled bytes and identity normalization.
 
 Editable presets are `mnist` (grayscale, mean 0, std 1) and `imagenet` (RGB, ImageNet channel mean/std). A preset supplies defaults; its resize and other settings still need explicit values. QuantForge never infers color, scale, or normalization from ONNX tensor dimensions. Model input name, dtype, rank, and static dimensions are validated against the resulting tensor contract.
 
 Image tensors are currently materialized under the existing dataset preparation bounds (100,000 rows and 512 MiB of prepared tensor data). The decoder rejects source images above 40 megapixels. Folder and manifest preparation can check a cooperative cancellation marker between samples. Calibration and held-out membership are deterministically split and kept disjoint; the calibration contract refers only to preprocessed calibration samples.
+
+For a classifier whose output indices differ from the source folder order, set `label_mapping` explicitly to map every observed folder or manifest class name to its model output index. Both materialized and streaming preparation reject missing, duplicate, negative, and out-of-range mappings. The streaming preprocessing identity includes this mapping. A source with an established train/validation split still needs separate train calibration and validation evaluation manifests; the default single-source preparation split does not infer that provenance.
 
 ## Quantization compatibility
 

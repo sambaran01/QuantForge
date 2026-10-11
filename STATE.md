@@ -1,5 +1,12 @@
 # STATE.md — QuantForge current project state
 
+## ResNet18 / Imagenette validation in progress (2026-10-11)
+
+- The original `resnet18-v1-7.onnx` passes ONNX 1.20.1 checker and ONNX Runtime 1.30.0 CPU loading. The model has float32 `[N,3,224,224]` input and `[N,1000]` output. The nested Imagenette2-320 source contains 9,469 train and 3,925 validation images. The source model and dataset have not been modified.
+- Independent reference inference on all 3,925 validation images yielded 2,953 Imagenette subset top-1 correct (0.7523566878980892). The rebuilt CLI typed evaluator returned the same counts. The native baseline benchmark used 50 warmups and five 100-run trials; detailed results are being staged for `benchmarks/resnet18-imagenette/`.
+- Real-image testing exposed and fixed missing shortest-side aspect-preserving resize and explicit sparse output-label mapping in the image preparation paths, a five-minute typed-evaluation timeout on full validation, duplicate `--json` in desktop profiling, and quantized IR 3 candidates that acquire IR 4-only initializer layout after ONNX Runtime's opset upgrade. Each fix has focused regression coverage. `cargo xtask test` passed after these changes. The generated QDQ/QOperator candidates still need packaged-worker verification and full quality/latency evaluation.
+- Next: package the updated worker and desktop, evaluate static candidates and Autopilot, verify the real GUI profiler and experiment screens, record benchmark artifacts and README results, then run release verification. No candidate selection is asserted yet.
+
 ## External real-model validation (2026-10-11)
 
 - Inspected all five external ONNX/CSV pairs under `C:\Users\Lenovo\Desktop\data&onnx` without modifying them. All five CSVs pass packaged CLI dataset inspection, with 1,797 Digits, 150 Iris, 20,000 Letter, 10,992 Pendigits, and 52,514 Tiny Shakespeare rows. File SHA-256 values, columns, inferred CSV types, missing counts, label/split frequencies and exact model failure evidence are in `benchmarks/real-models/compatibility.json`.

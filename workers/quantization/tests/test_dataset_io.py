@@ -750,6 +750,16 @@ class DatasetReaderTests(unittest.TestCase):
         self.assertEqual(native["sample_count"], len(labels))
         self.assertEqual(native["correct_count"], len(labels))
 
+        mapped_output = self.root / "streamed-images-explicit-labels"
+        mapped_output.mkdir()
+        mapped = prepare_dataset(str(IMAGE_MODEL.parent), str(mapped_output), str(IMAGE_MODEL),
+                                 hashlib.sha256(IMAGE_MODEL.read_bytes()).hexdigest(),
+                                 {**settings, "label_mapping": {"cat": 217, "dog": 701}})
+        self.assertEqual(mapped["sample_count"], 4)
+        mapped_manifest = json.loads((mapped_output / "validation-manifest.json").read_text())
+        mapped_labels = np.fromfile(mapped_output / mapped_manifest["stream"]["labels_path"], dtype="<u4")
+        self.assertTrue(set(mapped_labels).issubset({217, 701}))
+
         manifest_path = self.root / "images.csv"
         with manifest_path.open("w", newline="", encoding="utf-8") as stream:
             writer = csv.writer(stream); writer.writerow(["image_path", "label"])
@@ -836,6 +846,28 @@ class DatasetReaderTests(unittest.TestCase):
         uint8 = _read_image_rows(root, {"image_preprocessing": {**base, "dtype": "uint8"}})["features"]
         self.assertEqual(uint8.dtype, np.uint8)
         self.assertEqual(int(uint8[0, 0]), 255)
+
+    def test_shortest_side_resize_preserves_aspect_and_explicit_output_indices(self) -> None:
+        from PIL import Image
+        from dataset_io import _preprocess_stream_image, _read_image_rows
+        root = self.root / "imagenette-like"
+        for label in ("n01440764", "n02102040"):
+            (root / label).mkdir(parents=True)
+            image = np.zeros((4, 8, 3), dtype=np.uint8)
+            image[:, :4, 0] = 255
+            image[:, 4:, 1] = 255
+            Image.fromarray(image).save(root / label / "sample.png")
+        config = {"resize_shortest_side": 4, "center_crop": [4, 4], "color": "rgb",
+                  "layout": "nchw", "dtype": "float32", "scale": "none", "interpolation": "nearest"}
+        mapping = {"n01440764": 0, "n02102040": 217}
+        prepared = _read_image_rows(root, {"image_preprocessing": config, "label_mapping": mapping})
+        np.testing.assert_array_equal(prepared["labels"], np.asarray([0, 217], dtype=np.uint32))
+        expected = _preprocess_stream_image(root / "n01440764" / "sample.png", config)
+        np.testing.assert_array_equal(prepared["features"][0], expected)
+        self.assertEqual(int(expected.reshape(3, 4, 4)[0, 0, 0]), 255)
+        self.assertEqual(int(expected.reshape(3, 4, 4)[1, 0, -1]), 255)
+        with self.assertRaisesRegex(DatasetFailure, "label_mapping must map every observed class"):
+            _read_image_rows(root, {"image_preprocessing": config, "label_mapping": {"n01440764": 0}})
 
     def test_image_invalid_preset_and_cancel_marker_are_actionable(self) -> None:
         from PIL import Image

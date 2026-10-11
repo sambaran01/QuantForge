@@ -2240,7 +2240,7 @@ fn evaluate_typed_manifest_command(options: &[String]) -> Result<(), (u8, String
             input_root: &input_root,
             worker: &worker,
             working_directory: &working_directory,
-            timeout: Duration::from_secs(300),
+            timeout: typed_evaluation_timeout(&manifest),
             requested_batch_size: batch_size,
             benchmark_settings: Some(&benchmark_settings),
             cancellation: None,
@@ -2257,6 +2257,18 @@ fn evaluate_typed_manifest_command(options: &[String]) -> Result<(), (u8, String
         );
     }
     Ok(())
+}
+
+fn typed_evaluation_timeout(manifest: &quantforge_core::dataset::DatasetManifest) -> Duration {
+    // A streamed image evaluation performs one CPU inference per batch before
+    // the 50-warmup/500-sample benchmark. A fixed five-minute deadline times
+    // out valid, full validation sets even when the worker is making progress.
+    let seconds = manifest.stream.as_ref().map_or(300, |stream| {
+        300_u64
+            .saturating_add(stream.sample_count / u64::from(stream.batch_size) / 4)
+            .clamp(300, 3600)
+    });
+    Duration::from_secs(seconds)
 }
 
 fn evaluate_tensor_manifest_command(options: &[String]) -> Result<(), (u8, String)> {
@@ -3886,10 +3898,39 @@ fn inspect_graph_command(
 
 #[cfg(test)]
 mod optimize_deadline_tests {
-    use super::{watch_cancellation_file, ExperimentDeadline};
+    use super::{typed_evaluation_timeout, watch_cancellation_file, ExperimentDeadline};
     use quantforge_core::worker::CancellationToken;
     use std::thread;
     use std::time::Duration;
+
+    #[test]
+    fn full_streamed_validation_set_has_a_bounded_scaled_deadline() {
+        let mut manifest = quantforge_core::dataset::DatasetManifest {
+            schema_version: 3,
+            dataset_id: "images".into(),
+            split: "test".into(),
+            preprocessing_id: "preprocess".into(),
+            samples: Vec::new(),
+            stream: Some(quantforge_core::dataset::StreamDatasetStorage {
+                sample_count: 3925,
+                batch_size: 1,
+                labels_path: "labels.bin".into(),
+                labels_sha256: "0".repeat(64),
+                inputs: Vec::new(),
+            }),
+        };
+        assert!(typed_evaluation_timeout(&manifest) > Duration::from_secs(300));
+        manifest.stream.as_mut().unwrap().sample_count = u64::MAX;
+        assert_eq!(
+            typed_evaluation_timeout(&manifest),
+            Duration::from_secs(3600)
+        );
+        manifest.stream = None;
+        assert_eq!(
+            typed_evaluation_timeout(&manifest),
+            Duration::from_secs(300)
+        );
+    }
 
     #[test]
     fn experiment_deadline_propagates_timeout_to_shared_worker_token() {

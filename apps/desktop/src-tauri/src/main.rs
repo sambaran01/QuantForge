@@ -311,24 +311,40 @@ async fn typed_profile(
     let output = output
         .canonicalize()
         .map_err(|error| format!("cannot resolve profile output directory: {error}"))?;
+    let args = profile_cli_args(
+        &model.to_string_lossy(),
+        &payload.to_string_lossy(),
+        &output.to_string_lossy(),
+        experiment_id.as_deref(),
+        candidate_id.as_deref(),
+    );
+    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
+    cli_json(&app, &refs).await
+}
+
+fn profile_cli_args(
+    model: &str,
+    payload: &str,
+    output: &str,
+    experiment_id: Option<&str>,
+    candidate_id: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "profile".to_owned(),
         "--model".to_owned(),
-        model.to_string_lossy().into_owned(),
+        model.to_owned(),
         "--payload".to_owned(),
-        payload.to_string_lossy().into_owned(),
+        payload.to_owned(),
         "--output".to_owned(),
-        output.to_string_lossy().into_owned(),
+        output.to_owned(),
     ];
     if let Some(id) = experiment_id {
-        args.extend(["--experiment".into(), id]);
+        args.extend(["--experiment".into(), id.to_owned()]);
     }
     if let Some(id) = candidate_id {
-        args.extend(["--candidate".into(), id]);
+        args.extend(["--candidate".into(), id.to_owned()]);
     }
-    args.push("--json".into());
-    let refs = args.iter().map(String::as_str).collect::<Vec<_>>();
-    cli_json(&app, &refs).await
+    args
 }
 
 #[tauri::command]
@@ -1173,8 +1189,8 @@ fn main() {
 mod tests {
     use super::{
         create_writable_working_directory, export_report, export_verified_model,
-        journal_candidate_progress, read_report, report_baseline, reserve_inactive,
-        validate_cli_candidate,
+        journal_candidate_progress, profile_cli_args, read_report, report_baseline,
+        reserve_inactive, validate_cli_candidate,
     };
     use quantforge_core::store::{ExperimentSpec, ExperimentStatus, ExperimentStore};
     use serde_json::json;
@@ -1191,6 +1207,30 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn profile_arguments_leave_json_flag_to_shared_cli_wrapper() {
+        let args = profile_cli_args(
+            "model.onnx",
+            "sample.json",
+            "results",
+            Some("experiment"),
+            Some("baseline"),
+        );
+        assert_eq!(args[0], "profile");
+        assert_eq!(
+            args.iter()
+                .filter(|value| value.as_str() == "--json")
+                .count(),
+            0
+        );
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--experiment", "experiment"]));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["--candidate", "baseline"]));
     }
 
     #[test]

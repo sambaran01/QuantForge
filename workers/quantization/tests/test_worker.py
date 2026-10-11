@@ -7,6 +7,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from worker import _repair_legacy_quantized_ir  # noqa: E402
+
 WORKER = Path(__file__).resolve().parents[1] / "worker.py"
 TEST_TEMP_ROOT = Path(__file__).resolve().parents[3] / "build" / "python-test-temp"
 TEST_TEMP_ROOT.mkdir(parents=True, exist_ok=True)
@@ -43,6 +46,26 @@ def invoke(payload: bytes, env: dict[str, str] | None = None) -> tuple[subproces
 
 
 class WorkerProtocolTests(unittest.TestCase):
+    def test_legacy_quantized_candidate_ir_is_repaired_without_changing_source(self) -> None:
+        import onnx
+        from onnx import TensorProto, helper
+
+        with tempfile.TemporaryDirectory(dir=TEST_TEMP_ROOT) as directory:
+            candidate = Path(directory) / "candidate.onnx"
+            x = helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])
+            y = helper.make_tensor_value_info("y", TensorProto.FLOAT, [1])
+            initializer = helper.make_tensor("new_weight", TensorProto.FLOAT, [1], [2.0])
+            graph = helper.make_graph([helper.make_node("Add", ["x", "new_weight"], ["y"])],
+                                      "old-ir", [x], [y], [initializer])
+            model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 11)], ir_version=3)
+            onnx.save(model, str(candidate))
+            with self.assertRaises(onnx.checker.ValidationError):
+                onnx.checker.check_model(str(candidate), full_check=True)
+            _repair_legacy_quantized_ir(onnx, candidate)
+            self.assertEqual(onnx.load(str(candidate)).ir_version, 4)
+            onnx.checker.check_model(str(candidate), full_check=True)
+            _repair_legacy_quantized_ir(onnx, candidate)
+            self.assertEqual(onnx.load(str(candidate)).ir_version, 4)
     def test_dataset_preparation_is_exposed_through_worker_protocol(self) -> None:
         model = Path(__file__).resolve().parents[3] / "native" / "benchmark-worker" / "tests" / "fixtures" / "tiny-classifier-1x3.onnx"
         with tempfile.TemporaryDirectory(prefix="quantforge-dataset-protocol-") as temporary:
