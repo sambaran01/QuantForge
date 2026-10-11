@@ -1,0 +1,156 @@
+{
+  "candidates": {
+    "FP32": {
+      "accuracy_delta_percentage_points": 0.0,
+      "candidate": "FP32",
+      "correct": 2953,
+      "dataset_evaluation": {
+        "native_worker_duration_ms": 318668.0862,
+        "native_worker_throughput_images_per_second": 12.31689073984215,
+        "peak_native_worker_working_set_bytes": 93814784
+      },
+      "imagenette_subset_top1_accuracy": 0.7523566878980892,
+      "inference": {
+        "batch_size": 1,
+        "execution_provider": "CPUExecutionProvider",
+        "graph_optimization_level": "disable",
+        "intra_op_threads": 1,
+        "mean_ms": 73.2136644,
+        "p50_ms": 71.21175,
+        "p95_ms": 87.39535,
+        "p99_ms": 102.09306999999998,
+        "runtime_version": "1.30.0",
+        "throughput_images_per_second": 13.658652496022311,
+        "timed_iterations": 500,
+        "trials": [
+          {
+            "mean_ms": 78.432825,
+            "p50_ms": 74.3215,
+            "p95_ms": 102.15775,
+            "p99_ms": 148.53001200000006,
+            "throughput_images_per_second": 12.749763890309955,
+            "timed_samples": 100,
+            "trial": 1
+          },
+          {
+            "mean_ms": 72.139919,
+            "p50_ms": 70.667,
+            "p95_ms": 84.07187499999999,
+            "p99_ms": 88.515246,
+            "throughput_images_per_second": 13.861950690573966,
+            "timed_samples": 100,
+            "trial": 2
+          },
+          {
+            "mean_ms": 70.549784,
+            "p50_ms": 68.4093,
+            "p95_ms": 85.77938,
+            "p99_ms": 90.40447900000001,
+            "throughput_images_per_second": 14.17438783370336,
+            "timed_samples": 100,
+            "trial": 3
+          },
+          {
+            "mean_ms": 72.9156,
+            "p50_ms": 72.42085,
+            "p95_ms": 83.650525,
+            "p99_ms": 89.64376900000002,
+            "throughput_images_per_second": 13.71448633762871,
+            "timed_samples": 100,
+            "trial": 4
+          },
+          {
+            "mean_ms": 72.030194,
+            "p50_ms": 70.89760000000001,
+            "p95_ms": 81.95389999999999,
+            "p99_ms": 87.664216,
+            "throughput_images_per_second": 13.883066870540429,
+            "timed_samples": 100,
+            "trial": 5
+          }
+        ],
+        "warmup_iterations": 50
+      },
+      "meets_default_accuracy_constraint": true,
+      "model_bytes": 46820737,
+      "validation_images": 3925
+    },
+    "INT8 QDQ Conv+Gemm": {
+      "accuracy_delta_percentage_points": -1.146496815286624,
+      "candidate": "INT8 QDQ Conv+Gemm",
+      "correct": 2908,
+      "dataset_evaluation": {
+        "native_worker_duration_ms": 339485.6085,
+        "native_worker_throughput_images_per_second": 11.56160939293543,
+        "peak_native_worker_working_set_bytes": 70017024
+      },
+      "imagenette_subset_top1_accuracy": 0.7408917197452229,
+      "inference": {
+        "batch_size": 1,
+        "execution_provider": "CPUExecutionProvider",
+        "graph_optimization_level": "disable",
+        "intra_op_threads": 1,
+        "mean_ms": 84.3427062,
+        "p50_ms": 82.60455,
+        "p95_ms": 105.16582999999991,
+        "p99_ms": 122.616718,
+        "runtime_version": "1.30.0",
+        "throughput_images_per_second": 11.85638978228564,
+        "timed_iterations": 500,
+        "trials": [
+          {
+            "mean_ms": 85.389837,
+            "p50_ms": 83.12375,
+            "p95_ms": 104.04957999999999,
+            "p99_ms": 108.88471700000005,
+            "throughput_images_per_second": 11.710995536857624,
+            "timed_samples": 100,
+            "trial": 1
+          },
+          {
+            "mean_ms": 83.311476,
+            "p50_ms": 82.60455,
+            "p95_ms": 99.490635,
+            "p99_ms": 107.40371700000003,
+            "throughput_images_per_second": 12.003148281756525,
+            "timed_samples": 100,
+            "trial": 2
+          },
+          {
+            "mean_ms": 81.973671,
+            "p50_ms": 81.66675000000001,
+            "p95_ms": 97.80542,
+            "p99_ms": 106.61449700000003,
+            "throughput_images_per_second": 12.199038884082672,
+            "timed_samples": 100,
+            "trial": 3
+          },
+          {
+            "mean_ms": 82.048231,
+            "p50_ms": 81.12555,
+            "p95_ms": 97.62226,
+            "p99_ms": 104.514519,
+            "throughput_images_per_second": 12.187953205231201,
+            "timed_samples": 100,
+            "trial": 4
+          },
+          {
+            "mean_ms": 88.99031599999999,
+            "p50_ms": 84.53005,
+            "p95_ms": 122.63959,
+            "p99_ms": 142.79408900000007,
+            "throughput_images_per_second": 11.237177762128635,
+            "timed_samples": 100,
+            "trial": 5
+          }
+        ],
+        "warmup_iterations": 50
+      },
+      "meets_default_accuracy_constraint": false,
+      "model_bytes": 11816432,
+      "validation_images": 3925
+    }
+  },
+  "dataset_provenance": "provided-dataset evaluation; original train/evaluation history unknown",
+  "metric": "Imagenette subset top-1 accuracy"
+}

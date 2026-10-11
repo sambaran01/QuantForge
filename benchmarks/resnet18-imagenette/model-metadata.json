@@ -1,0 +1,25 @@
+{
+  "input": {
+    "dtype": "float32",
+    "name": "data",
+    "shape": [
+      "N",
+      3,
+      224,
+      224
+    ]
+  },
+  "onnx_version": "1.20.1",
+  "onnxruntime_version": "1.30.0",
+  "output": {
+    "dtype": "float32",
+    "name": "resnetv15_dense0_fwd",
+    "shape": [
+      "N",
+      1000
+    ]
+  },
+  "path": "resnet18-v1-7.onnx",
+  "sha256": "4e8f8653e7a2222b3904cc3fe8e304cd8b339ce1d05fd24688162f86fb6df52c",
+  "size_bytes": 46820737
+}

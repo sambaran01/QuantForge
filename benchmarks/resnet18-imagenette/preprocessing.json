@@ -1,0 +1,22 @@
+{
+  "center_crop": [
+    224,
+    224
+  ],
+  "color": "rgb",
+  "dtype": "float32",
+  "interpolation": "bilinear",
+  "layout": "nchw",
+  "mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "resize_shortest_side": 256,
+  "scale": "zero_one",
+  "std": [
+    0.229,
+    0.224,
+    0.225
+  ]
+}

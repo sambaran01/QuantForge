@@ -1,0 +1,36 @@
+{
+  "inputs": [
+    {
+      "element_type": "float32",
+      "layout": "nchw",
+      "name": "data",
+      "shape": [
+        "batch",
+        3,
+        224,
+        224
+      ],
+      "source": "image"
+    }
+  ],
+  "output_adapter": {
+    "class_dimension": 1,
+    "kind": "scores",
+    "labels": [],
+    "logits": true,
+    "tensor": "resnetv15_dense0_fwd",
+    "top_k": 1
+  },
+  "outputs": [
+    {
+      "element_type": "float32",
+      "layout": "nc",
+      "name": "resnetv15_dense0_fwd",
+      "shape": [
+        "batch",
+        1000
+      ]
+    }
+  ],
+  "schema_version": 2
+}
