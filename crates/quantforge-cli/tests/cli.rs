@@ -1718,6 +1718,9 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
         "selected candidate must have complete feasible evidence"
     );
     assert_eq!(report["experiment_status"], "succeeded");
+    assert_eq!(report["process_tree_memory"]["status"], "measured");
+    assert!(report["process_tree_memory"]["measurement"]["peak_simultaneous_working_set_bytes"].as_u64().unwrap() > 0);
+    assert!(report["process_tree_memory"]["measurement"]["max_process_count"].as_u64().unwrap() >= 2);
     let persisted: serde_json::Value =
         serde_json::from_slice(&std::fs::read(output_dir.join("optimization.json")).unwrap())
             .unwrap();
@@ -1738,6 +1741,7 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
     let reloaded: serde_json::Value = serde_json::from_slice(&comparison.stdout).unwrap();
     assert_eq!(reloaded["candidate_count"], 3);
     assert_eq!(reloaded["comparison"]["selected_candidate_id"], selected_id);
+    assert_eq!(reloaded["process_tree_memory"], report["process_tree_memory"]);
 
     let autopilot_dir = root.join("autopilot");
     let autopilot = Command::new(env!("CARGO_BIN_EXE_quantforge"))
@@ -1814,6 +1818,7 @@ fn optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors() {
     let reloaded_autopilot: serde_json::Value =
         serde_json::from_slice(&autopilot_comparison.stdout).unwrap();
     assert_eq!(reloaded_autopilot["candidate_count"], 3);
+    assert_eq!(reloaded_autopilot["process_tree_memory"], autopilot_report["process_tree_memory"]);
     assert_eq!(
         reloaded_autopilot["comparison"]["selected_candidate_id"], autopilot_selected,
         "persisted comparison must preserve the measured Autopilot winner"

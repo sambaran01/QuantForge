@@ -1,5 +1,12 @@
 # STATE.md — QuantForge current project state
 
+## Windows process-tree memory follow-up (2026-10-11)
+
+- Windows CLI optimization/Autopilot runs now sample the Rust orchestrator and live descendant processes every 25 ms using Toolhelp process enumeration and Win32 working-set counters. Each sample sums concurrent working sets; the largest sampled sum is reported with sample count, maximum observed process count, and incomplete-sample count. The measurement is an observed peak, so shorter spikes can be missed. A failed sampler is reported as unavailable rather than as zero.
+- The measurement is saved in an append-only SQLite experiment event, included in `optimization.json` and JSON/text optimize output, and reloaded by `compare --json` and text output. Existing experiment rows without a measurement return null in compare JSON.
+- Verification: `cargo test -p quantforge-core --test process_memory_windows -- --nocapture` passed (2 tests), including a real parent/child/grandchild concurrent allocation; `cargo test -p quantforge-cli --test cli optimize_pipeline_runs_static_and_dynamic_candidates_for_manifest_tensors -- --exact --nocapture` passed with real native and quantization workers and persisted/reloaded measurement assertions; `cargo clippy -p quantforge-core -p quantforge-cli --all-targets -- -D warnings`, `cargo fmt --all -- --check`, and `git diff --check` passed. The CLI test and Clippy required unsandboxed workspace access after access-denied failures in the restricted runner.
+- Next: apply the measurement to other CLI workflows if their run-level memory is required, and validate observed peaks on a longer real model workload. No whole-tree memory budget enforcement is implemented.
+
 ## Latest Phase 3/4 engineering follow-up (2026-10-11)
 
 This section supersedes older Phase 3/4 gap statements below; older scale figures remain historical where explicitly labeled.

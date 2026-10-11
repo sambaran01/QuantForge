@@ -821,6 +821,11 @@ fn optimization_pipeline(
             &serde_json::json!({"stage":"baseline"}),
         )
         .map_err(|error| (3, error.to_string()))?;
+    let (memory_monitor, memory_start_error) =
+        match quantforge_core::process_memory::ProcessTreeMonitor::start() {
+            Ok(monitor) => (Some(monitor), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
     let started = Instant::now();
     let deadline = ExperimentDeadline::start(
         cancellation.clone(),
@@ -1674,8 +1679,18 @@ fn optimization_pipeline(
         cancellation.expire_deadline();
     }
     drop(deadline);
+    let process_tree_memory = match memory_monitor {
+        Some(monitor) => match monitor.finish() {
+            Ok(measurement) => serde_json::json!({"status":"measured","measurement":measurement}),
+            Err(error) => serde_json::json!({"status":"unavailable","reason":error.to_string()}),
+        },
+        None => serde_json::json!({"status":"unavailable","reason":memory_start_error}),
+    };
+    store.record_event(&experiment.id, &serde_json::json!({"stage":"process_tree_memory","process_tree_memory":process_tree_memory}))
+        .map_err(|error| (3, error.to_string()))?;
     match run {
         Ok(mut report) => {
+            report["process_tree_memory"] = process_tree_memory.clone();
             let selected = report["comparison"]["selected_candidate_id"]
                 .as_str()
                 .map(str::to_owned);
@@ -1736,6 +1751,7 @@ fn optimization_pipeline(
                         .unwrap_or("none")
                 );
                 println!("Report: {}", report_path.display());
+                print_process_tree_memory(&process_tree_memory);
             }
             if interrupted {
                 Err((
@@ -2047,6 +2063,10 @@ fn compare_command(options: &[String]) -> Result<(), (u8, String)> {
         "candidate_count": candidates.len(),
         "candidates": candidates,
         "comparison": report,
+        "process_tree_memory": store.events(&experiment_id)
+            .map_err(|error| (3, format!("could not load memory measurements: {error}")))?
+            .into_iter().rev()
+            .find_map(|event| event.details.get("process_tree_memory").cloned()),
     });
     if json_output {
         println!(
@@ -2056,6 +2076,9 @@ fn compare_command(options: &[String]) -> Result<(), (u8, String)> {
         );
     } else {
         println!("Compared {} candidate(s)", candidates.len());
+        if let Some(memory) = result.get("process_tree_memory") {
+            print_process_tree_memory(memory);
+        }
         if let Some(winner) = report.selected_candidate_id {
             println!("Selected feasible candidate: {winner}");
         } else if report.ranked_candidate_ids.is_empty() {
@@ -2068,6 +2091,19 @@ fn compare_command(options: &[String]) -> Result<(), (u8, String)> {
         }
     }
     Ok(())
+}
+
+fn print_process_tree_memory(value: &serde_json::Value) {
+    if let Some(measurement) = value.get("measurement") {
+        if let Some(bytes) = measurement["peak_simultaneous_working_set_bytes"].as_u64() {
+            println!("Peak sampled process-tree working set: {bytes} bytes");
+        }
+        if measurement["incomplete_sample_count"].as_u64().unwrap_or(0) > 0 {
+            println!("Memory sampling: partial (some processes or samples were unavailable)");
+        }
+    } else {
+        println!("Process-tree memory: unavailable");
+    }
 }
 
 fn recover_command(options: &[String]) -> Result<(), (u8, String)> {

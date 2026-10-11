@@ -9,6 +9,7 @@ pub mod evaluation;
 pub mod hardware;
 pub mod input_contract;
 pub mod onnx_artifact;
+pub mod process_memory;
 pub mod protocol;
 pub mod quantization;
 pub mod store;
