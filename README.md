@@ -1,5 +1,21 @@
 # QuantForge
 
+## Real-Model Compatibility & Benchmarks
+
+Five external model–CSV pairs were inspected on Windows 11 with an Intel Core i5-1235U, ONNX Runtime 1.30.0 `CPUExecutionProvider`, and the packaged QuantForge CLI. All CSVs loaded, but every supplied ONNX file fails protobuf parsing in both reference ONNX Runtime and QuantForge. No inference, optimization, accuracy, or latency result can be measured from these bytes.
+
+| Model | Inference | Optimization | Accuracy/Metric | Baseline p50 | Best p50 | Model Size | Outcome |
+|---|---|---|---|---|---|---:|---|
+| Digits Random Forest | Failed | Not eligible | Not measured | Not measured | Not measured | 4,223,636 B | Invalid ONNX protobuf |
+| Iris Random Forest | Failed | Not eligible | Not measured | Not measured | Not measured | 87,041 B | Invalid ONNX protobuf |
+| Letter MLP | Failed | Not eligible | Not measured | Not measured | Not measured | 160,615 B | Invalid ONNX protobuf |
+| Pendigits MLP | Failed | Not eligible | Not measured | Not measured | Not measured | 145,296 B | Invalid ONNX protobuf |
+| Tiny Shakespeare BiLSTM | Failed | Not eligible | Not measured | Not measured | Not measured | 4,718,921 B | Invalid ONNX protobuf |
+
+The [methodology and reproduction instructions](benchmarks/real-models/README.md), [compatibility evidence](benchmarks/real-models/compatibility.json), and [machine-readable results](benchmarks/real-models/results.json) record file hashes and every observed failure. Dataset provenance is unknown, so any future metric on these CSVs must be labeled provided-dataset evaluation. The model input/output contracts, including the BiLSTM task, remain unknown until intact ONNX binaries are supplied. No benchmark iterations or accuracy comparisons were run.
+
+Separately, five **newly trained replacement ONNX classifiers** were exported from the readable CSVs and passed reference-output parity and packaged CLI evaluation. Their held-out metrics, 500-sample native benchmarks, Autopilot outcomes, and artifact reload evidence are in [replacement-results.json](benchmarks/real-models/replacement-results.json). The new Tiny Shakespeare model is a window classifier, not a BiLSTM; none of these runs establishes compatibility of the original supplied models.
+
 ## Current verified vNext scope (2026-10-11)
 
 Image folder and CSV-manifest datasets support deterministic JPEG/PNG preprocessing and typed classification evaluation. Compatible float32 CNN fixtures completed static image QDQ calibration and candidate evaluation. The opt-in schema-v3 streaming path prepares CSV, Parquet, NPY, NPZ, image folders, and image manifests into hash-bound named tensor streams; native ONNX Runtime streaming supports mixed typed inputs, dynamic/fixed batches, score, binary, and class-index adapters. Float32 stream calibration uses bounded deterministic reservoir sampling and the existing Autopilot static INT8 path. Fresh CSV and Parquet source-reader tests each streamed one million records through real ONNX Runtime inference; see `docs/datasets/STREAMING.md` for hardware, model, exact measurements, and caveats. Whole process-tree RAM is not measured. NPZ archives have explicit expanded-size and staging-disk limits. Protocol-v2 ONNX Runtime operator profiles persist in SQLite and display in Graph Explorer; profile overhead is separately measured and remains instrumentation-dependent. Interactive packaged desktop workflows remain unverified.
