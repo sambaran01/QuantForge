@@ -1,5 +1,10 @@
 # STATE.md — QuantForge current project state
 
+## Windows native dependency provisioning follow-up (2026-10-12)
+
+- The reported provisioning failure is the vendored nlohmann/json SHA-256 guard. The local v3.12.0 header hash matches the pinned digest; Windows checkout line-ending conversion was not pinned for that `.hpp` file. `.gitattributes` now preserves its LF bytes, and provisioning reports expected and actual hashes on mismatch.
+- Verification: `./scripts/Provision-WindowsNative.ps1` passed. A `core.autocrlf=true` checkout probe retained the expected SHA-256 `aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63`. Next: confirm with a fresh hosted Actions run.
+
 ## GitHub Actions worker-test follow-up (2026-10-12)
 
 - The supplied Windows Actions log showed the Python dataset integration tests ran before the native ONNX Runtime worker was built. The current workflow order builds and runs CTest for that worker before the Python integration suite.

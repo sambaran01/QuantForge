@@ -52,9 +52,10 @@ if (-not (Test-Path -LiteralPath $runtimeDll -PathType Leaf)) {
 }
 
 $jsonHeader = Join-Path $PSScriptRoot '..\native\third_party\nlohmann\json.hpp'
-$expectedJsonHash = 'AAF127C04CB31C406E5B04A63F1AE89369FCCDE6D8FA7CDDA1ED4F32DFC5DE63'
-if ((Get-HashHex $jsonHeader 'SHA256') -ne $expectedJsonHash.ToLowerInvariant()) {
-    throw 'Vendored nlohmann/json v3.12.0 header SHA-256 mismatch'
+$expectedJsonHash = 'aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63'
+$actualJsonHash = Get-HashHex $jsonHeader 'SHA256'
+if ($actualJsonHash -ne $expectedJsonHash) {
+    throw "Vendored nlohmann/json v3.12.0 header SHA-256 mismatch (expected $expectedJsonHash, got $actualJsonHash)"
 }
 
 Write-Output "ONNX Runtime CPU SDK $ortVersion is ready at $ortDestination"

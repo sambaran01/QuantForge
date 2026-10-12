@@ -1,1 +1,2 @@
 *.onnx binary
+native/third_party/nlohmann/json.hpp text eol=lf
