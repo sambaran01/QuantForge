@@ -1,6 +1,7 @@
 """Build tiny ONNX protobuf fixtures without a Python ONNX dependency."""
 from pathlib import Path
 import json
+import struct
 import sys
 
 
@@ -49,6 +50,18 @@ def model(graph: bytes) -> bytes:
     return vi(1, 8) + text(2, "QuantForge fixture generator") + bs(7, graph) + bs(8, opset)
 
 
+def stream_classifier() -> bytes:
+    """Build the dynamic-batch MatMul classifier shared by Python and Rust tests."""
+    projection = node(["input", "weights"], "output", "projection", "MatMul")
+    weights = vi(1, 3) + vi(1, 2) + vi(2, 1) + text(8, "weights")
+    weights += bs(9, struct.pack("<6f", 1.0, -3.0, 3.0, 4.0, -5.0, 6.0))
+    graph = bs(1, projection) + text(2, "dynamic_fixture")
+    graph += bs(11, value_info("input", 1, ["batch", 3]))
+    graph += bs(12, value_info("output", 1, ["batch", 2]))
+    graph += bs(5, weights)
+    return model(graph)
+
+
 def main() -> None:
     fixture_dir = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).parent / "fixtures"
     fixture_dir.mkdir(parents=True, exist_ok=True)
@@ -73,6 +86,7 @@ def main() -> None:
     stream_scores_type = text(1, "scores") + bs(2, bs(1, vi(1, 1) + bs(2, stream_scores_shape)))
     stream_graph += bs(12, stream_scores_type)
     (fixture_dir / "typed-two-input-dynamic.onnx").write_bytes(model(stream_graph))
+    (fixture_dir / "stream-classifier-dynamic-batch.onnx").write_bytes(stream_classifier())
     fixed_graph = bs(1, cast) + bs(1, add) + bs(1, negative) + bs(1, scores) + text(2, "typed_two_input_fixed_batch")
     fixed_graph += bs(11, value_info("left", 1, [2, 1])) + bs(11, value_info("right", 7, [2, 1]))
     fixed_graph += bs(12, value_info("sum", 1, [2, 1]))

@@ -154,6 +154,12 @@ def _image_sort_key(relative: str) -> tuple[str, str]:
 def _iter_image_files(root: Path, *, cancel_file: str | None = None,
                       temporary_disk_budget_bytes: int = 4 * 1024 * 1024 * 1024):
     """Globally sort safe image paths using bounded external-sort runs."""
+    try:
+        resolved_root = root.resolve(strict=True)
+    except OSError as error:
+        raise DatasetFailure("INVALID_INPUT", f"cannot resolve image dataset directory '{root}': {error}") from error
+    if not resolved_root.is_dir():
+        raise DatasetFailure("INVALID_INPUT", "image dataset root is not a directory")
     chunk_limit = 8192
     merge_fan_in = 32
     chunk: list[tuple[str, str]] = []
@@ -199,9 +205,14 @@ def _iter_image_files(root: Path, *, cancel_file: str | None = None,
                         yield from discovered_images(path, depth + 1)
                     elif path.suffix.lower() in IMAGE_EXTENSIONS:
                         resolved = path.resolve(strict=True)
-                        if not resolved.is_relative_to(root) or not resolved.is_file():
+                        # Resolve both sides before containment checks. On Windows,
+                        # temp and junction paths can differ in case or spelling
+                        # from the canonical path returned for a child.
+                        if not resolved.is_relative_to(resolved_root) or not resolved.is_file():
                             raise DatasetFailure("INVALID_INPUT", "image dataset contains an unsafe or non-file path")
-                        yield resolved
+                        # Keep the path rooted in the caller's spelling so callers
+                        # can derive stable relative names on case-insensitive filesystems.
+                        yield path
 
         for image_path in discovered_images(root):
             relative = image_path.relative_to(root).as_posix()

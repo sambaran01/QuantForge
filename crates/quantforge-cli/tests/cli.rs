@@ -866,7 +866,7 @@ fn one_million_rows_stream_through_real_onnx_runtime_with_bounded_batches() {
 
     let repository = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let model = repository
-        .join("native/benchmark-worker/tests/fixtures/stream-classifier-dynamic-batch.onnx");
+        .join("build/native/benchmark-worker/typed-fixtures/stream-classifier-dynamic-batch.onnx");
     let worker =
         repository.join("build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe");
     let root =

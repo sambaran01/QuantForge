@@ -1,5 +1,13 @@
 # STATE.md — QuantForge current project state
 
+## GitHub Actions worker-test follow-up (2026-10-12)
+
+- The supplied Windows Actions log showed the Python dataset integration tests ran before the native ONNX Runtime worker was built. The current workflow order builds and runs CTest for that worker before the Python integration suite.
+- The same log exposed two clean-checkout defects: image enumeration compared a resolved child path against an unresolved root (breaking Windows temporary/junction path spelling), and Python/Rust tests referenced an ignored ONNX fixture absent from a fresh checkout. Image enumeration now resolves the root before containment checks while retaining caller-rooted paths. The shared dependency-free CMake fixture generator now creates the dynamic-batch MatMul fixture in the build fixture directory; Python and Rust tests use that generated fixture.
+- Windows verification after the changes: quantization worker suite 44/44; native CTest 21/21; `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --locked -- -D warnings`; `cargo test --workspace --locked` (all workspace tests passed, including the one-million-row CLI integration); locked release build; standalone quantization-worker package smoke passed. Ubuntu workflow's graph inspection and worker protocol test subset passed locally on Windows (3 + 14 tests).
+- Platform limitation: the Ubuntu subset was run on Windows, not an Ubuntu host. The fix still needs a fresh GitHub Actions run to confirm both hosted runners.
+- Next: commit the CI regression fixes and verify the subsequent hosted Actions run.
+
 ## ResNet18 / Imagenette validation (2026-10-12)
 
 - Original `resnet18-v1-7.onnx` passes ONNX 1.20.1 checker and ONNX Runtime 1.30.0 CPU loading. Its input is float32 `[N,3,224,224]`, output `[N,1000]`. The nested Imagenette2-320 source contains 9,469 train and 3,925 validation images. Source model and images remain untouched. Independent and packaged native evaluation agree at 2,953/3,925 correct (75.2357% provided-dataset Imagenette subset top-1).

@@ -4,6 +4,7 @@ import csv
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -26,13 +27,13 @@ TYPED_STREAM_MODEL = ROOT / "build" / "native" / "benchmark-worker" / "typed-fix
 IMAGE_MODEL = ROOT / "workers" / "quantization" / "tests" / "fixtures" / "image-classifier" / "image-classifier.onnx"
 GRAY_IMAGE_MODEL = ROOT / "workers" / "quantization" / "tests" / "fixtures" / "grayscale-cnn" / "grayscale-cnn.onnx"
 UINT8_IMAGE_MODEL = ROOT / "workers" / "quantization" / "tests" / "fixtures" / "uint8-classifier" / "uint8-classifier.onnx"
-STREAM_MODEL = ROOT / "native" / "benchmark-worker" / "tests" / "fixtures" / "stream-classifier-dynamic-batch.onnx"
+STREAM_MODEL = ROOT / "build" / "native" / "benchmark-worker" / "typed-fixtures" / "stream-classifier-dynamic-batch.onnx"
 
 
 class DatasetReaderTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        if not TYPED_STREAM_MODEL.is_file():
+        if not TYPED_STREAM_MODEL.is_file() or not STREAM_MODEL.is_file():
             generator = ROOT / "native" / "benchmark-worker" / "tests" / "generate_typed_fixture.py"
             TYPED_STREAM_MODEL.parent.mkdir(parents=True, exist_ok=True)
             subprocess.run([sys.executable, str(generator), str(TYPED_STREAM_MODEL.parent)], check=True)
@@ -817,6 +818,27 @@ class DatasetReaderTests(unittest.TestCase):
         with self.assertRaisesRegex(DatasetFailure, "cancelled"):
             list(_iter_image_files(root, cancel_file=str(cancel)))
         self.assertEqual(set(temp_root.glob("quantforge-image-sort-*")), before)
+
+    def test_image_directory_junction_is_resolved_before_containment_check(self) -> None:
+        if os.name != "nt":
+            self.skipTest("Windows directory junction behavior")
+        target = self.root / "junction-target"
+        target.mkdir()
+        junction = self.root / "junction-alias"
+        created = subprocess.run(
+            ["cmd.exe", "/c", "mklink", "/J", str(junction), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(created.returncode, 0, created.stderr or created.stdout)
+        try:
+            image = junction / "sample.png"
+            image.write_bytes(b"synthetic path entry")
+            self.assertFalse(image.resolve().is_relative_to(junction))
+            self.assertEqual(list(_iter_image_files(junction)), [image])
+        finally:
+            junction.rmdir()
 
     def test_corrupt_image_is_not_silently_skipped(self) -> None:
         from dataset_io import _read_image_rows
