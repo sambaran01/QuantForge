@@ -446,6 +446,7 @@ mod tests {
         run_protocol_worker, run_worker, CancellationToken, WorkerSpec, WorkerStream,
         WorkerTermination,
     };
+    #[cfg(windows)]
     use crate::protocol::{JsonObject, WorkerRequest};
     use std::io::{Read, Write};
     use std::process;
@@ -493,6 +494,7 @@ mod tests {
         .output_limits(output_limit, output_limit)
     }
 
+    #[cfg(windows)]
     fn protocol_fixture(mode: &str) -> (WorkerSpec, std::path::PathBuf) {
         let script_path = std::env::temp_dir().join(format!(
             "quantforge-protocol-fixture-{}-{mode}.ps1",
@@ -533,6 +535,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn protocol_worker_parses_and_correlates_response() {
         let (specification, script_path) = protocol_fixture("protocol-response");
         let output = run_protocol_worker(
@@ -550,6 +553,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn protocol_worker_rejects_response_for_another_request() {
         let (specification, script_path) = protocol_fixture("protocol-mismatch");
         let error = run_protocol_worker(
