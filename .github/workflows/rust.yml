@@ -33,8 +33,15 @@ jobs:
         shell: pwsh
         run: |
           cmake -S native/benchmark-worker -B build/native/benchmark-worker -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE -ne 0) { throw "CMake configure failed with exit code $LASTEXITCODE" }
           cmake --build build/native/benchmark-worker --config Release
+          if ($LASTEXITCODE -ne 0) { throw "Native worker build failed with exit code $LASTEXITCODE" }
+          $worker = Join-Path $PWD "build/native/benchmark-worker/Release/quantforge-benchmark-worker.exe"
+          if (-not (Test-Path -LiteralPath $worker -PathType Leaf)) {
+            throw "Native worker build completed without producing the expected executable: $worker"
+          }
           ctest --test-dir build/native/benchmark-worker -C Release --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw "Native worker CTest failed with exit code $LASTEXITCODE" }
       # The full dataset integration suite launches this Windows/MSVC-only native worker.
       - name: Test quantization worker and native integrations
         if: runner.os == 'Windows'

@@ -1,5 +1,11 @@
 # STATE.md — QuantForge current project state
 
+## Windows CI native build error handling (2026-10-12)
+
+- The latest worker-test log shows that the native executable was absent before Python integration tests. The workflow previously chained CMake configure, build, and CTest without checking each native exit status, so a later successful `ctest` invocation could mask an earlier failure (including a no-tests-found result). It now stops immediately on configure/build/CTest failures and checks that the expected Release executable exists before proceeding.
+- Verification: the guarded configure/build/artifact-check/CTest sequence passed locally on Windows; CTest passed 21/21. The pasted log did not include the preceding native build output, so it does not establish which earlier command failed or whether that run used the current workflow revision. A fresh Actions run will now expose any such failure at its source.
+- Next: inspect the fresh hosted run's native build step; if it still fails, use the surfaced configure/build/CTest error to fix the underlying native issue.
+
 ## Windows native dependency provisioning follow-up (2026-10-12)
 
 - The reported provisioning failure is the vendored nlohmann/json SHA-256 guard. The local v3.12.0 header hash matches the pinned digest; Windows checkout line-ending conversion was not pinned for that `.hpp` file. `.gitattributes` now preserves its LF bytes, and provisioning reports expected and actual hashes on mismatch.
