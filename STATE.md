@@ -1,5 +1,12 @@
 # STATE.md — QuantForge current project state
 
+## Ubuntu CI requirements hash mismatch (2026-10-12)
+
+- The supplied Ubuntu log's `ml_dtypes==0.6.0` Linux CPython 3.12 wheel digest matches the official PyPI release metadata. The existing locked digest is the Windows x64 wheel, so hash verification correctly rejected the Linux artifact.
+- Audited the remaining pinned packages against PyPI for CPython 3.12 x64 artifacts. Added the corresponding Linux wheel hashes for `numpy`, `onnx`, `onnxruntime`, `pyarrow`, and `Pillow`, plus protobuf's selected universal wheel hash. Existing Windows hashes and package versions are preserved.
+- Verification: hashes were cross-checked against PyPI JSON metadata; a Linux-targeted `pip download --require-hashes` check passed for all ten requirements using CPython 3.12 and manylinux x86_64 wheels. A fresh hosted Actions run remains the final CI confirmation.
+- Next: confirm Ubuntu dependency installation and worker protocol tests in a fresh Actions run.
+
 ## Windows CI Visual Studio generator mismatch (2026-10-12)
 
 - The latest supplied Actions log fails at CMake configure because it explicitly requests the Visual Studio 17 2022 generator and the selected `windows-latest` runner reports no discoverable Visual Studio instance. The repository's native worker requires MSVC; this is a runner/toolchain selection failure before compilation, not a C++ source or dependency failure.
