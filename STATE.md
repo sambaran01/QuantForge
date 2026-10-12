@@ -1,5 +1,13 @@
 # STATE.md — QuantForge current project state
 
+## Windows CI Visual Studio generator mismatch (2026-10-12)
+
+- The latest supplied Actions log fails at CMake configure because it explicitly requests the Visual Studio 17 2022 generator and the selected `windows-latest` runner reports no discoverable Visual Studio instance. The repository's native worker requires MSVC; this is a runner/toolchain selection failure before compilation, not a C++ source or dependency failure.
+- Pinned the Windows verification matrix entry to `windows-2022`, matching the CMake generator and MSVC release target. Ubuntu remains on `ubuntu-latest`.
+- GitHub's runner-image documentation and rollout notices show Windows runner labels/images are changing across Visual Studio generations; the run's detailed runner metadata and complete logs were not accessible from this environment (the repository Actions URL/API returned 404), so the supplied configure error is the available run evidence.
+- Verification: pending a fresh hosted Actions run. This machine has CMake but no discoverable Visual Studio installation, so the Windows native configure/build cannot be reproduced locally. No Python or Rust code changed.
+- Next: confirm the pinned `windows-2022` job discovers VS 2022, builds the native worker, and passes CTest and quantization worker integration tests.
+
 ## Windows CI native build error handling (2026-10-12)
 
 - The latest worker-test log shows that the native executable was absent before Python integration tests. The workflow previously chained CMake configure, build, and CTest without checking each native exit status, so a later successful `ctest` invocation could mask an earlier failure (including a no-tests-found result). It now stops immediately on configure/build/CTest failures and checks that the expected Release executable exists before proceeding.
