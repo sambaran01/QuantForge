@@ -1,5 +1,12 @@
 # STATE.md — QuantForge current project state
 
+## Ubuntu Clippy cfg-gated import (2026-10-12)
+
+- Ubuntu Clippy reports `OPTIMIZE_CANCELLATION` as an unused import because the import was unconditional while its only use is inside the Windows-only console handler.
+- Gate the import with `#[cfg(windows)]`. Windows behavior remains compiled with the handler; non-Windows builds no longer import an unused symbol.
+- Verification: `cargo fmt --all -- --check`, Windows-host `cargo clippy --workspace --all-targets --locked -- -D warnings`, and `cargo test -p quantforge-cli --locked` passed (3 unit and 23 integration tests). A Linux-target Clippy attempt could not finish because `x86_64-linux-gnu-gcc` is absent for the bundled SQLite cross-build; Ubuntu Actions remains the platform confirmation.
+- Next: confirm Ubuntu verification passes on a fresh Actions run.
+
 ## Ubuntu CI requirements hash mismatch (2026-10-12)
 
 - The supplied Ubuntu log's `ml_dtypes==0.6.0` Linux CPython 3.12 wheel digest matches the official PyPI release metadata. The existing locked digest is the Windows x64 wheel, so hash verification correctly rejected the Linux artifact.

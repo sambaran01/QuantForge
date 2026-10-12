@@ -12,6 +12,7 @@ static OPTIMIZE_CANCELLATION: OnceLock<quantforge_core::worker::CancellationToke
 // Windows control-handler ABI boundary. The callback only performs an atomic signal.
 #[allow(unsafe_code)]
 mod windows_console_control {
+    #[cfg(windows)]
     use super::OPTIMIZE_CANCELLATION;
 
     #[cfg(windows)]
