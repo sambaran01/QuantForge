@@ -2,8 +2,8 @@
 
 ## Ubuntu worker test assumes Windows PowerShell (2026-10-12)
 
-- The two core protocol subprocess tests launched `System32/WindowsPowerShell/v1.0/powershell.exe` and unconditionally required `SystemRoot`; Ubuntu CI therefore panicked before testing protocol behavior. Their fixture is a PowerShell script, so these OS-specific subprocess tests are now compiled and run only on Windows. Platform-independent protocol parsing/correlation unit coverage remains active on Ubuntu, as do cross-platform worker subprocess tests.
-- Verification: `cargo test -p quantforge-core --lib --locked` passed (63 tests) on Windows, including both PowerShell subprocess tests; `cargo fmt --all -- --check` and full workspace Clippy with `-D warnings` passed. An Ubuntu run remains the hosted platform confirmation.
+- The two core protocol subprocess tests launched `System32/WindowsPowerShell/v1.0/powershell.exe` and unconditionally required `SystemRoot`; Ubuntu CI therefore panicked before testing protocol behavior. Their fixture is a PowerShell script, so the subprocess tests, fixture builder, request builder, protocol imports, and runner import are all now compiled only on Windows. The follow-up CI failure showed the shared request builder and imports also needed matching gates. Platform-independent protocol parsing/correlation unit coverage remains active on Ubuntu, as do cross-platform worker subprocess tests.
+- Verification: `cargo test -p quantforge-core --lib --locked` passed (63 tests) on Windows, including both PowerShell subprocess tests; `cargo fmt --all` and full workspace Clippy with `-D warnings` passed after the follow-up cfg gates. A fresh Ubuntu run remains the hosted platform confirmation.
 - Next: confirm `cargo test --workspace --locked` succeeds on Ubuntu Actions.
 ## Ubuntu Clippy cfg-gated import (2026-10-12)
 

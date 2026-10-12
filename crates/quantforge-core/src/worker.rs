@@ -442,10 +442,9 @@ fn terminate_process_tree(child: &mut Child) {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        run_protocol_worker, run_worker, CancellationToken, WorkerSpec, WorkerStream,
-        WorkerTermination,
-    };
+    #[cfg(windows)]
+    use super::run_protocol_worker;
+    use super::{run_worker, CancellationToken, WorkerSpec, WorkerStream, WorkerTermination};
     #[cfg(windows)]
     use crate::protocol::{JsonObject, WorkerRequest};
     use std::io::{Read, Write};
@@ -522,6 +521,7 @@ mod tests {
         (specification, script_path)
     }
 
+    #[cfg(windows)]
     fn protocol_request() -> WorkerRequest {
         WorkerRequest::new(
             "protocol-test",
