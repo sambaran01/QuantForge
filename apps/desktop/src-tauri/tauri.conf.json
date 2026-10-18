@@ -15,7 +15,7 @@
         "title": "QuantForge",
         "width": 1440,
         "height": 960,
-        "minWidth": 1100,
+        "minWidth": 900,
         "minHeight": 720,
         "resizable": true
       }

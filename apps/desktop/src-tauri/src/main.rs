@@ -264,7 +264,14 @@ fn hardware_profile() -> Value {
 async fn inspect_model(app: tauri::AppHandle, model_path: String) -> Result<Value, String> {
     let model = canonical_file(&model_path, "ONNX model")?;
     let model_text = model.to_str().ok_or("model path must be valid Unicode")?;
-    cli_json(&app, &["inspect", "--model", model_text]).await
+    let mut inspection = cli_json(&app, &["inspect", "--model", model_text]).await?;
+    let metadata = fs::metadata(&model)
+        .map_err(|error| format!("cannot inspect ONNX model file metadata: {error}"))?;
+    let result = inspection
+        .as_object_mut()
+        .ok_or("ONNX model inspection returned an invalid response")?;
+    result.insert("file_bytes".into(), Value::from(metadata.len()));
+    Ok(inspection)
 }
 
 #[tauri::command]
