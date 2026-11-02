@@ -48,7 +48,10 @@ if ($actualSha512 -ne $expectedSha512) {
 $runtimeDll = Join-Path $ortDestination 'runtimes\win-x64\native\onnxruntime.dll'
 if (-not (Test-Path -LiteralPath $runtimeDll -PathType Leaf)) {
     $null = New-Item -ItemType Directory -Path $ortDestination -Force
-    Expand-Archive -LiteralPath $ortPackagePath -DestinationPath $ortDestination -Force
+    # NuGet packages are ZIP archives, but Expand-Archive rejects the .nupkg
+    # extension. ZipFile reads the verified package by content instead.
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($ortPackagePath, $ortDestination)
 }
 
 $jsonHeader = Join-Path $PSScriptRoot '..\native\third_party\nlohmann\json.hpp'

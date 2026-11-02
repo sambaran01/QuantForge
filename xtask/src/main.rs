@@ -309,11 +309,42 @@ impl Context {
             &self.root,
             "root Rust Clippy",
         )?;
+        // CLI integration tests launch the native inference worker, so build
+        // it before starting the Rust test suite (the same order used in CI).
+        self.native_build(true)?;
+        self.quantizer_build()?;
         self.run(
             &self.cargo,
             ["test", "--workspace", "--locked", "--offline"],
             &self.root,
             "root Rust tests",
+        )?;
+        let npm = self
+            .npm
+            .as_ref()
+            .ok_or_else(|| "npm.cmd is required for frontend verification".to_owned())?;
+        for script in ["lint", "typecheck", "test", "build"] {
+            self.run_npm(
+                npm,
+                &["run", script],
+                &self.path("apps/desktop"),
+                &format!("frontend {script}"),
+            )?;
+        }
+        // tauri-build validates bundle resources and frontendDist even for
+        // backend tests, so prepare both before compiling the app crate.
+        self.run(
+            &self.cargo,
+            [
+                "build",
+                "--package",
+                "quantforge-cli",
+                "--release",
+                "--locked",
+                "--offline",
+            ],
+            &self.root,
+            "build CLI resource for desktop tests",
         )?;
         let desktop = self.path("apps/desktop/src-tauri");
         self.run(
@@ -342,19 +373,6 @@ impl Context {
             &desktop,
             "desktop Rust tests",
         )?;
-        let npm = self
-            .npm
-            .as_ref()
-            .ok_or_else(|| "npm.cmd is required for frontend verification".to_owned())?;
-        for script in ["lint", "typecheck", "test", "build"] {
-            self.run_npm(
-                npm,
-                &["run", script],
-                &self.path("apps/desktop"),
-                &format!("frontend {script}"),
-            )?;
-        }
-        self.native_build(true)?;
         let python = self
             .python
             .as_ref()
