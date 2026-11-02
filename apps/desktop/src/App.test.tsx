@@ -197,7 +197,7 @@ describe("QuantForge desktop navigation", () => {
 			"Optimizer running · onnx_inference · elapsed 01:05 · experiment run-progress-test · dynamic-int8: quantizing",
 		);
 		expect(screen.getByRole("status").textContent).toContain(
-			"50,000 / 10,00,000 records · 5.0% · 12,500 rows/s · batch 256 · worker 32.0 MiB",
+			`${(50_000).toLocaleString()} / ${(1_000_000).toLocaleString()} records · 5.0% · ${(12_500).toLocaleString()} rows/s · batch 256 · worker 32.0 MiB`,
 		);
 
 		finishOptimization?.({ experiment_id: "run-progress-test" });
