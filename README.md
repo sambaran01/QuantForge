@@ -15,6 +15,7 @@ It is intended for ML engineers, systems engineers, and students who need eviden
 - [Desktop screenshots](#desktop-screenshots)
 - [Installation and usage](#installation-and-usage)
 - [Testing and reproducibility](#testing-and-reproducibility)
+- [License](#license)
 - [Limitations](#limitations)
 - [Repository structure](#repository-structure)
 
@@ -279,6 +280,10 @@ xtask/                     Test, package, and verification commands
 ## Project status
 
 QuantForge is an implemented Windows x64 CPU optimization workbench with shared Rust orchestration, bundled native and Python workers, a Tauri desktop UI, and reproducible benchmark evidence. It has been validated with a real ResNet18/Imagenette workflow and newly trained replacement fixtures. That evidence demonstrates measured compatibility for those contracts; it does not promise universal ONNX support, production readiness on every machine, or guaranteed quantization speedups.
+
+## License
+
+QuantForge project-authored software is licensed under the Apache License, Version 2.0; see [LICENSE](LICENSE). Repository licensing does not change repository visibility or access permissions. Third-party components, model files, datasets, and other supplied materials may have separate terms; retain and follow their applicable license and attribution notices.
 
 ## Further documentation
 

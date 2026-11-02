@@ -7,3 +7,7 @@ Use small focused PRs. Include tests, error paths, documentation updates and rep
 Suggested PR description: **Summary / Why / Files changed / Tests run / Platforms checked / Limitations / STATE.md changes**. Major architecture changes require an ADR in `docs/decisions/`.
 
 See `CODE_OF_CONDUCT.md` and `SECURITY.md` for community and disclosure expectations.
+
+## License
+
+Unless you explicitly state otherwise, contributions intentionally submitted for inclusion in QuantForge are licensed under the Apache License 2.0, as described in section 5 of [LICENSE](LICENSE). Preserve applicable third-party copyright and license notices when changing or redistributing bundled components.
