@@ -378,7 +378,22 @@ export default function App() {
 			multiple: false,
 			title: "Choose experiment folder",
 		});
-		if (path) setWorkspace(path);
+		if (!path) return;
+		if (path !== workspace) {
+			setExperiments([]);
+			setActiveReport(null);
+			setComparison(null);
+			setComparisonExperimentId("");
+			setReportExperimentId("");
+			setExportResult(null);
+			setOperatorProfile(null);
+			setOperatorProfiles([]);
+			setProgress(null);
+			setProgressEvents([]);
+			setError("");
+			setNotice("");
+		}
+		setWorkspace(path);
 	};
 	const inspect = async (path = selectedModel) => {
 		if (!path) return;
@@ -431,7 +446,7 @@ export default function App() {
 			filters: [{ name: "QuantForge tensor payload", extensions: ["json"] }],
 		});
 		if (!payloadPath) return;
-		const outputDirectory = request.output || workspace;
+		const outputDirectory = workspace || request.output;
 		if (!outputDirectory) {
 			setError(
 				"Choose an experiment workspace before saving an operator profile.",
@@ -451,11 +466,8 @@ export default function App() {
 				experimentId:
 					typeof activeReport?.experiment_id === "string"
 						? activeReport.experiment_id
-						: (progress?.experiment_id ?? undefined),
-				candidateId:
-					reportComparison?.selected_candidate_id ??
-					progress?.candidate_id ??
-					"baseline",
+						: undefined,
+				candidateId: reportComparison?.selected_candidate_id ?? "baseline",
 			});
 			const profile = result.profiling as OperatorProfile | undefined;
 			if (!profile || !Array.isArray(profile.operators))

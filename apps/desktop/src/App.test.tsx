@@ -4,6 +4,7 @@ import {
 	fireEvent,
 	render,
 	screen,
+	waitFor,
 	within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -41,6 +42,7 @@ describe("QuantForge desktop navigation", () => {
 
 	afterEach(() => {
 		cleanup();
+		vi.unstubAllGlobals();
 		localStorage.clear();
 	});
 
@@ -98,6 +100,101 @@ describe("QuantForge desktop navigation", () => {
 			payloadPath: "C:\\data\\typed-payload.json",
 		});
 		expect(await screen.findByText("Typed inference outputs")).toBeTruthy();
+	});
+
+	it("profiles into the selected store after switching away from a prior run", async () => {
+		const user = userEvent.setup();
+		vi.stubGlobal(
+			"ResizeObserver",
+			class {
+				observe() {}
+				unobserve() {}
+				disconnect() {}
+			},
+		);
+		const selectedWorkspace = "C:\\experiments\\selected-store";
+		const staleOutput = "C:\\experiments\\previous-autopilot-output";
+		localStorage.setItem("qf-workspace", "C:\\experiments\\initial-store");
+		invokeMock.mockReset();
+		openMock.mockReset();
+		invokeMock.mockImplementation((command: string) => {
+			if (command === "hardware_profile")
+				return Promise.resolve({ logical_processors: 8 });
+			if (command === "list_experiments") return Promise.resolve([]);
+			if (command === "run_optimization")
+				return Promise.resolve({
+					experiment_id: "previous-experiment",
+					comparison: { selected_candidate_id: "previous-candidate" },
+					candidates: [],
+				});
+			if (command === "typed_profile")
+				return Promise.resolve({
+					profiling: { schema_version: 1, operators: [] },
+				});
+			if (command === "inspect_model_graph")
+				return Promise.resolve({
+					status: "ok",
+					result: {
+						schema_version: 1,
+						graph_name: "profile-test",
+						model_sha256: "a".repeat(64),
+						node_count: 0,
+						edge_count: 0,
+						quantization_status: "floating_point",
+						graph_inputs: [],
+						graph_outputs: [],
+						nodes: [],
+						edges: [],
+						warnings: [],
+					},
+				});
+			return Promise.resolve({});
+		});
+		openMock
+			.mockResolvedValueOnce("C:\\models\\model.onnx")
+			.mockResolvedValueOnce("C:\\data\\samples.csv")
+			.mockResolvedValueOnce("C:\\data\\calibration.json")
+			.mockResolvedValueOnce("C:\\data\\validation.json")
+			.mockResolvedValueOnce("C:\\data\\preprocess.json")
+			.mockResolvedValueOnce(staleOutput)
+			.mockResolvedValueOnce(selectedWorkspace)
+			.mockResolvedValueOnce("C:\\data\\typed-payload.json");
+
+		render(<App />);
+		const navigation = within(
+			screen.getByRole("navigation", { name: "Main navigation" }),
+		);
+		await user.click(navigation.getByRole("button", { name: /Autopilot/ }));
+		for (const label of [
+			"ONNX model",
+			"Dataset root or CSV",
+			"Calibration contract",
+			"Held-out manifest",
+			"Input / preprocessing contract",
+			"Experiment output folder",
+		]) {
+			await user.click(screen.getByRole("button", { name: `Browse ${label}` }));
+		}
+		await user.click(screen.getByRole("button", { name: "Start Autopilot" }));
+		await screen.findByText(/Experiment finished/);
+
+		await user.click(screen.getByRole("button", { name: /EXPERIMENT STORE/ }));
+		await waitFor(() =>
+			expect(localStorage.getItem("qf-workspace")).toBe(selectedWorkspace),
+		);
+
+		await user.click(navigation.getByRole("button", { name: /Models/ }));
+		await user.click(screen.getByRole("button", { name: "Profile operators" }));
+		const profileCall = invokeMock.mock.calls.find(
+			([command]) => command === "typed_profile",
+		);
+		expect(profileCall?.[1]).toEqual({
+			modelPath: "C:\\models\\model.onnx",
+			payloadPath: "C:\\data\\typed-payload.json",
+			outputDirectory: selectedWorkspace,
+			experimentId: undefined,
+			candidateId: "baseline",
+		});
 	});
 
 	it("shows elapsed time emitted by the local optimizer while it runs", async () => {
