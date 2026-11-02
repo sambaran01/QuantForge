@@ -25,7 +25,7 @@ See [compatibility.json](compatibility.json) for file hashes, every CSV column, 
 From the repository root on Windows, with the existing pinned worker environment and release package:
 
 ```powershell
-& 'build/quantization-build-env/Scripts/python.exe' benchmarks/real-models/validate.py 'C:\Users\Lenovo\Desktop\data&onnx' 'releases/windows-x64/resources/quantforge-cli.exe'
+& 'build/quantization-build-env/Scripts/python.exe' benchmarks/real-models/validate.py '<path-to-external-data-and-onnx>' 'releases/windows-x64/resources/quantforge-cli.exe'
 ```
 
 The script writes `compatibility.json` and `results.json` in this directory; it never writes to the fixture directory. Compare the hashes in `compatibility.json` before interpreting this report. If intact binary ONNX files replace these fixtures, rerun contract inspection first, then prepare the correct typed dataset, establish reference parity, and execute serial candidate benchmarks with at least 500 timed invocations and repeated trials where practical. Record batch size, input shapes, threads, warmups, per-inference p50/p95/p99, per-sample latency, dataset throughput, end-to-end wall time, and sampled process-tree memory before making performance claims.
@@ -51,7 +51,7 @@ Static QDQ INT8 candidates were feasible but slower for the two MLPs. The tree m
 Recreate the new models and rerun the package workflows using a Python 3.12 environment with NumPy 2.5.3, scikit-learn 1.9.1, skl2onnx 1.20.0, ONNX 1.20.1, and ONNX Runtime 1.30.0:
 
 ```powershell
-python benchmarks/real-models/train_replacements.py 'C:\Users\Lenovo\Desktop\data&onnx' build/real-models-run
+python benchmarks/real-models/train_replacements.py '<path-to-external-data-and-onnx>' build/real-models-run
 python benchmarks/real-models/prepare_replacements.py build/real-models-run
 python benchmarks/real-models/run_replacements.py build/real-models-run releases/windows-x64/resources/quantforge-cli.exe
 python benchmarks/real-models/optimize_replacements.py build/real-models-run releases/windows-x64/resources/quantforge-cli.exe

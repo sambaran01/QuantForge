@@ -1,31 +1,66 @@
-# Getting started (development plan)
+# Getting started
 
-**Current status:** The Windows x64 Rust CLI runs baseline evaluation and serial CPU benchmarking, static QDQ and dynamic INT8 candidate generation, candidate constraints/comparison, persisted experiments, and deterministic Autopilot searches. Dataset support includes the pinned UCI Optdigits adapter and a narrow manifest-backed single-input float32 adapter with shared `Scale` preprocessing. An initial Tauri + React desktop scaffold is present and its frontend, Rust backend, and Windows release build have passed local checks. An NSIS installer was generated, but its silent installation could not be tested because Windows failed to start the installer with an “Illegal System DLL Relocation” error. Installed worker discovery, interactive workflows, and clean-machine behavior remain unverified.
+QuantForge's supported source-build and release target is Windows 10/11 x64. The repository can be cloned and its Rust, frontend, Python, and native dependencies restored from the tracked manifests; first-time dependency acquisition requires network access. Once provisioned, the documented Rust checks run in locked offline mode.
 
-## Prerequisites
+## Project map
 
-- Windows 10/11 x64, Rust stable + Cargo (MSVC target), CMake 3.21+, Visual Studio 2022 C++ x64 tools, Node.js and npm for the planned desktop app.
-- WebView2 runtime and Tauri build prerequisites are required for the desktop application.
-- Python build environment for bundling quantization worker (not required for end users).
-- Run `scripts/Provision-WindowsNative.ps1` to retrieve and checksum the pinned ONNX Runtime 1.30.0 CPU SDK. The worker vendors nlohmann/json 3.12.0 under its MIT license.
+- `crates/` — Rust core orchestration, Autopilot, persistence, and CLI.
+- `xtask/` — repository build, test, packaging, and prerequisite commands.
+- `native/benchmark-worker/` — C++20 CPU inference, timing, profiling, and CTest suite.
+- `workers/quantization/` — Python dataset and quantization worker, requirements, and tests.
+- `apps/desktop/` — React/TypeScript frontend and Tauri backend under `src-tauri/`.
+- `schemas/` — versioned worker and dataset contracts.
+- `scripts/` — pinned native dependency provisioning and Windows release scripts.
+- `benchmarks/` — immutable reports, results, methodology, and screenshots. Large source datasets and model files are not generally included.
 
-## Planned commands
+## First-time setup
+
+Follow the dependency acquisition commands in the root [README](../../README.md#first-time-source-setup). In brief, fetch both Cargo lockfiles, provision the hash-verified ONNX Runtime SDK, create `build/quantization-build-env` from 64-bit Python 3.12 and install the hash-pinned `workers/quantization/requirements.txt`, then run `npm ci` in `apps/desktop/`.
+
+Run `cargo xtask doctor` from the repository root to see which Windows build tools it can discover. It reports prerequisites; it does not install them. The native worker requires the Visual Studio 2022 x64 C++ toolchain and the Visual Studio 17 2022 CMake generator.
+
+## Test and build
 
 ```powershell
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace --locked --offline
-cargo build --workspace --release --locked --offline
-.\scripts\Provision-WindowsNative.ps1
-cmake -S native/benchmark-worker -B build/native/benchmark-worker -G "Visual Studio 17 2022" -A x64
-cmake --build build/native/benchmark-worker --config Release
-ctest --test-dir build/native/benchmark-worker -C Release --output-on-failure
+cargo clippy --workspace --all-targets --locked --offline -- -D warnings
+cargo xtask test
 ```
 
-## Setup principle
+`cargo xtask test` builds the native and packaged Python workers before CLI integration tests, builds the React assets and release CLI needed by Tauri tests, then runs root Rust, desktop Rust, frontend, CTest, and Python suites. Use `cargo xtask build cli` when you need the CLI and workers without running the test suites. Individual commands and acceptance scope are described in [TESTING.md](TESTING.md).
 
-The root Cargo workspace must build without downloading models or datasets. Integration tests use small, explicitly licensed fixtures or deterministic generated fixtures. End-user packages bundle the necessary runtime dependencies. Windows is the active development and release target; Linux verification and packaging are deferred. Docker and WSL are not part of the workflow.
+## Run the CLI and inspect a fixture
 
-## First contribution
+```powershell
+$cli = (Resolve-Path .\target\release\quantforge.exe).Path
+$worker = (Resolve-Path .\build\native\benchmark-worker\Release\quantforge-benchmark-worker.exe).Path
+& $cli --help
+& $cli inspect --model .\native\benchmark-worker\tests\fixtures\tiny-classifier-1x3.onnx --worker $worker --json
+```
 
-The workspace pins its Rust dependencies in `Cargo.lock`; Rust verification runs offline. `cargo run -p quantforge-cli -- --version` smoke-tests the CLI. See [CLI usage](../product/CLI.md) for real `optimize`, `autopilot`, `evaluate tensors`, and `compare` workflows. Linux support is deferred for the current Windows x64 release target.
+The tracked fixture is small and suitable for import/inspection smoke tests. It is not paired with a released sample dataset, so it does not make a reproducible optimization example by itself. For evaluation or Autopilot, supply a compatible ONNX model and dataset with explicit input/output contracts, preprocessing, and disjoint calibration and validation data. See [CLI workflows](../product/CLI.md) and the dataset guides.
+
+## Run the desktop app
+
+Build the CLI and workers first if you have not already run `cargo xtask test`, then start the native Tauri development app (not only the Vite server):
+
+```powershell
+cargo xtask build cli
+Push-Location apps\desktop
+npm run tauri -- dev
+Pop-Location
+```
+
+For frontend-only work, `npm run dev` starts Vite without the native application shell. Frontend checks are `npm run lint`, `npm run typecheck`, `npm test`, and `npm run build` from `apps/desktop/`.
+
+## Debug worker and release issues
+
+- Run `cargo xtask doctor` to check Cargo, CMake, MSVC, Python, npm, ONNX Runtime provisioning, and Node discovery.
+- For CLI worker discovery, pass `--worker <path-to-quantforge-benchmark-worker.exe>` to supported commands or use the documented `QUANTFORGE_BENCHMARK_WORKER` override. Native worker diagnostics are emitted to stderr; the structured protocol is documented in [WORKER_PROTOCOL.md](../architecture/WORKER_PROTOCOL.md).
+- Run `ctest --test-dir build/native/benchmark-worker -C Release --output-on-failure` to isolate native tests after provisioning and building the C++ worker.
+- Run `python -m unittest discover -s workers/quantization/tests -v` with `build/quantization-build-env/Scripts` active on `PATH` to isolate Python worker tests.
+- Build and verify the portable Windows package with `cargo xtask package` and `cargo xtask verify`. Packaging requires a clean source tree; details are in [PACKAGING.md](../release/PACKAGING.md).
+
+## Contributing
+
+Read [CONTRIBUTING.md](../../CONTRIBUTING.md), `AGENTS.md`, and `STATE.md` before making changes. Keep behavior changes small, preserve worker protocol contracts, add regression coverage, and record only verification that actually ran. Benchmark changes need reproducible input hashes and environment metadata; do not alter existing measurements to make a run appear better.

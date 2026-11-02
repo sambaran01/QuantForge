@@ -1,6 +1,6 @@
 # CLI configuration (partial implementation)
 
-Executable: `quantforge` (Windows `quantforge.exe`). Commands are offline by default.
+Executable: `quantforge` (Windows `quantforge.exe`). Commands are offline by default. A source build places the executable at `target/release/quantforge.exe`; Cargo does not add it to `PATH`. In PowerShell, invoke it through a variable such as `$cli = (Resolve-Path .\target\release\quantforge.exe).Path; & $cli --help`, or use the packaged CLI executable.
 
 The version and help commands work. `inspect` reports ONNX metadata through the native C++ worker. `baseline` runs a supported UCI Optdigits top-1 evaluation. `optimize` and `autopilot` run a production pipeline with baseline evaluation/benchmark, selected static QDQ and/or dynamic INT8 candidates, candidate evaluation/benchmark on the same held-out samples, constraints, SQLite lifecycle/snapshots, finalist remeasurement for ties, and report export. They support the pinned UCI adapter and a manifest-backed raw float32 tensor adapter. Unsupported dynamic models remain explicit candidate outcomes and do not abort other candidates. `compare` reloads persisted snapshots and applies the experiment constraints. General preprocessing execution and other tensor data types or multi-input models remain unimplemented.
 

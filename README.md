@@ -174,52 +174,84 @@ Real screenshots from the completed ResNet18 GUI workflow:
 
 ### Prerequisites
 
-The supported release target is Windows 10/11 x64 with Rust stable/Cargo, MSVC/Visual Studio 2022 C++ tools, CMake 3.21+, Node.js/npm, and WebView2 for Tauri. `scripts/Provision-WindowsNative.ps1` provisions the pinned ONNX Runtime CPU SDK. Python is needed for the developer quantization environment and reproducibility scripts; packaged users use bundled workers.
+The supported build and release target is Windows 10/11 x64. A source build needs Rust stable with the MSVC target, Visual Studio 2022 C++ build tools, CMake 3.21+ with CTest, Node.js 22.12+ with npm, 64-bit Python 3.12, and the WebView2 runtime for Tauri. The native provisioning script downloads the pinned ONNX Runtime 1.30.0 CPU SDK and verifies its hash. End users of a packaged release do not need Rust, CMake, Node.js, or Python.
 
-### Build and package
+### First-time source setup
 
 ```powershell
-cargo fmt --all -- --check
-cargo build --workspace --release --locked --offline
+# Initial dependency acquisition uses the network. Later builds can use the
+# downloaded Cargo, npm, Python, and ONNX Runtime dependencies offline.
+cargo fetch --locked
+cargo fetch --manifest-path apps/desktop/src-tauri/Cargo.toml --locked
 .\scripts\Provision-WindowsNative.ps1
-cargo xtask test
-cargo xtask package
-cargo xtask verify
+
+python -m venv build\quantization-build-env
+$workerPython = (Resolve-Path .\build\quantization-build-env\Scripts\python.exe).Path
+& $workerPython -m pip install --disable-pip-version-check --require-hashes -r workers\quantization\requirements.txt
+
+Push-Location apps\desktop
+npm ci
+Pop-Location
 ```
 
-See [packaging documentation](docs/release/PACKAGING.md).
+`cargo xtask test` uses the environment at `build\quantization-build-env` when it exists. The `requirements.txt` file pins and hashes the Python worker's runtime/test dependencies. `npm ci` restores the frontend exactly from its lockfile. Initial provisioning needs network access; the offline-first claim applies after these dependencies have been acquired.
+
+### Test, build, and run
+
+```powershell
+cargo xtask test
+
+$cli = (Resolve-Path .\target\release\quantforge.exe).Path
+$worker = (Resolve-Path .\build\native\benchmark-worker\Release\quantforge-benchmark-worker.exe).Path
+& $cli --version
+& $cli inspect --model .\native\benchmark-worker\tests\fixtures\tiny-classifier-1x3.onnx --worker $worker --json
+
+Push-Location apps\desktop
+npm run tauri -- dev
+# In another terminal, or after stopping the development app:
+npm run typecheck
+npm run lint
+npm test
+npm run build
+Pop-Location
+```
+
+The tracked `tiny-classifier-1x3.onnx` is a small inspection and test fixture, not a benchmark dataset. It verifies model loading and graph inspection; it does not by itself provide an optimization workload. For a real run, supply a compatible ONNX model plus the matching dataset, calibration/validation manifests, and preprocessing contract. See [CLI workflows and contracts](docs/product/CLI.md), [image datasets](docs/datasets/IMAGES.md), and [streaming datasets](docs/datasets/STREAMING.md). The CLI commands in this README use the built executable path because Cargo does not install `quantforge.exe` onto `PATH`.
 
 ### CLI
 
 ```powershell
-quantforge --version
-quantforge inspect --model model.onnx --json
-quantforge baseline --model mnist-12.onnx --dataset optdigits.tes --preprocess docs/datasets/uci-optdigits8-to-mnist28-v1.json --output runs/base --json
-quantforge evaluate tensors --model classifier.onnx --manifest validation.json --contract input-contract.json --input-root samples --output runs/tensor-eval --json
-quantforge quantize dynamic --model model.onnx --output runs/dynamic-int8 --per-channel --reduce-range --op-type MatMul --json
-quantforge autopilot --model model.onnx --dataset heldout.csv --calibration calibration.json --validation validation.json --preprocess preprocess.json --metric top1-accuracy --candidates baseline,static-int8,dynamic-int8 --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --output runs/auto1 --json
-quantforge compare --output runs/experiment --experiment experiment-id --json
-quantforge report --run runs/experiment --format html
+$cli = (Resolve-Path .\target\release\quantforge.exe).Path
+& $cli --version
+& $cli inspect --model .\path\to\model.onnx --json
+& $cli baseline --model .\path\to\mnist-12.onnx --dataset .\path\to\optdigits.tes --preprocess docs\datasets\uci-optdigits8-to-mnist28-v1.json --output runs\base --json
+& $cli evaluate tensors --model .\path\to\classifier.onnx --manifest .\path\to\validation.json --contract .\path\to\input-contract.json --input-root .\path\to\samples --output runs\tensor-eval --json
+& $cli quantize dynamic --model .\path\to\model.onnx --output runs\dynamic-int8 --per-channel --reduce-range --op-type MatMul --json
+& $cli autopilot --model .\path\to\model.onnx --dataset .\path\to\heldout.csv --calibration .\path\to\calibration.json --validation .\path\to\validation.json --preprocess .\path\to\preprocess.json --metric top1-accuracy --candidates baseline,static-int8,dynamic-int8 --max-size 256MiB --max-accuracy-loss 1pp --objective p50-latency --output runs\auto1 --json
+& $cli compare --output runs\experiment --experiment experiment-id --json
+& $cli report --run runs\experiment --format html
 ```
 
-The pinned Optdigits adapter and typed named-tensor path are supported. Calibration and validation must be disjoint, and this build accepts only `CPUExecutionProvider`. See [CLI documentation](docs/product/CLI.md), [image datasets](docs/datasets/IMAGES.md), and [streaming datasets](docs/datasets/STREAMING.md).
+The example paths above stand for local inputs and are not files shipped in the repository. The pinned Optdigits adapter requires the exact model named by its preprocessing specification. Calibration and final validation must use disjoint samples, and this build accepts only `CPUExecutionProvider`. Successful Autopilot runs persist measurements and a selected artifact under the output directory; the desktop's Export action writes a verified selected model and report to a user-chosen destination. See [CLI documentation](docs/product/CLI.md) for command semantics and output details.
 
 ### Desktop development
 
+`npm run tauri -- dev` launches the desktop shell and its Vite server. Build the CLI and workers first with `cargo xtask build cli` if you have not already run `cargo xtask test`. `npm run dev` alone starts only the frontend development server; it is useful for frontend-only work, but it is not the native application.
+
+### Package a Windows release
+
 ```powershell
-cd apps/desktop
-npm ci
-npm run dev
-npm run typecheck
-npm run lint
-npm test
+cargo xtask package
+cargo xtask verify
 ```
+
+Packaging requires the native and Python dependencies to be provisioned as described above and a clean Git working tree. See [release packaging](docs/release/PACKAGING.md) for the manifest, runtime files, and limitations.
 
 ## Testing and reproducibility
 
-Saved verification evidence includes `cargo xtask test`, locked offline release packaging, `cargo xtask verify`, a 789-file package manifest check, 136 x64 PE checks, and a six-second desktop startup smoke. The benchmark reports retain hashes, manifests, runtime versions, CPU/thread/warmup/timing settings, and independent ONNX Runtime parity checks.
+Historical verification evidence includes `cargo xtask test`, locked release packaging, `cargo xtask verify`, package manifest and x64 PE checks, and desktop startup/workflow smokes. Those records describe their named source commits and are not a substitute for rerunning checks on the current checkout. The benchmark reports retain hashes, manifests, runtime versions, CPU/thread/warmup/timing settings, and independent ONNX Runtime parity checks.
 
-This README-only pass did not rerun the application, tests, packaging, inference, quantization, Autopilot, or GUI. Claims are cross-checked against saved source, reports, and screenshots.
+The 2026-11-02 fresh-clone audit reran build and test checks from a remote clone; its exact results and unverified workflows are recorded in [STATE.md](STATE.md). It did not rerun the large ResNet18 benchmark or change saved benchmark evidence.
 
 ## Limitations
 
