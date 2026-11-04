@@ -67,6 +67,18 @@ export type OperatorProfile = {
 };
 
 const RENDER_LIMIT = 1500;
+const boundaryNodeStyle = {
+	background: "#1d252e",
+	color: "#f1f3f5",
+	border: "1px solid #53606c",
+	borderRadius: 6,
+	padding: 10,
+	width: 240,
+	whiteSpace: "pre-line" as const,
+	overflowWrap: "anywhere" as const,
+	lineHeight: 1.45,
+	font: "13px var(--mono)",
+};
 const dims = (shape: Tensor["shape"]) =>
 	shape == null
 		? "unknown shape"
@@ -185,6 +197,7 @@ const GraphCanvas = memo(function GraphCanvas({
 					id: `input:${tensor.name}`,
 					type: "input",
 					position: { x: 0, y: index * 90 },
+					style: boundaryNodeStyle,
 					data: {
 						label: `${tensor.name}\n${tensor.element_type} ${dims(tensor.shape)}`,
 					},
@@ -196,6 +209,7 @@ const GraphCanvas = memo(function GraphCanvas({
 					id: `output:${tensor.name}`,
 					type: "output",
 					position: { x: lastLayer * 290, y: index * 90 },
+					style: boundaryNodeStyle,
 					data: {
 						label: `${tensor.name}\n${tensor.element_type} ${dims(tensor.shape)}`,
 					},

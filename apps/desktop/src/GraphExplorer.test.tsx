@@ -9,7 +9,7 @@ vi.mock("@xyflow/react", () => ({
   Position: { Left: "left", Right: "right" },
   ReactFlowProvider: ({ children }: { children: React.ReactNode }) => children,
   useReactFlow: () => ({ fitView: vi.fn() }),
-  ReactFlow: ({ nodes, edges, onNodeClick }: { nodes: Array<{ id: string; data: { label: string } }>; edges: Array<{ label?: string }>; onNodeClick: (event: unknown, node: { id: string }) => void }) => <section aria-label="ONNX graph canvas">{nodes.map((node) => <button type="button" key={node.id} onClick={(event) => onNodeClick(event, node)}>{node.data.label}</button>)}<output>{edges.map((edge) => edge.label).join(",")}</output></section>,
+  ReactFlow: ({ nodes, edges, onNodeClick }: { nodes: Array<{ id: string; type?: string; data: { label: string }; style?: React.CSSProperties }>; edges: Array<{ label?: string }>; onNodeClick: (event: unknown, node: { id: string }) => void }) => <section aria-label="ONNX graph canvas">{nodes.map((node) => <button type="button" data-node-type={node.type} style={node.style} key={node.id} onClick={(event) => onNodeClick(event, node)}>{node.data.label}</button>)}<output>{edges.map((edge) => edge.label).join(",")}</output></section>,
 }));
 
 afterEach(cleanup);
@@ -28,6 +28,25 @@ const graph: GraphInspection = {
 };
 
 describe("ONNX graph explorer", () => {
+  it("keeps graph input and output labels readable on dark boundary nodes", () => {
+    render(<GraphExplorer graph={graph} />);
+    const canvas = screen.getByRole("region", { name: "ONNX graph canvas" });
+    const input = canvas.querySelector<HTMLButtonElement>(
+      'button[data-node-type="input"]',
+    );
+    const output = canvas.querySelector<HTMLButtonElement>(
+      'button[data-node-type="output"]',
+    );
+    expect(input).not.toBeNull();
+    expect(output).not.toBeNull();
+
+    for (const node of [input as HTMLButtonElement, output as HTMLButtonElement]) {
+      expect(node.style.background).toBe("rgb(29, 37, 46)");
+      expect(node.style.color).toBe("rgb(241, 243, 245)");
+      expect(node.style.border).toBe("1px solid rgb(83, 96, 108)");
+    }
+  });
+
   it("searches actual operators and shows selected node tensors and attributes", () => {
     render(<GraphExplorer graph={graph} />);
     fireEvent.change(screen.getByRole("textbox", { name: "Search ONNX graph" }), { target: { value: "Softmax" } });

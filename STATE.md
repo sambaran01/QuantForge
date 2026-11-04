@@ -1,5 +1,11 @@
 # STATE.md — QuantForge current project state
 
+## Graph Explorer tensor label contrast (2026-11-03)
+
+- Graph input/output boundary nodes previously inherited React Flow's light default surface while the surrounding workstation used the dark theme, making tensor labels difficult to read. Both node types now use the dark elevated surface, high-contrast primary text, a visible border, and wrapping for long tensor names/shapes.
+- Added a regression test that checks both boundary node styles. Verification passed: frontend tests 22/22, TypeScript typecheck, Biome lint, and Vite production build. No packaged GUI retest was performed for this styling-only change.
+- **Next:** include the contrast fix in the next packaged desktop build and visually confirm it in Graph Explorer.
+
 ## Packaged GUI acceptance follow-up (2026-11-02)
 
 - **GUI acceptance: all listed workflows passed on the actual packaged Windows application.** The initial computer-use provider did not enumerate the QuantForge window; the alternate Windows UIA provider attached to the packaged Tauri window, exposed its `http://tauri.localhost/` document and native dialogs, and executed model import, dataset setup, typed ONNX Runtime inference, Autopilot, cancellation, candidate comparison, profiling, Graph Explorer, history restore, export/reimport, and error validation. Authentic screenshots and per-workflow results are indexed in [GUI acceptance evidence](docs/verification/gui-acceptance/2026-11-02/README.md).
