@@ -151,26 +151,6 @@ Median baseline-to-selected ratios were approximately 1.18× for Digits, 1.21× 
 
 The links are reference sources; exact provenance of the supplied CSVs is not asserted. See [replacement results](benchmarks/real-models/replacement-results.json), [compatibility report](benchmarks/real-models/compatibility.json), and [methodology](benchmarks/real-models/README.md).
 
-## Desktop screenshots
-
-Real screenshots from the completed ResNet18 GUI workflow:
-
-| Model inspection | Dataset configuration |
-|---|---|
-| ![Model inspection](benchmarks/resnet18-imagenette/screenshots/02-model-inspection.png) | ![Dataset configuration](benchmarks/resnet18-imagenette/screenshots/03-dataset-configuration.png) |
-
-| Autopilot | Candidate comparison |
-|---|---|
-| ![Autopilot](benchmarks/resnet18-imagenette/screenshots/05-autopilot-running.png) | ![Candidate comparison](benchmarks/resnet18-imagenette/screenshots/06-candidate-comparison.png) |
-
-| Operator profiler | Graph Explorer |
-|---|---|
-| ![Operator profiler](benchmarks/resnet18-imagenette/screenshots/08-operator-profiler.png) | ![Graph Explorer](benchmarks/resnet18-imagenette/screenshots/09-graph-explorer.png) |
-
-| Exported model |
-|---|
-| ![Exported model](benchmarks/resnet18-imagenette/screenshots/10-exported-model.png) |
-
 ## Installation and usage
 
 ### Prerequisites
